@@ -58,7 +58,20 @@
  *                   validator's conflicting_needs_fix_rounds check). When
  *                   omitted, behavior is byte-identical to before this flag
  *                   existed: needs_fix_rounds: 0 is still auto-stamped only on
- *                   a merged transition, only when the field is absent.
+ *                   a merged transition, and only when no digit-valued
+ *                   needs_fix_rounds: token exists anywhere in the Evidence
+ *                   field as the validator reads it (T-923: the inline value
+ *                   plus every following line up to the next top-level bold
+ *                   field bullet or heading). A token that sits only in a
+ *                   top-level Notes field does not suppress the stamp; one
+ *                   line then names the Notes value and this flag.
+ *
+ * Reminder (T-923): when a run moves a task into qa_passed, merged,
+ * deployed_dev or deployed_prod, the command prints after the status lines
+ * every open BACKLOG task (not terminal, deprecated or deferred) whose
+ * Acceptance criteria contain the moved id as a whole id — with its id,
+ * status, title and each citing sentence — plus the moved task's own Prod
+ * prerequisites value when present. Read-only; never changes the exit code.
  *
  * Evidence persistence (T-779): --commit and --needs-fix-rounds persist on a
  * task already at the target status (reported as "Evidence updated, status
@@ -83,6 +96,10 @@ const {
   updateTaskField,
   findAnnotatedFieldVariant,
   handleHelpFlag,
+  readEvidenceNeedsFixRoundsValues,
+  readNotesNeedsFixRoundsValues,
+  replaceEvidenceNeedsFixRounds,
+  findOpenTasksCitingId,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
@@ -213,11 +230,13 @@ function updateTaskEvidence(markdown, taskId, evidence) {
 
 /**
  * Append "needs_fix_rounds: 0" to the Evidence field for a SPECIFIC task's
- * own block in TASK_STATUS.md, but only if the field does not already
- * contain "needs_fix_rounds:" (T-608 — bounded by locateTaskBlock(), the
- * same fix as the four functions above). Returns the input markdown
- * unchanged when the task is absent, its heading is duplicated, or
- * "needs_fix_rounds:" is already present.
+ * own block in TASK_STATUS.md, but only if the field's whole extent — the
+ * inline value plus every following line up to the next top-level bold field
+ * bullet or heading, as the validator reads it (T-923) — holds no digit-valued
+ * "needs_fix_rounds:" token (T-608 — bounded by locateTaskBlock(), the same
+ * fix as the four functions above). Returns the input markdown unchanged when
+ * the task is absent, its heading is duplicated, or such a token is already
+ * present anywhere in the extent.
  *
  * @param {string} markdown
  * @param {string} taskId
@@ -227,7 +246,7 @@ function appendNeedsFixRoundsIfMissing(markdown, taskId) {
   const loc = locateTaskBlock(markdown, taskId);
   if (loc.count !== 1) return markdown;
   const currentEvidence = extractBlockField(loc.rawBlock, 'Evidence') || '';
-  if (currentEvidence.includes('needs_fix_rounds:')) return markdown;
+  if (readEvidenceNeedsFixRoundsValues(loc.rawBlock).length > 0) return markdown;
   const mergedEvidence = currentEvidence
     ? `${currentEvidence} needs_fix_rounds: 0`
     : 'needs_fix_rounds: 0';
@@ -248,6 +267,11 @@ function appendNeedsFixRoundsIfMissing(markdown, taskId) {
  * needs_fix_rounds count without hand-appending a second token (which trips
  * the validator's conflicting_needs_fix_rounds check, T-558).
  *
+ * The token is looked for over the whole Evidence extent (T-923: the inline
+ * value and every following sub-bullet line, the extent the validator reads),
+ * so a count kept in a sub-bullet is replaced there rather than shadowed by a
+ * second token appended to the inline line.
+ *
  * Only the FIRST "needs_fix_rounds:" occurrence is replaced (non-global
  * regex) — a block that already carries 2+ conflicting occurrences is an
  * existing corruption outside this function's contract; collapsing that is
@@ -261,18 +285,48 @@ function appendNeedsFixRoundsIfMissing(markdown, taskId) {
 function applyNeedsFixRounds(markdown, taskId, value) {
   const loc = locateTaskBlock(markdown, taskId);
   if (loc.count !== 1) return { updated: markdown, changed: false };
-  const currentEvidence = extractBlockField(loc.rawBlock, 'Evidence') || '';
-  let mergedEvidence;
-  if (/needs_fix_rounds:\s*\d+/.test(currentEvidence)) {
-    mergedEvidence = currentEvidence.replace(/needs_fix_rounds:\s*\d+/, `needs_fix_rounds: ${value}`);
+  const inPlace = replaceEvidenceNeedsFixRounds(loc.rawBlock, value);
+  let updatedBlock;
+  if (inPlace.replaced) {
+    updatedBlock = inPlace.block;
   } else {
-    mergedEvidence = currentEvidence
+    const currentEvidence = extractBlockField(loc.rawBlock, 'Evidence') || '';
+    const mergedEvidence = currentEvidence
       ? `${currentEvidence} needs_fix_rounds: ${value}`
       : `needs_fix_rounds: ${value}`;
+    updatedBlock = setBlockField(loc.rawBlock, 'Evidence', mergedEvidence);
   }
-  const updatedBlock = setBlockField(loc.rawBlock, 'Evidence', mergedEvidence);
   const updated = markdown.slice(0, loc.startIndex) + updatedBlock + markdown.slice(loc.endIndex);
   return { updated, changed: true };
+}
+
+// T-923: target statuses whose move prints the open-task criteria reminder.
+const REMINDER_STATUSES = new Set(['qa_passed', 'merged', 'deployed_dev', 'deployed_prod']);
+
+/**
+ * Print, for each moved task, the moved task's own Prod prerequisites value
+ * (when present) and every open BACKLOG task whose Acceptance criteria cite
+ * the moved id (id, status, title and each citing sentence). Prints nothing
+ * when neither exists. Read-only: writes no file (T-923).
+ */
+function printCriteriaReminder(backlogMarkdown, movedIds, targetStatus) {
+  const lines = [];
+  for (const movedId of movedIds) {
+    const loc = locateTaskBlock(backlogMarkdown, movedId);
+    const prereq = loc.count === 1 ? extractBlockField(loc.rawBlock, 'Prod prerequisites') : null;
+    const citing = findOpenTasksCitingId(backlogMarkdown, movedId);
+    if (!prereq && citing.length === 0) continue;
+    lines.push(`${CYAN}Reminder — ${movedId} moved to ${targetStatus}:${RESET}`);
+    if (prereq) lines.push(`  ${movedId} Prod prerequisites: ${prereq}`);
+    for (const t of citing) {
+      lines.push(`  ${t.taskId} (${t.status}) — ${t.title}`);
+      for (const sentence of t.sentences) lines.push(`    ${sentence}`);
+    }
+  }
+  if (lines.length > 0) {
+    console.log('');
+    for (const line of lines) console.log(line);
+  }
 }
 
 function printUsage() {
@@ -459,6 +513,8 @@ function main() {
   const evidenceOnly = [];
   const skipped = [];
   const stampedZeroIds = [];
+  // T-923: one line per stamped task whose true count sits only in Notes.
+  const notesCountNotes = [];
   // T-908: one entry per task whose existing commit fragment was rewritten to a
   // different commit — surfaced in the summary below so the swap is never silent.
   const replacedCommits = [];
@@ -559,6 +615,15 @@ function main() {
         taskStatus = appendNeedsFixRoundsIfMissing(taskStatus, taskId);
         if (taskStatus !== before) {
           stampedZeroIds.push(taskId);
+          // T-923: a count held only in the top-level Notes field is outside the
+          // Evidence extent, so the 0 is stamped beside it — name it, once.
+          const stampedLoc = locateTaskBlock(taskStatus, taskId);
+          const notesValues = stampedLoc.count === 1 ? readNotesNeedsFixRoundsValues(stampedLoc.rawBlock) : [];
+          if (notesValues.length > 0) {
+            notesCountNotes.push(
+              `${taskId}: the Notes field holds needs_fix_rounds: ${notesValues.join(', ')}, but Evidence was stamped needs_fix_rounds: 0 — run --set-status ${taskId} ${newStatus} --needs-fix-rounds <N> to record the true count in Evidence`
+            );
+          }
         }
       }
     }
@@ -625,9 +690,18 @@ function main() {
         `${GREEN}Evidence: needs_fix_rounds: 0 added where absent${RESET}`
       );
     }
+    for (const line of notesCountNotes) {
+      console.log(`${YELLOW}${line}${RESET}`);
+    }
   }
   if (skipped.length > 0) {
     console.log(`${YELLOW}Skipped (${skipped.length}): ${skipped.join(', ')}${RESET}`);
+  }
+
+  // T-923: pre-step reminder — printed after the status lines, never writes a
+  // file and never moves the exit code.
+  if (REMINDER_STATUSES.has(newStatus) && updated.length > 0) {
+    printCriteriaReminder(backlog, updated, newStatus);
   }
 
   // Run validator once

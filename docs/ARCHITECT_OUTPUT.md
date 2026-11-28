@@ -45,7 +45,7 @@ Rules:
 | Field | Description |
 |---|---|
 | `title:` | Short imperative title (matches BACKLOG.md task title convention). |
-| `owner_role:` | Who implements: `developer`, `product-docs`, `technical-writer`, `qa`, `ux`, `security-reviewer`, `frontend-design`, `ui-designer`, `analyst`, `exa-researcher`, `main_agent` (exploration tasks only). No `infra` role exists — do not emit it. |
+| `owner_role:` | Who implements: `developer`, `product-docs`, `technical-writer`, `qa`, `ux`, `security-reviewer`, `frontend-design`, `ui-designer`, `analyst`, `exa-researcher`, `main_agent` (exploration tasks only). `marketer` is not an owner value: it runs before the gate and produces no commit. No `infra` role exists — do not emit it. |
 | `depends_on:` | Em-dash (`—`) if none; otherwise the T-NNN ID of the blocking task, or the exact title of another task in the same block (comma-separated for several, T-NNN and titles may be mixed). `--apply-decomposition` rewrites a title that matches another task of the same block (trim, whitespace-collapse, case-insensitive; forward references included) into that task's assigned T-NNN. A value that matches no task of the block, or a title shared by two tasks, is written verbatim with a non-blocking warning on stderr; titles are never resolved against tasks outside the block. |
 | `verification_type:` | One of: `artifact`, `runtime`, `unit`, `visual`, `manual`. Matches the BACKLOG.md convention. `unit` means the test suite serves as QA (no QA agent pass); `commit: <hash>` is required in the evidence block when merging. |
 | `problem:` | One sentence: what pain or gap this task addresses. |
@@ -55,6 +55,7 @@ Rules:
 
 | Field | Description |
 |---|---|
+| `proposed_solution:` | The architect's chosen approach, one sentence or short paragraph. `--apply-decomposition` writes it as a `**Proposed solution:**` paragraph after Problem and before Acceptance criteria in BACKLOG.md; omit the key and no such field is written. Under `--onto` it is a BACKLOG-only field: a key present replaces the existing field (bullet or paragraph form) or adds it, an absent or empty key leaves it untouched. |
 | `evidence_expected:` | Hint for QA: what evidence the task should produce (e.g., `commit: <hash> branch: <name>` or `validator healthy`). |
 | `requires_ux:` | Set `true` whenever the task's diff reaches a user-visible rendered surface (page, screen, email, plugin view, dashboard panel); `false` on such a task only with the reason stated in `problem:` or `acceptance_criteria:`. Omit or set `false` for a task that reaches no such surface. |
 | `requires_security_review:` | `true` if the task needs a security review stage. Omit or set `false` otherwise. |
@@ -75,7 +76,7 @@ Rules:
 
 The `--apply-decomposition [FILE] [--repo <name>] [--onto LIST]` operator command parses this block and (without `--onto`):
 1. Assigns sequential T-NNN IDs continuing from `last_task_id`.
-2. Appends entries to `BACKLOG.md` with status `planned`, writing a `- **Repo:**`/`- **Repos:**` line when a task's `repo:` field or the batch `--repo <name>` CLI default resolves to a value (per-task `repo:` wins when both are present), rewriting a `depends_on:` that names another task of the same block by title into that task's assigned T-NNN, and writing `- **Deploy:** none` when a task declares `deploy: none`.
+2. Appends entries to `BACKLOG.md` with status `planned`, writing a `- **Repo:**`/`- **Repos:**` line when a task's `repo:` field or the batch `--repo <name>` CLI default resolves to a value (per-task `repo:` wins when both are present), rewriting a `depends_on:` that names another task of the same block by title into that task's assigned T-NNN, writing `- **Deploy:** none` when a task declares `deploy: none`, and writing a `**Proposed solution:**` paragraph between Problem and Acceptance criteria when a task carries `proposed_solution:`.
 3. Appends stub entries to `TASK_STATUS.md`.
 4. Increments `last_task_id` in `PROCESS_STATE.json`.
 5. Runs the validator to confirm artifact sync.
@@ -84,4 +85,4 @@ The `--apply-decomposition [FILE] [--repo <name>] [--onto LIST]` operator comman
 
 When the gate's decomposition belongs to tasks that are already registered, the block does not have to become new tasks. `--apply-decomposition [FILE] --onto LIST` applies it to them in place. LIST has exactly one comma-separated entry per task in the block, in block order; each entry is an existing task id (`T-NNN`, re-scope that task) or the literal `new` (register it under the next id, as above). For example, `--onto T-5,new` re-scopes `T-5` from the first task of the block and registers the second.
 
-A re-scoped task takes the block's title in both files, Owner role and Verification type in both files, and the other fields in `BACKLOG.md`; its Origin reads `architect`. Its Status and the `TASK_STATUS.md` Notes and Evidence are untouched. A key the block does not carry leaves that field as it was; a key it does carry replaces the field under the same normalisation registration applies. The command prints which fields it replaced for each task. The same validation as registration applies, but nothing is skipped: the command refuses (exit 1, both files unchanged) on an entry count that differs from the task count, an unknown or duplicated task id, a target at `merged`, `deployed_dev`, `deployed_prod`, `runtime_verified` or `deprecated`, a task missing a required field, or an unknown `verification_type`.
+A re-scoped task takes the block's title in both files, Owner role and Verification type in both files, and the other fields, `proposed_solution` among them, in `BACKLOG.md` only; its Origin reads `architect`. Its Status and the `TASK_STATUS.md` Notes and Evidence are untouched. A key the block does not carry leaves that field as it was; a key it does carry replaces the field under the same normalisation registration applies. The command prints which fields it replaced for each task. The same validation as registration applies, but nothing is skipped: the command refuses (exit 1, both files unchanged) on an entry count that differs from the task count, an unknown or duplicated task id, a target at `merged`, `deployed_dev`, `deployed_prod`, `runtime_verified` or `deprecated`, a task missing a required field, or an unknown `verification_type`.

@@ -13,10 +13,13 @@
 | Frontend design | Visual/interaction design for frontend surfaces | Sonnet | [`.claude/agents/frontend-design.md`](../../.claude/agents/frontend-design.md) |
 | UI designer | UI component and layout design | Sonnet | [`.claude/agents/ui-designer.md`](../../.claude/agents/ui-designer.md) |
 | Exa researcher | Web research via the Exa search tool | Fable | [`.claude/agents/exa-researcher.md`](../../.claude/agents/exa-researcher.md) |
+| Marketer | Customer-acquisition design — audience, positioning, channels, experiments, funnel reading, outward text drafts; optional, report-only, never a gate | Sonnet | [`.claude/agents/marketer.md`](../../.claude/agents/marketer.md) |
 
 Model and effort policy — the Fable-only rule for Architect, Analyst and Exa researcher, worker model escalation, and effort selection — lives in [`docs/AGENT_SPEC.md`](../AGENT_SPEC.md) — "Model selection", the single source of truth; the column above is not it.
 
 Each role has a corresponding agent prompt in [`.claude/agents/`](../../.claude/agents/) — pass it to the sub-agent as context when spawning.
+
+A project that wants a role of its own keeps it under the `project-` prefix, which the framework never ships and `--update` never touches; see the "Project-owned roles" paragraph in [`docs/core/BOOTSTRAP_GUIDE.md`](BOOTSTRAP_GUIDE.md) — "What `--update` patches and what it never touches".
 
 | Role | Prompt file |
 |---|---|
@@ -31,6 +34,7 @@ Each role has a corresponding agent prompt in [`.claude/agents/`](../../.claude/
 | Architect | [`.claude/agents/architect.md`](../../.claude/agents/architect.md) |
 | Analyst | [`.claude/agents/analyst.md`](../../.claude/agents/analyst.md) |
 | Exa researcher | [`.claude/agents/exa-researcher.md`](../../.claude/agents/exa-researcher.md) |
+| Marketer | [`.claude/agents/marketer.md`](../../.claude/agents/marketer.md) |
 
 ## Main orchestrator
 
@@ -204,3 +208,28 @@ What it does NOT do:
 - analyze the internal codebase (use architect)
 - synthesize findings into recommendations (pass raw results to analyst for that)
 - write or edit any project files
+
+## Marketer sub-agent
+
+Primary responsibilities:
+- design how the project finds and wins customers: audience segments, positioning, channel choice, one experiment with its decision rule fixed before launch, funnel and results reading, and final drafts of text that the operator pastes into an outside system
+- return a report only — the role denies Edit, Write, Bash and Agent, and it never publishes, sends, launches, pauses or spends
+
+When to use: optional, per slice. Spawn it when the operator or a task needs audience, positioning, channel, experiment, funnel or outward-text work, in one of its four modes (`strategy`, `experiment`, `analysis`, `material`). It is never a gate: no task, status or lifecycle step waits for it, and no market question has to be routed through it.
+
+What it returns — a report in this order: decision and next step, operator decisions (business only), the cards for the mode, orders under a heading naming their receiver, an operator instruction when the operator must act in an outside system, a record delta, claims and sources, missing inputs. The five hand-off forms and who receives them:
+- research request — an analyst spawn
+- work order — the architect gate, as the raw problem statement; never a developer brief
+- message brief — the gate input for the surface task, then the ux brief for that surface
+- outside text and operator instruction — the operator, relayed verbatim
+- record delta — a docs role, which writes it verbatim into the project's marketing record (through the gate or the XS lane when it fits); the Main Agent never hand-edits it
+
+Money, budget, launch and publication are operator decisions in every case. The routing is stated in `docs/core/ORCHESTRATION_RULES.md` — "Pre-task gate"; the admission rule for any further business-function role is in `docs/core/DECISIONS.md` — DR-024.
+
+What it does NOT do:
+- survey markets, competitors or prices (use analyst) or state what the product does from memory (use architect; the brief's `Product facts:` is its only source)
+- own repository-rendered surfaces such as a landing page or product email (ux owns the final words and layout)
+- write a developer brief, register a task, or touch BACKLOG, TASK_STATUS or the marketing record
+- act as an `owner_role` value: it runs before the gate and produces no commit, so it is never named as a task owner in a decomposition
+
+Model and effort selection: see `docs/AGENT_SPEC.md` — "Model selection" (worker model-escalation table, including the strategy or experiment escalation row) and "Effort selection"; single source of truth for both.

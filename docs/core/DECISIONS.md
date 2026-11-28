@@ -703,3 +703,112 @@ Two adjacent conventions were tightened as part of closing this out. First, `CLA
 **Reopen trigger:** T-884 holds the deferred presence-warning debt task. Reopen this decision if a task is shown to have been booked `qa_passed` on a commit that a later non-state commit had voided, in more than one task.
 
 **Documented in:** `docs/core/DECISIONS.md` (this record); `docs/core/TASK_LIFECYCLE.md` — "Flow with UX review", "ready_for_qa", "Verification types" (Visual QA order), "Transition rules" and "Evidence format"; `docs/core/ORCHESTRATION_RULES.md` — "Executed-check rule"; `.claude/agents/developer.md` — "Maximizing QA outcomes"; `docs/AGENT_SPEC.md` — the brief template's Test scope line.
+
+## DR-022 — A production deploy re-runs the task runners on the exact deployed commit: a lifecycle rule and an optional evidence key, with no new status and no validator check for `deployed_prod`
+
+**Date:** 2026-11-28
+
+**Informed by:** an adopter report (wpadopter-037) that a production deploy applied a commit no task's pass had run on; DR-005 (the `Hold:` field, whose held tasks are the ones whose pass ages longest); DR-021 (the final verification pass on the final commit, which this record extends from the merge to the deploy). The evidence tier is adopter-reported: the report is one adopter's account, not a measurement made in this repository.
+
+**Tasks:** T-926 (the `verified_at_missing` validator warning), T-928 (this record and the lifecycle, bootstrap and rule text), T-934 (the changelog entry).
+
+**Problem:** Every pass the lifecycle books is taken on the commit the task was verified at. A deploy applies a different commit whenever other tasks merged in between or a held task waited, so it ships a combination that no pass executed. The lifecycle named no step that runs anything on the commit actually deployed, and an adopter whose deploy workflow does not run the unit runner had no gate at all on that combination.
+
+**What was considered:**
+1. **A new lifecycle status for the deploy-commit pass** — rejected. The task is already `merged`; the pass checks a release, not one task, and a status per task would be booked for a run that covers all of them.
+2. **A validator check on `deployed_prod`** (a task at `deployed_prod` with no `deploy_verified_at:` token, or one whose hash differs from the deployed commit) — declined. No ledger field names the deployed commit, so the validator can test only that a token exists, which a pasted hash satisfies without any runner having run. The check would be presence theatre, and it would turn exit 0 into exit 1 for every adopter whose deploy already runs the runner in its pipeline and never writes the key. The same reasoning DR-021 applied to its own hash-equality check.
+3. **Repeating UX and QA on the deploy commit** — rejected. The deploy-commit pass exists to catch a combination failing, which the runners show; a repeated UX or QA pass would cost a full round per deploy for no added signal.
+4. **A run per task** — rejected. One run on the release commit covers every task in the release.
+
+**What was adopted:**
+1. A rule in `docs/core/TASK_LIFECYCLE.md` — "Flow with deploy contours": before a production deploy, every runner named by the acceptance criteria of each task first reaching production in it runs on the exact commit being deployed, by the deploy pipeline or by the Main Agent just before the apply. One run covers the release; UX and QA are not repeated; a red runner stops the deploy and returns the responsible task to `needs_fix`; the rule applies at the merge where merging is the deployment.
+2. An optional evidence key `deploy_verified_at: <hash>` recording the commit that run covered. Nothing reads it; it is not a substitute for `verified_at`, and the `verified_at_missing` warning is not satisfied by it.
+3. The `Held/waiting state` paragraph of `docs/core/TASK_LIFECYCLE.md` states the current `Hold:` behaviour and that a held task's pass ages, pointing to the rule in item 1.
+4. `docs/core/BOOTSTRAP_GUIDE.md` tells an adopter that when the deploy workflow does not run the unit runner the deploy-commit pass is the only gate, with two remedies: the runner as a job the apply depends on, or the Main Agent's run just before the apply.
+
+**Scope limit:** documentation only. No new status, no new brief field, no script, no validator check added by this record. No mechanical check enforces the rule.
+
+**Reopen trigger:** reopen this decision if a ledger field naming the deployed commit is ever added (the check in item 2 above would then compare real facts), or if a deploy is shown to have shipped a red combination in more than one adopter.
+
+**Documented in:** `docs/core/DECISIONS.md` (this record); `docs/core/TASK_LIFECYCLE.md` — "Flow with deploy contours", "qa_passed" (Held/waiting state) and "Evidence format"; `docs/core/BOOTSTRAP_GUIDE.md` — "Verification on the deploy commit"; `.claude/rules/backlog.md` — "UX review".
+
+---
+
+## DR-023 — A new visible surface with open composition defaults to variants first: a waivable lifecycle step and an architect decomposition rule, with no new status and no mechanical check
+
+**Date:** 2026-11-28
+
+**Informed by:** adopter report wpadopter-044 (on a new marketing surface, three developer rounds and two ux rounds were spent on a composition the owner rejected on first sight of the whole page, then replaced from three quickly rendered variants); DR-020 (the UX review on regenerated frames and the frame-set shape this record reuses); DR-021 (the frames-only round rules). The evidence tier is one adopter task, not locally corroborated: the report is one adopter's account of one task, not a measurement made in this repository.
+
+**Tasks:** T-929 (this record, the lifecycle subsection and the architect rule).
+
+**Problem:** The lifecycle fixes content criteria first and reviews the composition afterwards, in rounds. For a surface that did not exist before and whose composition is a judgment call, the first look at the whole page comes only after the rounds are spent, and a rejection then discards all of them. The existing machinery could have caught it earlier (a frame set, the `ux_review` status, `--apply-decomposition --onto`), but no text said to use it before the criteria were fixed, and the architect had no rule for splitting such a request.
+
+**What was considered:**
+1. **A new lifecycle status for the variant pick** (for example a `variant_review` stage) — rejected. The variants are an ordinary `requires_ux` task that ends at `ux_passed` with the operator's pick recorded in Notes; a status would add a state to every validator and dashboard for a step that existing statuses already carry.
+2. **Mandatory for every `requires_ux` task** — rejected. Most `requires_ux` tasks change an existing screen or follow a design canon, where the composition is not in question, and a forced variants round there is pure cost. The step is scoped to a new surface with open composition and can be waived with the reason stated.
+3. **Leaving it to adopters** — rejected. The adopter report is that a process without the step produced exactly this waste, and the architect is the one role placed to split the request before any developer round starts; a rule left to each adopter would not reach the decomposition.
+
+**What was adopted:**
+1. A subsection of `docs/core/TASK_LIFECYCLE.md` — "Flow with UX review" — "A new visible surface: variants first": two or three rendered variants of the first screen at a phone and a desktop width as a frame set; one ux comparison pass naming the variant that best serves the `Reviewing as:` viewer; the operator's pick asked as a business question with the frames and recorded in TASK_STATUS Notes with the variant and the frame-set path; content criteria written against the chosen variant, with criteria written earlier marked as hypothesis until the pick and finalised by a second gate applied in place with `--apply-decomposition --onto`; composition-independent mechanics allowed to proceed in parallel as separate tasks; text for approval shown as rendered frames, never a list of strings; the step waivable with the reason stated in the task's `problem:` or `acceptance_criteria:`.
+2. One rule bullet in `.claude/agents/architect.md` — Rules: decompose such a request as a variants task with `requires_ux: true`, composition-independent mechanics tasks, content tasks that depend on the variants task with hypothesis-marked criteria, or a stated waiver reason.
+
+**Scope limit:** documentation and one role-spec rule only. No new status, no new brief field, no script, no validator check. Nothing enforces the step mechanically; it rests on the architect's decomposition and the Main Agent's routing.
+
+**Reopen trigger:** reopen this decision if a second adopter task shows the same late rejection of a composition (which would corroborate the tier), or if the step is shown to have been waived without a stated reason in more than one task (a candidate for a recorded signal).
+
+**Documented in:** `docs/core/DECISIONS.md` (this record); `docs/core/TASK_LIFECYCLE.md` — "A new visible surface: variants first"; `.claude/agents/architect.md` — Rules.
+
+---
+
+## DR-024 — The marketer ships as an optional report-only advisory role outside the task lifecycle: worker class, one escalation row, a 40-turn estimate, installed by default; a further business-function role must meet a stated admission criterion
+
+**Date:** 2026-11-28
+
+**Informed by:** adopter report wpadopter-048 (an adopter proposes a customer-acquisition role after running that function as one-off agent passes); the operator ruling of 2026-11-28 below; DR-019 (sub-agents are stateless, so the role's only memory is the project's own record); DR-016 and DR-018 (the Fable-only roster this role does not join); the project standing model override documented by T-932.
+
+**Tasks:** T-935 (the role spec, its `docs/AGENT_SPEC.md` rows and brief fields), T-936 (this record and the process-doc alignment), T-937 (the live-spawn probe that adds the first local turn observations).
+
+**Operator ruling (2026-11-28), quoted verbatim.** Asked «Адоптер предлагает новую роль marketer, агента по привлечению клиентов (wpadopter-048). Это выходит за рамки фреймворка для разработки. Добавлять во фреймворк роли для бизнес-функций?» (an adopter proposes a marketer role, an agent for acquiring customers; this is outside a development framework; should business-function roles be added to the framework?), the operator answered «в эту волну» (in this wave). Follow-up rulings the same day: asked whether the marketer defaults to the worker class (Sonnet) or is Fable-only, the operator answered «Sonnet по умолчанию (Recommended)» (Sonnet by default); asked whether to install it for all adopters by default, the operator answered «По умолчанию, как все роли (Recommended)» (by default, like every role).
+
+**Problem:** A framework for development gave an adopter who wanted acquisition work no shipped place for it, so that adopter ran the function as one-off agent passes whose brief shape and report shape lived only in its own project. Left there, each further adopter would re-derive the same role, and the hand-off from such a report into the framework's own gate was undefined: a marketer report briefed straight to a developer would ship a plan nobody decomposed. The ruling also opened a question the framework had never answered: what a business-function role must show before it is admitted at all.
+
+**Evidence tier.** One adopter, two one-off passes on the fable family at `xhigh` effort, about 485 thousand tokens for one pass, and no tool-call counts. This is a hypothesis and not a measurement: it was not reproduced in this repository, it says nothing about a pass on the worker class, and tokens cannot be converted into turns. The operator's ruling is the reason the role ships; the evidence is only the reason its numbers are estimates.
+
+**What was considered:**
+1. **A skill** — rejected. A skill runs inside the Main Agent's own context, so the pass's cost and the drafting of outward text would sit in the orchestrator, and it carries no tool deny list, turn cap or completion token. The role has to be spawnable and report-only by construction.
+2. **A project-owned role only** (the `project-` prefix) — rejected as the whole answer, kept as the home for functions that fail the admission criterion below. Left alone, every adopter would re-derive the same spec and none of them could state its hand-offs against the shipped analyst, architect and ux roles, which only the framework can keep consistent.
+3. **Merging into the analyst** — rejected. The analyst surveys the outside world and holds no thesis; the marketer holds one. Whoever holds the thesis does not collect its evidence, so the marketer writes a research request and the analyst answers it.
+4. **Merging into ux** — rejected. ux owns surfaces rendered from the repository and ends in `ux_passed` or `ux_needs_fix`, a lifecycle gate. Acquisition design sits upstream of any surface, includes channels and text that never enter the repository, and must not acquire a gate status.
+5. **Fable-only roster membership** — rejected, on cost (about 485 thousand tokens for one pass on that family) and because the project standing override already reaches that family: a project that wants the marketer on it fixes its model by that route, so a roster entry would impose the cost on every adopter to serve the few who opt in.
+6. **An `owner_role` value** — rejected. `owner_role` names who implements a task that ends in a commit; a marketer pass has no commit and runs before the gate, so no decomposition ever names it.
+7. **A routing mandate for market questions** — rejected. Requiring every market question to pass through the marketer would turn an optional role into a gate, the opposite of what the ruling asked for.
+8. **A marketing-record template** — rejected. It would freeze one adopter's record shape into every project from a single data point and add a shipped file. The role reads whichever document the brief's `Marketing record:` field names.
+9. **The Main Agent writing the record itself** — rejected. The record is documentation content, which the Main Agent never edits directly, and a paraphrase by the orchestrator would lose the frozen decision rule the delta carries.
+
+**What was adopted:**
+1. An optional, report-only advisory role, `marketer`, outside the task lifecycle: no status, no gate, no validator check, and it is never required for any task.
+2. Worker class on the `sonnet` default, with one escalation row in `docs/AGENT_SPEC.md` (`opus` for `strategy` or `experiment` mode only); a project may fix its model by the standing override route.
+3. `maxTurns: 40`, stated as a role-class estimate, with the basis and its gaps in `docs/TURN_BUDGET.md` — "marketer estimate (wave 114, adopter-reported)".
+4. Installed by default, like every shipped role.
+5. Five hand-off forms, each with one receiver: research request to an analyst spawn; work order to the architect gate as the raw problem statement, never a developer brief; message brief to the gate input for the surface task and then the ux brief; outside text and operator instruction to the operator verbatim; record delta to a docs role that writes it verbatim. Money, budget, launch and publication stay operator decisions. See `docs/core/ORCHESTRATION_RULES.md` — "Pre-task gate".
+
+**Admission criterion for any further business-function role.** A role for a business function (sales, support, finance, and the like) is admitted to the shipped roster only when all of the following hold:
+1. an explicit operator ruling for that role;
+2. at least one adopter has run the function as a one-off agent twice, with the brief shape and the report shape filed;
+3. the role is report-only, with no Bash, and has no gate or status of its own;
+4. its hand-off forms are stated against every neighbouring shipped role, with technical work reaching code only through the architect gate and money or outside actions going only to the operator;
+5. it needs no connector or credential the framework does not already ship;
+6. no context-ceiling constant is raised for it.
+
+A function that fails any one of these stays a project-owned role under the `project-` prefix. The marketer is the first admission and is not a precedent for the others by itself.
+
+**Limits and reopen triggers:**
+- **Default model (`sonnet`).** The evidence passes ran on the fable family, so no worker-class pass has been seen here. Reopen if a worker-class pass returns a report the operator judges unusable where the escalation row or a project override would have served, in more than one pass.
+- **Turn cap (40).** An estimate with no tool-call counts and no local observation. Reopen at the first marketer spawn that hits its cap, or when T-937's observations show a need above 80% of it, whichever comes first, and re-derive by the Headroom formula.
+- **`owner_role`.** Not a value. Reopen if an architect decomposition needs to name the marketer as a task owner, shown in more than one decomposition; until then a pass is a spawn, not a task.
+- **Record routing.** The routing rests on the Main Agent and is not mechanically enforced, and there is no record template and no fixed record path. Reopen if a record delta is shown to have been lost or hand-edited in more than one pass, or if two adopters file records of the same shape, which would make a template worth its cost.
+
+**Scope limit:** documentation and one role spec. No new status, no script, no validator check, no brief template changed by this record, and no Fable-only rule touched. Nothing enforces the routing mechanically.
+
+**Documented in:** `docs/core/DECISIONS.md` (this record); `.claude/agents/marketer.md` (the operative spec); `docs/AGENT_SPEC.md` — the marketer maxTurns row, the escalation row, and the `Mode:` and `Marketing record:` brief fields; `docs/core/ROLES.md` — both role tables and "Marketer sub-agent"; `docs/core/ORCHESTRATION_RULES.md` — "Pre-task gate"; `CLAUDE.md` — the role-definitions sentence; `docs/ARCHITECT_OUTPUT.md` — the `owner_role:` row; `docs/TURN_BUDGET.md` — "marketer estimate (wave 114, adopter-reported)".

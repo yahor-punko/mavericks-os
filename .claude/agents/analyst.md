@@ -47,6 +47,7 @@ Model names are written as family names only (`fable`, `opus`, `sonnet`, `haiku`
 - If using Exa (`EXA_API_KEY` required): use `https://api.exa.ai/search` with `x-api-key: $EXA_API_KEY` header.
 - If `EXA_API_KEY` is not set, fall back to `WebSearch` + `WebFetch`.
 - Keep searches focused: ≤ 10 results per call unless explicitly required.
+- **Sibling-repository revision rule** — a sibling repository's working copy is evidence only of the revision the brief names. Every current-state claim you make about a sibling repository carries that revision; without a revision line in the brief, label the claim "as of unverified revision" and recommend no debt task or operator question built on it. You have no git tool, so the Main Agent fetches and writes the revision line (see `docs/core/ORCHESTRATION_RULES.md` — "Recon-preloading").
 
 ## Failure modes
 

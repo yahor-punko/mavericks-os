@@ -4565,6 +4565,121 @@ function updateTaskField(markdown, taskId, fieldName, value) {
 }
 
 /**
+ * Digit-valued `needs_fix_rounds:` tokens in a task block's Evidence field,
+ * read over the SAME extent the validator reads (T-923): the inline value
+ * plus every following line up to the next top-level bold field bullet or
+ * heading — getFieldMultiline() in mavp-validator.js, reused here rather than
+ * re-implemented so the two readers cannot drift apart. The token pattern is
+ * the one checkConflictingNeedsFixRounds() scans with (digit-anchored,
+ * case-insensitive), so a digitless prose mention ("needs_fix_rounds: N")
+ * contributes nothing.
+ *
+ * @param {string|null} block - Raw task block text
+ * @returns {string[]} digit strings in document order ([] when none / no field)
+ */
+function readEvidenceNeedsFixRoundsValues(block) {
+  if (!block) return [];
+  const { getFieldMultiline } = require('./mavp-validator.js'); // lazy: validator requires this module
+  const evidence = getFieldMultiline(block, 'Evidence');
+  if (!evidence) return [];
+  return [...evidence.matchAll(/needs_fix_rounds:\s*(\d+)/gi)].map((m) => m[1]);
+}
+
+/**
+ * Digit-valued `needs_fix_rounds:` tokens in a task block's top-level Notes
+ * field (T-923) — outside the Evidence extent, so invisible to the validator's
+ * conflict check, but worth naming when the stamp writes a 0 beside it.
+ *
+ * @param {string|null} block
+ * @returns {string[]}
+ */
+function readNotesNeedsFixRoundsValues(block) {
+  if (!block) return [];
+  const { getFieldMultiline } = require('./mavp-validator.js');
+  const notes = getFieldMultiline(block, 'Notes');
+  if (!notes) return [];
+  return [...notes.matchAll(/needs_fix_rounds:\s*(\d+)/gi)].map((m) => m[1]);
+}
+
+/**
+ * Replace the FIRST digit-valued `needs_fix_rounds:` token inside the Evidence
+ * extent (T-923) with `needs_fix_rounds: <value>`, on whichever line of the
+ * extent carries it (the inline line or an indented sub-bullet) — leaving
+ * every other line byte-for-byte. The extent boundaries are those of
+ * getFieldMultiline(): a top-level `- **Label:**` bullet or a `### ` heading
+ * ends the field.
+ *
+ * @param {string} block - Raw task block text
+ * @param {string} value - already-validated /^\d+$/ digit string
+ * @returns {{block: string, replaced: boolean}} replaced is false when the
+ *   extent holds no digit-valued token (block is returned unchanged)
+ */
+function replaceEvidenceNeedsFixRounds(block, value) {
+  const lines = block.split('\n');
+  const startIdx = lines.findIndex((l) => /^- \*\*Evidence:\*\*/.test(l));
+  if (startIdx === -1) return { block, replaced: false };
+  const tokenRe = /needs_fix_rounds:\s*\d+/i;
+  for (let i = startIdx; i < lines.length; i += 1) {
+    if (i > startIdx && (/^- \*\*[^*]+:\*\*/.test(lines[i]) || /^###\s/.test(lines[i]))) break;
+    if (tokenRe.test(lines[i])) {
+      lines[i] = lines[i].replace(tokenRe, `needs_fix_rounds: ${value}`);
+      return { block: lines.join('\n'), replaced: true };
+    }
+  }
+  return { block, replaced: false };
+}
+
+/**
+ * Read a bold-paragraph or bullet field's text from a raw task block (T-923):
+ * the `**Label:** ...` paragraph runs to the next field boundary
+ * (isBlockFieldBoundary), the bullet form `- **Label:** ...` is read through
+ * extractBlockField(). Returns '' when the field is absent.
+ */
+function readBlockParagraphText(block, label) {
+  const prefix = `**${label}:**`;
+  const lines = block.split('\n');
+  const at = lines.findIndex((l) => l.startsWith(prefix));
+  if (at === -1) return extractBlockField(block, label) || '';
+  let end = at + 1;
+  while (end < lines.length && !isBlockFieldBoundary(lines[end])) end++;
+  return lines.slice(at, end).join('\n').slice(prefix.length).trim();
+}
+
+/**
+ * Open BACKLOG tasks whose Acceptance criteria cite `movedId` as a whole id
+ * (T-923). "Open" = any status outside the validator's terminal set and not
+ * deprecated/deferred. The moved task itself is never returned. Whole-id:
+ * T-1 does not match inside T-10 or T-123.
+ *
+ * @param {string} backlogMarkdown
+ * @param {string} movedId - e.g. "T-1"
+ * @returns {Array<{taskId:string,status:string,title:string,sentences:string[]}>}
+ */
+function findOpenTasksCitingId(backlogMarkdown, movedId) {
+  const { TERMINAL_TASK_STATUSES } = require('./mavp-validator.js');
+  const idRe = new RegExp(`(?<![A-Za-z0-9])${movedId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`);
+  const found = [];
+  const seen = new Set();
+  for (const m of backlogMarkdown.matchAll(/^###\s+(T-\d+)\s+—\s*(.*)$/gm)) {
+    const taskId = m[1];
+    if (taskId === movedId || seen.has(taskId)) continue;
+    seen.add(taskId);
+    const loc = locateTaskBlock(backlogMarkdown, taskId);
+    if (loc.count !== 1) continue;
+    const status = extractBlockField(loc.rawBlock, 'Status');
+    if (!status || TERMINAL_TASK_STATUSES.has(status) || status === 'deprecated' || status === 'deferred') continue;
+    const criteria = readBlockParagraphText(loc.rawBlock, 'Acceptance criteria');
+    if (!criteria || !idRe.test(criteria)) continue;
+    const sentences = criteria
+      .split(/(?<=[.!?])\s+(?=\(\d+\)|[A-Z])|\n+/)
+      .map((s) => s.trim())
+      .filter((s) => s && idRe.test(s));
+    found.push({ taskId, status, title: m[2].trim(), sentences });
+  }
+  return found;
+}
+
+/**
  * Remove a single-line `- **Field:** value` bullet from a raw task block
  * (T-912). The bounded counterpart of setBlockField() for "this field must
  * not exist": the bullet line and any directly following indented
@@ -7449,6 +7564,10 @@ function renderSessionBrief(agentJson, opts) {
   for (const t of tasks) out.push(`- ${t.id} (${t.status}) — ${t.title}`);
   if (tasks.length > 0) out.push('');
   if (has(a.next_action)) out.push(`Next action: ${a.next_action}`);
+  // T-924: the stored directive --agent did not use, and why (field is absent when none was displaced).
+  if (a.next_action_displaced && typeof a.next_action_displaced === 'object' && has(a.next_action_displaced.stored)) {
+    out.push(`Stored next action not used: ${a.next_action_displaced.stored} — ${a.next_action_displaced.reason}`);
+  }
   out.push('');
 
   if (tasks.length > 0) {
@@ -7661,6 +7780,10 @@ module.exports = {
   setBlockField,
   removeBlockField,
   setBlockParagraphField,
+  readEvidenceNeedsFixRoundsValues,
+  readNotesNeedsFixRoundsValues,
+  replaceEvidenceNeedsFixRounds,
+  findOpenTasksCitingId,
   shortenSessionKey,
   splitTrajectoriesForReflect,
   summarizeTrajectories,

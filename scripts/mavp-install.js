@@ -1652,8 +1652,11 @@ async function main() {
     } else {
       // Adopter-owned boundary (T-788): this loop only COPIES framework files
       // over their counterparts and never deletes anything in the destination.
-      // So .claude/rules/project-*.md (adopter rules) survive --update, and
-      // install/--update never write or delete .claude/hooks/pre-commit.local
+      // So .claude/rules/project-*.md (adopter rules) and .claude/agents/project-*.md
+      // (adopter agents, T-927) survive --update, provided the framework ships no
+      // file under either prefix (agents side pinned by
+      // test-install-update-preserves-project-files.js), and install/--update
+      // never write or delete .claude/hooks/pre-commit.local
       // either (hooks are handled by installHook() below, not this loop).
       // --strip removes .claude/ wholesale — accepted boundary, shown in its manifest.
       for (const dir of CLAUDE_DIRS) {

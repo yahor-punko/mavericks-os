@@ -356,4 +356,81 @@ const block = (doc, id) => lib.locateTaskBlock(doc, id).rawBlock;
   console.log('Test passed: Repo/Repos switch and bullet-form paragraph handling');
 }
 
+// ---------------------------------------------------------------------------
+// T-925: `proposed_solution:` key at registration and under --onto.
+// ---------------------------------------------------------------------------
+{
+  const PS_BASE = 'title: PS task\nowner_role: developer\nverification_type: unit\nproblem: P.\nacceptance_criteria: AC.\nevidence_expected: EV.';
+
+  // (1) registration: field present, between Problem and Acceptance criteria; absent key -> no field.
+  const rootReg = makeRoot('t925-register');
+  let res = run(rootReg, wrap(`${PS_BASE}\nproposed_solution: Use X.`), []);
+  assert.strictEqual(res.status, 0, `T-925 (1) FAIL: ${res.stdout}\n${res.stderr}`);
+  const regBlock = block(read(rootReg, 'BACKLOG.md'), 'T-007');
+  assert.strictEqual(count(regBlock, '**Proposed solution:** Use X.'), 1, `T-925 (1) FAIL: Proposed solution paragraph missing:\n${regBlock}`);
+  const iP = regBlock.indexOf('**Problem:**');
+  const iS = regBlock.indexOf('**Proposed solution:**');
+  const iA = regBlock.indexOf('**Acceptance criteria:**');
+  assert.ok(iP !== -1 && iP < iS && iS < iA, `T-925 (1) FAIL: order must be Problem < Proposed solution < Acceptance criteria:\n${regBlock}`);
+  assert.strictEqual(validatorStatus(rootReg), 0, 'T-925 (1) FAIL: validator healthy after registration');
+
+  const rootNo = makeRoot('t925-register-absent');
+  res = run(rootNo, wrap(PS_BASE), []);
+  assert.strictEqual(res.status, 0, `T-925 (1) FAIL: ${res.stdout}\n${res.stderr}`);
+  assert.ok(!block(read(rootNo, 'BACKLOG.md'), 'T-007').includes('Proposed solution'), 'T-925 (1) FAIL: a block without the key must produce no Proposed solution field');
+
+  // (2) --onto, three shapes. Fixture T-5 gets its Proposed solution inserted per shape.
+  const ontoBlock = wrap(`title: Onto PS\nowner_role: developer\nverification_type: unit\nproposed_solution: Use X.`);
+  const withPS = (ps) => {
+    const root = makeRoot('t925-onto-' + ps.name);
+    const bl = read(root, 'BACKLOG.md').replace('**Problem:** Old problem paragraph one.', ps.insert + '**Problem:** Old problem paragraph one.');
+    fs.writeFileSync(path.join(root, 'BACKLOG.md'), bl, 'utf8');
+    return root;
+  };
+  const reportLine = (out) => out.split('\n').find((l) => l.includes('re-scoped "Onto PS"'));
+
+  // bullet form
+  let root = withPS({ name: 'bullet', insert: '- **Proposed solution:** TBD\n\n' });
+  res = run(root, ontoBlock, ['--onto', 'T-5']);
+  assert.strictEqual(res.status, 0, `T-925 (2) bullet FAIL: ${res.stdout}\n${res.stderr}`);
+  let b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+  assert.ok(b5.includes('- **Proposed solution:** Use X.') && !b5.includes('TBD'), `T-925 (2) bullet FAIL:\n${b5}`);
+  assert.strictEqual(count(b5, 'Proposed solution:**'), 1, 'T-925 (2) bullet FAIL: exactly one field');
+  assert.ok(reportLine(res.stdout).includes('Proposed solution'), `T-925 (2) bullet FAIL: replaced list: ${reportLine(res.stdout)}`);
+  console.log(`T-925 --onto bullet form -> ${reportLine(res.stdout).trim()}`);
+
+  // bold-paragraph form, two paragraphs
+  root = withPS({ name: 'paragraph', insert: '**Proposed solution:** Old solution one.\n\nOld solution two.\n\n' });
+  res = run(root, ontoBlock, ['--onto', 'T-5']);
+  assert.strictEqual(res.status, 0, `T-925 (2) paragraph FAIL: ${res.stdout}\n${res.stderr}`);
+  b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+  assert.ok(b5.includes('**Proposed solution:** Use X.\n\n**Problem:**') && !b5.includes('Old solution'), `T-925 (2) paragraph FAIL: replaced as one field:\n${b5}`);
+  assert.strictEqual(count(b5, 'Proposed solution:**'), 1, 'T-925 (2) paragraph FAIL: exactly one field');
+  assert.ok(reportLine(res.stdout).includes('Proposed solution'), `T-925 (2) paragraph FAIL: ${reportLine(res.stdout)}`);
+  console.log(`T-925 --onto paragraph form -> ${reportLine(res.stdout).trim()}`);
+
+  // no such field: added
+  root = makeRoot('t925-onto-none');
+  res = run(root, ontoBlock, ['--onto', 'T-5']);
+  assert.strictEqual(res.status, 0, `T-925 (2) none FAIL: ${res.stdout}\n${res.stderr}`);
+  b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+  assert.strictEqual(count(b5, '**Proposed solution:** Use X.'), 1, `T-925 (2) none FAIL: field must be added:\n${b5}`);
+  assert.ok(reportLine(res.stdout).includes('Proposed solution'), `T-925 (2) none FAIL: ${reportLine(res.stdout)}`);
+  assert.strictEqual(validatorStatus(root), 0, 'T-925 (2) none FAIL: validator healthy');
+  console.log(`T-925 --onto no existing field -> ${reportLine(res.stdout).trim()}`);
+
+  // (3) absent key and empty value leave the field untouched and unlisted.
+  for (const [name, extra] of [['absent', ''], ['empty', '\nproposed_solution:']]) {
+    root = withPS({ name: 'keep-' + name, insert: '**Proposed solution:** Keep me.\n\n' });
+    const before = block(read(root, 'BACKLOG.md'), 'T-5');
+    res = run(root, wrap(`title: Onto PS\nowner_role: developer\nverification_type: unit${extra}`), ['--onto', 'T-5']);
+    assert.strictEqual(res.status, 0, `T-925 (3) ${name} FAIL: ${res.stdout}\n${res.stderr}`);
+    b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+    assert.ok(b5.includes('**Proposed solution:** Keep me.\n\n**Problem:** Old problem paragraph one.'), `T-925 (3) ${name} FAIL: field must be untouched:\n${b5}`);
+    assert.ok(!reportLine(res.stdout).includes('Proposed solution'), `T-925 (3) ${name} FAIL: must not be listed: ${reportLine(res.stdout)}`);
+    assert.strictEqual(before.includes('Keep me.'), true);
+  }
+  console.log('Test T-925 passed: proposed_solution at registration and under --onto (bullet / paragraph / added / absent / empty)');
+}
+
 console.log('apply-decomposition --onto: all tests passed');

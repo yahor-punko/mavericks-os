@@ -50,7 +50,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 
 **Shared library** — `scripts/mavp-operator-lib.js` contains all parsing, rendering, and utility functions used by the operator scripts. Read it before adding new operator commands to avoid re-implementing existing helpers.
 
-**Sub-agent role definitions** — `.claude/agents/` contains per-role behavior specs (developer, qa, ux, product-docs, technical-writer, security-reviewer, frontend-design, ui-designer, exa-researcher, architect, analyst). Read these before briefing a sub-agent.
+**Sub-agent role definitions** — `.claude/agents/` contains per-role behavior specs (developer, qa, ux, product-docs, technical-writer, security-reviewer, frontend-design, ui-designer, exa-researcher, architect, analyst, marketer). Read these before briefing a sub-agent.
 
 **Skill reflection loop** — `docs/SKILL_OPTIMIZATION.md` defines the SkillOpt-inspired system that mines past task outcomes and proposes bounded edits to role specs. Run via `--reflect-skill <role>` at wave close. Proposals land in `SKILL_PROPOSALS/` and require human review before any spec change is applied.
 

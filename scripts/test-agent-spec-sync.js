@@ -509,6 +509,7 @@ function main() {
     'analyst',
     'architect',
     'exa-researcher',
+    'marketer',
     'qa',
     'security-reviewer',
     'ux',

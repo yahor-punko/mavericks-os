@@ -833,6 +833,269 @@ const REAL_COMMIT_SHORT = execFileSync('git', ['-C', REPO, 'rev-parse', '--short
   console.log('Test 12g passed: report-disabled and clause-disabled mutants lose the line / note [red]; restored source prints it [green]');
 }
 
+// ---------------------------------------------------------------------------
+// Part 13 (T-923) — the merged auto-stamp reads the whole Evidence field, and
+// a status move into qa_passed/merged/deployed_* prints a criteria reminder.
+//   (a) Evidence line `commit: abc1234` + an indented sub-bullet carrying
+//       `needs_fix_rounds: 1`: merged from qa_passed stamps NO 0, leaves one
+//       token (value 1) and the validator reader finds no conflict.
+//   (b) --needs-fix-rounds 2 on that block: exactly one token, value 2.
+//   (c) no token anywhere: 0 stamped on merged only; a token only in a
+//       top-level Notes field: 0 stamped and one line names the Notes value
+//       and the --needs-fix-rounds flag.
+//   (d) one fixture table fed to BOTH the stamp's presence predicate and
+//       checkConflictingNeedsFixRounds, so the two readers cannot drift.
+//   (e) reminder: open tasks whose criteria cite the moved id as a whole id.
+//   (f) named mutants: red runs, then green on the restored sources.
+// Expected values come from the acceptance contract, not from a run.
+// ---------------------------------------------------------------------------
+{
+  const env = { ...process.env, MAVERICKS_PROJECT_ROOT: REPO };
+  const stripAnsi = (t) => t.replace(/\x1b\[[0-9;]*m/g, '');
+  const {
+    readEvidenceNeedsFixRoundsValues,
+    findOpenTasksCitingId,
+  } = require('./mavp-operator-lib.js');
+  const { checkConflictingNeedsFixRounds, getFieldMultiline } = require('./mavp-validator.js');
+  const TOKEN_RE = /needs_fix_rounds:\s*\d+/gi;
+
+  const tsBlock = (taskId, status, evidenceLines, notes) => `### ${taskId} — Fixture task
+- **Status:** ${status}
+- **Owner role:** developer
+- **Verification type:** runtime
+- **Last verified by:** qa
+- **Evidence:** ${evidenceLines.join('\n')}
+- **Notes:** ${notes}
+`;
+  const writeStamp = (taskId, status, evidenceLines, notes = '—') => {
+    writeUtf8(path.join(REPO, 'BACKLOG.md'), `# BACKLOG
+
+## Active Wave
+
+### ${taskId} — Fixture task
+- **Status:** ${status}
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** runtime
+`);
+    writeUtf8(path.join(REPO, 'TASK_STATUS.md'), `# TASK_STATUS
+
+## Active tasks
+
+${tsBlock(taskId, status, evidenceLines, notes)}
+## Recently completed tasks
+`);
+  };
+  const SUB = '  - 2026-11-20: Hold until release. needs_fix_rounds: 1';
+  const evidenceField = (taskId) => getFieldMultiline(readRawBlock(REPO, 'TASK_STATUS.md', taskId), 'Evidence') || '';
+  const conflictFindings = (taskId) =>
+    checkConflictingNeedsFixRounds([{ taskId, rawBlock: readRawBlock(REPO, 'TASK_STATUS.md', taskId) }]);
+
+  // (a)
+  writeStamp('T-930', 'qa_passed', ['commit: abc1234', SUB]);
+  const ra = runSetStatus(['T-930', 'merged', '--from', 'qa_passed'], REPO, env);
+  const evA = evidenceField('T-930');
+  assert.ok(!/needs_fix_rounds:\s*0/.test(evA), `Test 13a FAIL: no 0 may be stamped beside the sub-bullet count, got:\n${evA}`);
+  assert.deepStrictEqual(evA.match(TOKEN_RE), ['needs_fix_rounds: 1'], 'Test 13a FAIL: exactly the one sub-bullet token must remain');
+  assert.strictEqual(conflictFindings('T-930').length, 0, 'Test 13a FAIL: no conflicting_needs_fix_rounds finding expected');
+  assert.ok(!/needs_fix_rounds: 0 added/.test(stripAnsi(ra.output)), 'Test 13a FAIL: the stamp summary line must not print');
+  assert.strictEqual(taskStatusStatus(REPO, 'T-930'), 'merged', 'Test 13a FAIL: status must still move');
+  console.log('Test 13a passed: a sub-bullet needs_fix_rounds token suppresses the stamped 0');
+
+  // (b)
+  writeStamp('T-931', 'qa_passed', ['commit: abc1234', SUB]);
+  runSetStatus(['T-931', 'merged', '--needs-fix-rounds', '2'], REPO, env);
+  const evB = evidenceField('T-931');
+  assert.deepStrictEqual(evB.match(TOKEN_RE), ['needs_fix_rounds: 2'], `Test 13b FAIL: exactly one token, value 2, got:\n${evB}`);
+  assert.strictEqual(conflictFindings('T-931').length, 0, 'Test 13b FAIL: no conflict finding expected');
+  assert.ok(/Hold until release\./.test(evB), 'Test 13b FAIL: the sub-bullet prose must survive');
+  console.log('Test 13b passed: --needs-fix-rounds replaces the sub-bullet token in place');
+
+  // (c) no token anywhere / Notes-only token
+  writeStamp('T-932', 'qa_passed', ['commit: abc1234', '  - QA passed, nothing else']);
+  runSetStatus(['T-932', 'in_progress'], REPO, env);
+  assert.strictEqual(evidenceField('T-932').match(TOKEN_RE), null, 'Test 13c FAIL: a non-merged transition must not stamp');
+  writeStamp('T-932', 'qa_passed', ['commit: abc1234', '  - QA passed, nothing else']);
+  runSetStatus(['T-932', 'merged'], REPO, env);
+  assert.deepStrictEqual(evidenceField('T-932').match(TOKEN_RE), ['needs_fix_rounds: 0'], 'Test 13c FAIL: no token anywhere -> 0 stamped on merged');
+  writeStamp('T-933', 'qa_passed', ['commit: abc1234'], 'needs_fix_rounds: 3 recorded by hand');
+  const rn = runSetStatus(['T-933', 'merged'], REPO, env);
+  assert.deepStrictEqual(evidenceField('T-933').match(TOKEN_RE), ['needs_fix_rounds: 0'], 'Test 13c FAIL: a Notes-only token still gets the 0 stamped in Evidence');
+  const noteLines = stripAnsi(rn.output).split('\n').filter((l) => /Notes/.test(l) && /--needs-fix-rounds/.test(l) && /needs_fix_rounds: 3/.test(l));
+  assert.strictEqual(noteLines.length, 1, `Test 13c FAIL: exactly one line naming the Notes value and the flag, got:\n${rn.output}`);
+  console.log('Test 13c passed: no token -> 0 on merged only; Notes-only token -> 0 plus one naming line');
+
+  // (d) single fixture table -> predicate and validator reader
+  const table = [
+    ['inline only', ['needs_fix_rounds: 1'], '—', ['1']],
+    ['sub-bullet only', ['commit: abc1234', SUB], '—', ['1']],
+    ['inline 0 + sub-bullet 1', ['commit: abc1234 needs_fix_rounds: 0', SUB], '—', ['0', '1']],
+    ['two equal values', ['needs_fix_rounds: 0', '  - again needs_fix_rounds: 0'], '—', ['0', '0']],
+    ['Notes only', ['commit: abc1234'], 'needs_fix_rounds: 2', []],
+    ['digitless prose', ['commit: abc1234 needs_fix_rounds: N'], '—', []],
+    ['none', ['commit: abc1234'], '—', []],
+  ];
+  for (const [name, evLines, notes, expected] of table) {
+    const block = tsBlock('T-934', 'merged', evLines, notes);
+    const values = readEvidenceNeedsFixRoundsValues(block);
+    assert.deepStrictEqual(values, expected, `Test 13d FAIL (${name}): predicate values`);
+    const findings = checkConflictingNeedsFixRounds([{ taskId: 'T-934', rawBlock: block }]);
+    const conflict = new Set(values).size > 1;
+    assert.strictEqual(findings.length > 0, conflict, `Test 13d FAIL (${name}): validator finding must agree with the predicate's values`);
+    if (conflict) {
+      assert.ok(findings[0].message.includes(`(document order: ${values.join(', ')})`), `Test 13d FAIL (${name}): finding order must equal predicate order, got ${findings[0].message}`);
+    }
+  }
+  console.log('Test 13d passed: stamp predicate and checkConflictingNeedsFixRounds agree on every fixture');
+
+  // (e) reminder
+  const writeReminder = (t1Extra) => {
+    writeUtf8(path.join(REPO, 'BACKLOG.md'), `# BACKLOG
+
+## Active Wave
+
+### T-1 — Moved task
+- **Status:** dev_done
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** runtime
+${t1Extra}
+**Acceptance criteria:** (1) Nothing here.
+
+### T-2 — Cites the moved task
+- **Status:** planned
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** runtime
+
+**Acceptance criteria:** (1) Before the prod deploy of T-1 the baseline is recorded. (2) Other.
+
+### T-3 — Cites only a longer id
+- **Status:** planned
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** runtime
+
+**Acceptance criteria:** (1) Wait for T-10 to land. (2) Other.
+
+### T-4 — Deferred citer
+- **Status:** deferred
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** runtime
+
+**Acceptance criteria:** (1) After T-1 merges.
+
+### T-5 — Merged citer
+- **Status:** merged
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** runtime
+
+**Acceptance criteria:** (1) After T-1 merges.
+
+### T-10 — Longer id task
+- **Status:** dev_done
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** runtime
+
+**Acceptance criteria:** (1) Nothing here.
+`);
+    writeUtf8(path.join(REPO, 'TASK_STATUS.md'), `# TASK_STATUS
+
+## Active tasks
+
+${tsBlock('T-1', 'dev_done', ['commit: abc1234'], '—')}
+${tsBlock('T-10', 'dev_done', ['commit: abc1234'], '—')}
+## Recently completed tasks
+`);
+  };
+  // The validator report that follows the status/reminder lines names task ids
+  // too, so reminder assertions read only the text before it.
+  const preValidator = (t) => stripAnsi(t).split('# MavP Validator')[0];
+  const runOut = (args) => preValidator(runSetStatus(args, REPO, env).output);
+
+  writeReminder('');
+  const backlogBefore = readUtf8(path.join(REPO, 'BACKLOG.md'));
+  const r1 = runSetStatus(['T-1', 'qa_passed'], REPO, env);
+  const out1 = preValidator(r1.output);
+  assert.ok(/T-2 \(planned\) — Cites the moved task/.test(out1), `Test 13e FAIL: T-2 id/status/title expected, got:\n${out1}`);
+  assert.ok(out1.includes('(1) Before the prod deploy of T-1 the baseline is recorded.'), 'Test 13e FAIL: T-2 sentence (1) expected');
+  assert.ok(!out1.includes('(2) Other.'), 'Test 13e FAIL: a sentence without the id must not print');
+  for (const absent of ['T-3 (', 'T-4 (', 'T-5 (']) {
+    assert.ok(!out1.includes(absent), `Test 13e FAIL: ${absent} must not print, got:\n${out1}`);
+  }
+  assert.ok(out1.indexOf('Updated (1)') < out1.indexOf('Reminder'), 'Test 13e FAIL: reminder must follow the status lines');
+  // read-only + exit code: only the Status line of T-1 changed; exit code is the validator's.
+  const afterLines = readUtf8(path.join(REPO, 'BACKLOG.md')).split('\n');
+  const diffLines = backlogBefore.split('\n').filter((l, i) => l !== afterLines[i]);
+  assert.deepStrictEqual(diffLines, ['- **Status:** dev_done'], 'Test 13e FAIL: only T-1 Status may change in BACKLOG.md');
+  const vres = spawnSync(NODE_BIN, [path.join(SCRIPTS_DIR, 'mavp-validator.js'), REPO], { encoding: 'utf8' });
+  assert.strictEqual(r1.status, vres.status, 'Test 13e FAIL: exit code must be the validator exit code');
+
+  // moving T-10 never prints T-2; it prints its own citer T-3
+  writeReminder('');
+  const r10 = runOut(['T-10', 'qa_passed']);
+  assert.ok(!r10.includes('T-2 ('), 'Test 13e FAIL: moving T-10 must never print T-2');
+  assert.ok(/T-3 \(planned\)/.test(r10) && r10.includes('(1) Wait for T-10 to land.'), 'Test 13e FAIL: moving T-10 prints its own citer T-3');
+
+  // non-reminder status prints nothing; no matching task prints nothing
+  writeReminder('');
+  assert.ok(!runOut(['T-1', 'in_progress']).includes('Reminder'), 'Test 13e FAIL: in_progress must print no reminder');
+  writeReminder('');
+  assert.deepStrictEqual(findOpenTasksCitingId(readUtf8(path.join(REPO, 'BACKLOG.md')), 'T-99'), [], 'Test 13e FAIL: no match -> empty');
+  const rQuiet = runOut(['T-3', 'qa_passed']);
+  assert.ok(!rQuiet.includes('Reminder'), `Test 13e FAIL: nothing printed when no task matches, got:\n${rQuiet}`);
+
+  // moved task's own Prod prerequisites value
+  writeReminder('- **Prod prerequisites:** T-77, db-migration');
+  const rp = runOut(['T-1', 'merged']);
+  assert.ok(/T-1 Prod prerequisites: T-77, db-migration/.test(rp), `Test 13e FAIL: own Prod prerequisites expected, got:\n${rp}`);
+  console.log('Test 13e passed: criteria reminder lists whole-id citers only, read-only, validator exit code');
+
+  // (f) Named mutants (unconditional restore), red then green.
+  const origSS = readUtf8(SET_STATUS_PATH);
+  const LIB_PATH = path.join(SCRIPTS_DIR, 'mavp-operator-lib.js');
+  const origLib = readUtf8(LIB_PATH);
+  const mutate = (file, orig, needle, replacement, fn) => {
+    assert.ok(orig.includes(needle), `Test 13 mutant setup FAIL: ${needle} not found`);
+    try {
+      writeUtf8(file, orig.replace(needle, replacement));
+      return fn();
+    } finally {
+      writeUtf8(file, orig);
+    }
+  };
+  // Red 1: inline-only presence test (the pre-T-923 predicate) -> stamp beside sub-bullet.
+  const red1 = mutate(SET_STATUS_PATH, origSS,
+    'if (readEvidenceNeedsFixRoundsValues(loc.rawBlock).length > 0) return markdown;',
+    "if (currentEvidence.includes('needs_fix_rounds:')) return markdown;",
+    () => { writeStamp('T-940', 'qa_passed', ['commit: abc1234', SUB]); runSetStatus(['T-940', 'merged'], REPO, env); return evidenceField('T-940'); });
+  assert.ok(/needs_fix_rounds:\s*0/.test(red1), 'Test 13 red-1 FAIL: the inline-only predicate must stamp 0 beside the sub-bullet');
+  // Red 2: in-place replacement disabled -> a second token is appended.
+  const red2 = mutate(SET_STATUS_PATH, origSS, 'if (inPlace.replaced) {', 'if (false) {',
+    () => { writeStamp('T-941', 'qa_passed', ['commit: abc1234', SUB]); runSetStatus(['T-941', 'merged', '--needs-fix-rounds', '2'], REPO, env); return evidenceField('T-941'); });
+  assert.strictEqual((red2.match(TOKEN_RE) || []).length, 2, 'Test 13 red-2 FAIL: disabled in-place replace must leave two tokens');
+  // Red 3: Notes line disabled.
+  const red3 = mutate(SET_STATUS_PATH, origSS, 'if (notesValues.length > 0) {', 'if (false) {',
+    () => { writeStamp('T-942', 'qa_passed', ['commit: abc1234'], 'needs_fix_rounds: 3'); return stripAnsi(runSetStatus(['T-942', 'merged'], REPO, env).output); });
+  assert.strictEqual(red3.split('\n').filter((l) => /Notes/.test(l) && /--needs-fix-rounds/.test(l)).length, 0, 'Test 13 red-3 FAIL: the Notes line must be gone');
+  // Red 4: whole-id boundary dropped -> T-1 matches inside T-10.
+  const red4 = mutate(LIB_PATH, origLib, '(?![A-Za-z0-9])`);', '`);',
+    () => { writeReminder(''); return runOut(['T-1', 'qa_passed']); });
+  assert.ok(red4.includes('T-3 ('), 'Test 13 red-4 FAIL: without the boundary T-3 (cites T-10) must wrongly print for T-1');
+  assert.strictEqual(readUtf8(SET_STATUS_PATH), origSS, 'Test 13 FAIL: set-status source must be restored');
+  assert.strictEqual(readUtf8(LIB_PATH), origLib, 'Test 13 FAIL: lib source must be restored');
+  // Green: restored sources pass the same probes.
+  writeStamp('T-943', 'qa_passed', ['commit: abc1234', SUB]);
+  runSetStatus(['T-943', 'merged'], REPO, env);
+  assert.ok(!/needs_fix_rounds:\s*0/.test(evidenceField('T-943')), 'Test 13 green FAIL');
+  writeReminder('');
+  assert.ok(!runOut(['T-1', 'qa_passed']).includes('T-3 ('), 'Test 13 green FAIL: restored boundary');
+  console.log('Test 13f passed: four mutants fail their assertions [red]; restored sources pass [green]');
+}
+
 fs.rmSync(REPO, { recursive: true, force: true });
 
-console.log('\nAll T-446 / T-608 / T-774 / T-779 / T-908 assertions passed.');
+console.log('\nAll T-446 / T-608 / T-774 / T-779 / T-908 / T-923 assertions passed.');

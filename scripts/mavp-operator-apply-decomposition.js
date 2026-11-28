@@ -13,6 +13,7 @@
  *   depends_on: —
  *   verification_type: runtime
  *   problem: One-sentence problem description.
+ *   proposed_solution: Optional; the architect's chosen approach.
  *   acceptance_criteria: What done looks like.
  *   evidence_expected: commit: <hash> branch: <name>
  *   ---
@@ -129,7 +130,7 @@ function parseTaskBlock(raw) {
     // Only capture known fields
     if ([
       'title', 'owner_role', 'depends_on', 'verification_type',
-      'problem', 'acceptance_criteria', 'evidence_expected',
+      'problem', 'proposed_solution', 'acceptance_criteria', 'evidence_expected',
       'requires_ux', 'requires_security_review', 'touches', 'type', 'repo', 'deploy',
     ].includes(key)) {
       task[key] = value;
@@ -305,6 +306,11 @@ function buildBacklogEntry(id, task, repoName) {
     lines.push('');
   }
 
+  if (task.proposed_solution) {
+    lines.push(`**Proposed solution:** ${task.proposed_solution}`);
+    lines.push('');
+  }
+
   if (task.acceptance_criteria) {
     lines.push(`**Acceptance criteria:** ${task.acceptance_criteria}`);
     lines.push('');
@@ -425,6 +431,7 @@ function rescopeBacklogBlock(block, task, repoName) {
   // Bold-paragraph fields: an empty value counts as absent (nothing to write).
   const paragraphs = [
     ['problem', 'Problem'],
+    ['proposed_solution', 'Proposed solution'],
     ['acceptance_criteria', 'Acceptance criteria'],
     ['evidence_expected', 'Evidence expected'],
   ];

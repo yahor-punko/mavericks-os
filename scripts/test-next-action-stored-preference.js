@@ -189,4 +189,46 @@ const merged = [{ id: 'T-7', title: 'done', status: 'merged', owner: 'developer'
   console.log('Test 9 passed: --agent stored directive survives archived-merged dependency; deferred does not');
 }
 
+// ---- T-924: next_action_displaced ----------------------------------------
+{ // Test 10: stored T-5 depends on T-4 (qa_passed); T-6 is eligible -> computed T-6 + displaced
+  const stored = 'T-5 → developer → do X';
+  const blocks = [
+    { id: 'T-4', title: 'dep', status: 'qa_passed' },
+    { id: 'T-5', title: 'gated', status: 'planned', dep: 'T-4' },
+    { id: 'T-6', title: 'eligible', status: 'planned' },
+  ];
+  const out = runAgent(makeProject('displaced-dep', blocks, { wave: 1, stage: 'execution', next_action: stored }));
+  assert.strictEqual(out.next_action, 'T-6 → developer → eligible', 'Test 10 FAIL: computed candidate must still win');
+  assert.strictEqual(out.next_action_source, 'computed');
+  assert.deepStrictEqual(out.next_action_displaced, { stored, task: 'T-5', reason: 'depends on T-4 (qa_passed)' }, 'Test 10 FAIL: displaced shape');
+  // with T-4 merged the directive is emitted stored and the field is absent
+  const out2 = runAgent(makeProject('displaced-dep-merged', [{ ...blocks[0], status: 'merged' }, blocks[1], blocks[2]],
+    { wave: 1, stage: 'execution', deploy_contours: 0, next_action: stored }));
+  assert.strictEqual(out2.next_action, stored, 'Test 10b FAIL');
+  assert.strictEqual(out2.next_action_source, 'stored');
+  assert.ok(!('next_action_displaced' in out2), 'Test 10b FAIL: displaced must be absent when stored wins');
+  console.log('Test 10 passed: displaced reports each unmet dependency with its status; absent once the dependency merged');
+}
+{ // Test 11: absent when no stored directive, no leading task id, or stale; reasons for other statuses
+  const eligible = { id: 'T-6', title: 'eligible', status: 'planned' };
+  const gone = (name, next_action, extra) => runAgent(makeProject(name, [eligible, ...(extra || [])], { wave: 1, stage: 'execution', deploy_contours: 0, next_action }));
+  for (const [name, na] of [['no-stored', null], ['no-id', 'finish the release notes'], ['stale', 'T-9 → developer → old']]) {
+    const o = gone(`displaced-${name}`, na, name === 'stale' ? [{ id: 'T-9', title: 'old', status: 'merged' }] : []);
+    assert.strictEqual(o.next_action, 'T-6 → developer → eligible', `Test 11 FAIL: ${name}`);
+    assert.ok(!('next_action_displaced' in o), `Test 11 FAIL: displaced must be absent for ${name}`);
+    if (name === 'stale') assert.strictEqual(o.next_action_stale, true);
+  }
+  const blocked = gone('displaced-blocked', 'T-8 → developer → x', [{ id: 'T-8', title: 'parked', status: 'blocked' }]);
+  assert.strictEqual(blocked.next_action_displaced.reason, 'status is blocked, not an eligible candidate', 'Test 11 FAIL: status reason');
+  const missing = gone('displaced-missing', 'T-77 → developer → x');
+  assert.strictEqual(missing.next_action_displaced.reason, 'not found in BACKLOG.md', 'Test 11 FAIL: not-found reason');
+  const multi = gone('displaced-multi', 'T-5 → developer → x', [
+    { id: 'T-3', title: 'a', status: 'planned' }, { id: 'T-4', title: 'b', status: 'qa_passed' },
+    { id: 'T-5', title: 'gated', status: 'planned', dep: 'T-3, T-4' }]);
+  assert.strictEqual(multi.next_action_displaced.reason, 'depends on T-3 (planned), T-4 (qa_passed)', 'Test 11 FAIL: each unmet dependency named');
+  // unit level: displaced key never present on the fallback / null results (also covered by Test 5 deepStrictEqual)
+  assert.ok(!('displaced' in resolveNextAction(merged, planned, 'T-2 → developer → do B')), 'Test 11 FAIL: no displaced when stored wins');
+  console.log('Test 11 passed: displaced absent for no/leading-id-less/stale directive; status and not-found reasons');
+}
+
 console.log('All T-807 tests passed');

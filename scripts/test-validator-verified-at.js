@@ -26,6 +26,19 @@
 //   9. case-3 shape in a depth-1 clone              -> no finding
 //  10. commit annotated with a known other repo id  -> skipped
 //  11. token grammar (extractVerifiedAtHashes)
+//
+// T-926 — verified_at_missing (warning): a requires-ux task at qa_passed or a
+// terminal status whose Evidence holds no verified_at token as
+// extractVerifiedAtHashes() reads it. Cases 12-18 run the full validator CLI on
+// fixture BACKLOG.md / TASK_STATUS.md pairs:
+//  12. requires ux at qa_passed, Evidence `ux: pass frames: f1` -> one finding, exit 1
+//  13. same plus `verified_at: abc1234`                           -> no finding, exit 0
+//  14. no Requires ux at qa_passed                                -> no finding
+//  15. requires ux at ux_passed / ready_for_qa                    -> no finding
+//  16. requires ux task in an archived wave                       -> no finding
+//  17. only `deploy_verified_at: abc1234`                         -> still one finding
+//  18. requires ux at a terminal status (merged)                  -> one finding;
+//      deprecated / deferred / superseded tasks                   -> none; never exit 2
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -307,6 +320,89 @@ function buildContentAfterV(name) {
   assert.deepStrictEqual(extractVerifiedAtHashes('verified_at: abc1234 verified_at: 1234567'), ['abc1234', '1234567'], 'Case 11g FAIL: every token is read');
   assert.deepStrictEqual(extractVerifiedAtHashes(null), [], 'Case 11h FAIL: null evidence');
   console.log('Case 11 passed: extractVerifiedAtHashes() grammar');
+}
+
+// ---------------------------------------------------------------------------
+// T-926 cases 12-18: verified_at_missing. Expected values come from the
+// contract (docs/core/TASK_LIFECYCLE.md final-verification token), not from
+// observed output.
+// ---------------------------------------------------------------------------
+const VAM = 'verified_at_missing';
+
+function uxFixture({ status, requiresUx = true, evidence, archived = false, supersededBy = null }) {
+  const root = path.join(TMP_DIR, `vam-${(fixtureCounter += 1)}`);
+  fs.mkdirSync(root, { recursive: true });
+  const backlogBlock = `### T-926 — Fixture ux task\n- **Status:** ${status}\n- **Repo:** this-repo\n- **Verification type:** visual\n${requiresUx ? '- **Requires ux:** true\n' : ''}${supersededBy ? `- **Superseded by:** ${supersededBy}\n` : ''}`;
+  fs.writeFileSync(
+    path.join(root, 'BACKLOG.md'),
+    archived ? `# BACKLOG\n\n## Active Wave\n\n## Wave 1 — Archived\n\n${backlogBlock}` : `# BACKLOG\n\n## Active Wave\n\n${backlogBlock}`,
+    'utf8'
+  );
+  const tsBlock = `### T-926 — Fixture ux task\n\n- **Status:** ${status}\n- **Repo:** this-repo\n- **Verification type:** visual\n- **Evidence:** ${evidence}\n`;
+  fs.writeFileSync(path.join(root, 'TASK_STATUS.md'), `# TASK_STATUS\n\n## Active tasks\n\n${tsBlock}\n## Recently completed tasks\n\n`, 'utf8');
+  const result = spawnSync(process.execPath, [VALIDATOR_SCRIPT, root, '--json'], { cwd: root, encoding: 'utf8', env: GIT_ENV });
+  let all;
+  try {
+    all = JSON.parse(result.stdout).comparison.findings;
+  } catch (error) {
+    assert.fail(`validator output was not parseable JSON (exit ${result.status}): ${error.message}\n${result.stdout}\n${result.stderr}`);
+  }
+  return { code: result.status, findings: all.filter((f) => f.checkName === VAM), all };
+}
+
+{
+  const { code, findings } = uxFixture({ status: 'qa_passed', evidence: 'ux: pass frames: f1' });
+  assert.strictEqual(findings.length, 1, `Case 12 FAIL: expected one ${VAM} finding, got ${JSON.stringify(findings)}`);
+  assert.strictEqual(findings[0].taskId, 'T-926', 'Case 12 FAIL: the finding must name the task');
+  assert.strictEqual(findings[0].severity, 'warning', 'Case 12 FAIL: severity must be warning');
+  assert.strictEqual(code, 1, `Case 12 FAIL: expected exit 1, got ${code}`);
+  assert.ok(/hash of the commit the final verification pass ran on/.test(findings[0].suggestedAction), `Case 12 FAIL: suggestedAction must say to record the hash of the commit the final verification pass ran on, got: ${findings[0].suggestedAction}`);
+  console.log('Case 12 passed: requires-ux qa_passed task without verified_at -> one warning, exit 1');
+}
+
+{
+  const { code, findings } = uxFixture({ status: 'qa_passed', evidence: 'ux: pass frames: f1 verified_at: abc1234' });
+  assert.deepStrictEqual(findings, [], `Case 13 FAIL: verified_at present must remove the finding, got ${JSON.stringify(findings)}`);
+  assert.strictEqual(code, 0, `Case 13 FAIL: expected exit 0, got ${code}`);
+  console.log('Case 13 passed: adding verified_at removes the finding, exit 0');
+}
+
+{
+  const { findings } = uxFixture({ status: 'qa_passed', requiresUx: false, evidence: 'ux: pass frames: f1' });
+  assert.deepStrictEqual(findings, [], `Case 14 FAIL: a task without Requires ux must not be judged, got ${JSON.stringify(findings)}`);
+  console.log('Case 14 passed: a task without Requires ux is never judged');
+}
+
+for (const status of ['ux_passed', 'ready_for_qa']) {
+  const { findings } = uxFixture({ status, evidence: 'ux: pass frames: f1' });
+  assert.deepStrictEqual(findings, [], `Case 15 FAIL: ${status} is before qa_passed and must not be judged, got ${JSON.stringify(findings)}`);
+}
+console.log('Case 15 passed: ux_passed and ready_for_qa are not judged');
+
+{
+  const { findings } = uxFixture({ status: 'qa_passed', evidence: 'ux: pass frames: f1', archived: true });
+  assert.deepStrictEqual(findings, [], `Case 16 FAIL: an archived-wave task must not be judged, got ${JSON.stringify(findings)}`);
+  console.log('Case 16 passed: an archived-wave task is not judged');
+}
+
+{
+  const { findings } = uxFixture({ status: 'qa_passed', evidence: 'ux: pass frames: f1 deploy_verified_at: abc1234' });
+  assert.strictEqual(findings.length, 1, `Case 17 FAIL: deploy_verified_at must not satisfy the check, got ${JSON.stringify(findings)}`);
+  console.log('Case 17 passed: deploy_verified_at alone still yields the finding');
+}
+
+{
+  // commit: present so the unrelated merged_missing_commit_field failure does not decide the exit code.
+  const merged = uxFixture({ status: 'merged', evidence: 'ux: pass frames: f1 commit: abc1234' });
+  assert.strictEqual(merged.findings.length, 1, `Case 18a FAIL: a terminal-status task without the token must fire, got ${JSON.stringify(merged.findings)}`);
+  assert.notStrictEqual(merged.code, 2, 'Case 18a FAIL: the check must never yield exit 2');
+  for (const status of ['deprecated', 'deferred']) {
+    const { findings } = uxFixture({ status, evidence: 'ux: pass frames: f1' });
+    assert.deepStrictEqual(findings, [], `Case 18b FAIL: ${status} must be skipped, got ${JSON.stringify(findings)}`);
+  }
+  const superseded = uxFixture({ status: 'qa_passed', evidence: 'ux: pass frames: f1', supersededBy: 'T-927' });
+  assert.deepStrictEqual(superseded.findings, [], `Case 18c FAIL: a superseded task must be skipped, got ${JSON.stringify(superseded.findings)}`);
+  console.log('Case 18 passed: terminal status fires; deprecated/deferred/superseded skipped; never exit 2');
 }
 
 fs.rmSync(TMP_DIR, { recursive: true, force: true });

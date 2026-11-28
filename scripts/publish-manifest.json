@@ -7,6 +7,7 @@
     ".claude/agents/developer.md",
     ".claude/agents/exa-researcher.md",
     ".claude/agents/frontend-design.md",
+    ".claude/agents/marketer.md",
     ".claude/agents/product-docs.md",
     ".claude/agents/qa.md",
     ".claude/agents/security-reviewer.md",
@@ -328,6 +329,7 @@
     "docs/rca/2026-07-publish-manifest-registration.md": "per-incident RCA record (T-399), not framework content shipped to adopters",
     "docs/rca/2026-07-subagent-truncation-cap-hits.md": "per-incident RCA record (T-551), not framework content shipped to adopters",
     "docs/audits/2026-08-unintegrated-worktrees.md": "per-incident audit record (T-655) — this repo's own worktree disposition history, not framework content shipped to adopters",
+    "docs/audits/2026-11-subagent-turn-budget-hook-probe.md": "harness measurement record (T-933) — this repo's own probe of sub-agent hook reach, not framework content shipped to adopters",
     "docs/rca/2026-08-operator-channel-state-artifacts.md": "per-incident RCA record (T-627), not framework content shipped to adopters"
   },
   "preserve": {

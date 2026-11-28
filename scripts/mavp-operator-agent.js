@@ -294,7 +294,10 @@ function normalizeStaticNextAction(value) {
 }
 
 /**
- * @returns {{value: string|null, source: 'stored'|'computed'|'fallback'|null}}
+ * T-924: when the stored directive's leading task id is NOT an eligible candidate and a
+ * computed candidate wins instead, the result also carries `displaced`
+ * ({stored, task, reason}); the key is absent in every other case.
+ * @returns {{value: string|null, source: 'stored'|'computed'|'fallback'|null, displaced?: {stored: string, task: string, reason: string}}}
  */
 function resolveNextAction(activeTasks, plannedTasks, staticFallback) {
   staticFallback = normalizeStaticNextAction(staticFallback);
@@ -306,6 +309,8 @@ function resolveNextAction(activeTasks, plannedTasks, staticFallback) {
   // is still satisfied when its BACKLOG.md block — in ANY section — is terminal-completed.
   const BACKLOG_DONE_STATUSES = new Set(['merged', 'runtime_verified', 'deployed_dev', 'deployed_prod']);
   const backlogDoneIds = new Set();
+  // T-924: every BACKLOG block's own status, so a displaced stored directive can name why.
+  const backlogStatusById = {};
   let backlogDeps = {};
   try {
     const backlog = readUtf8(BACKLOG_MD);
@@ -314,6 +319,7 @@ function resolveNextAction(activeTasks, plannedTasks, staticFallback) {
       const idMatch = block.match(/^###\s+(T-\d+)/m);
       const depMatch = block.match(/^- \*\*Depends on:\*\*\s+(.+)$/m);
       const statusMatch = block.match(/^- \*\*Status:\*\*\s+(\S+)/m);
+      if (idMatch && statusMatch) backlogStatusById[idMatch[1]] = statusMatch[1].toLowerCase();
       if (idMatch && statusMatch && BACKLOG_DONE_STATUSES.has(statusMatch[1].toLowerCase())) {
         backlogDoneIds.add(idMatch[1]);
       }
@@ -375,7 +381,26 @@ function resolveNextAction(activeTasks, plannedTasks, staticFallback) {
       return { value: staticFallback, source: 'stored' };
     }
     const { task } = allCandidates[0];
-    return { value: `${task.id} → ${task.owner} → ${task.title}`, source: 'computed' };
+    const result = { value: `${task.id} → ${task.owner} → ${task.title}`, source: 'computed' };
+    // T-924: a stored directive with a leading task id lost to the computed candidate
+    // because that task is not eligible — say so (additive; never changes which action wins).
+    if (storedIdMatch) {
+      const storedId = storedIdMatch[1];
+      const stateOf = id => backlogStatusById[id]
+        || (activeTasks.concat(plannedTasks || []).find(t => t.id === id) || {}).status
+        || null;
+      const unmet = (backlogDeps[storedId] || []).filter(dep => !mergedIds.has(dep) && !backlogDoneIds.has(dep));
+      let reason;
+      if (backlogStatusById[storedId] === undefined) {
+        reason = 'not found in BACKLOG.md';
+      } else if (backlogStatusById[storedId] === 'planned' && unmet.length > 0) {
+        reason = 'depends on ' + unmet.map(dep => `${dep} (${stateOf(dep) || 'not found'})`).join(', ');
+      } else {
+        reason = `status is ${backlogStatusById[storedId]}, not an eligible candidate`;
+      }
+      result.displaced = { stored: staticFallback, task: storedId, reason };
+    }
+    return result;
   }
 
   return staticFallback ? { value: staticFallback, source: 'fallback' } : { value: null, source: null };
@@ -890,6 +915,7 @@ function main() {
     blocker,
     next_action,
     ...(next_action != null ? { next_action_source } : {}),
+    ...(resolvedNextAction.displaced ? { next_action_displaced: resolvedNextAction.displaced } : {}),
     ...(next_action_stale ? { next_action_stale: true } : {}),
     ...(next_action_unverified ? { next_action_unverified: true } : {}),
     ...(next_action_volatile_facts.length > 0 ? { next_action_volatile_facts } : {}),

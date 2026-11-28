@@ -196,4 +196,16 @@ const base = {
   console.log('Test 7 passed: --agent --brief prints the brief; plain --agent still prints JSON');
 }
 
+// 8 (T-924). The stored directive --agent did not use prints directly after the Next action line.
+{
+  const displaced = { stored: 'T-5 → developer → do X', task: 'T-5', reason: 'depends on T-4 (qa_passed)' };
+  const l = lines(renderSessionBrief({ ...base, next_action_displaced: displaced }, { firstRun: false }));
+  const i = l.indexOf('Next action: T-001 → developer → do');
+  assert.ok(i >= 0, 'Test 8 FAIL: Next action line missing');
+  assert.strictEqual(l[i + 1], 'Stored next action not used: T-5 → developer → do X — depends on T-4 (qa_passed)', `Test 8 FAIL: line after Next action:\n${l.join('\n')}`);
+  const without = renderSessionBrief(base, { firstRun: false });
+  assert.ok(!without.includes('Stored next action not used'), 'Test 8 FAIL: line must be absent without the field');
+  console.log('Test 8 passed: displaced stored directive prints right after the Next action line');
+}
+
 console.log('\nAll T-888 session-brief assertions passed.');

@@ -395,6 +395,7 @@ function getSeverityForCheck(checkName) {
     config_check_missing: 'warning',
     visual_without_ux: 'warning',
     ux_evidence_missing: 'warning',
+    verified_at_missing: 'warning',
     dev_done_missing_branch: 'warning',
     architecture_doc_stale: 'warning',
     merged_missing_needs_fix_rounds: 'info',
@@ -1323,6 +1324,45 @@ function checkUxGate(backlogRecords, taskStatusRecords) {
           })
         );
       }
+    }
+  }
+  return findings;
+}
+
+/**
+ * verified_at_missing (T-926): warning when a requires-ux task has reached
+ * qa_passed or a TERMINAL_TASK_STATUSES member but its TASK_STATUS Evidence
+ * holds no `verified_at: <hash>` token as extractVerifiedAtHashes() reads it
+ * (so `deploy_verified_at: <hash>` does not satisfy it). Judged on the Requires
+ * ux field only: the token is what lets evidence_not_on_final_commit judge a
+ * UX-reviewed task, whose final pass otherwise has no recorded commit. Scope is
+ * the same as checkUxGate(): Active Wave BACKLOG records (deprecated, deferred
+ * and superseded skipped), one finding per task, never exit 2.
+ */
+function checkVerifiedAtMissing(backlogRecords, taskStatusRecords) {
+  const findings = [];
+  const taskStatusIndex = createTaskRecordIndex(taskStatusRecords);
+
+  for (const record of backlogRecords) {
+    if (record.status === 'deprecated' || record.status === 'deferred') continue;
+    if (record.supersededBy) continue;
+    const requiresUx = Boolean(record.requiresUx) && record.requiresUx.toLowerCase() === 'true';
+    if (!requiresUx) continue;
+    if (record.status !== 'qa_passed' && !TERMINAL_TASK_STATUSES.has(record.status)) continue;
+
+    const tsRecord = (taskStatusIndex.get(record.taskId) || [])[0] || null;
+    if (!tsRecord) continue;
+    const evidence = getFieldMultiline(tsRecord.rawBlock, 'Evidence');
+    if (extractVerifiedAtHashes(evidence).length === 0) {
+      findings.push(
+        createFinding({
+          checkName: 'verified_at_missing',
+          taskId: record.taskId,
+          message: `${record.taskId} has Requires ux: true and status ${record.status} but evidence has no verified_at: token`,
+          repairTarget: 'TASK_STATUS.md',
+          suggestedAction: 'Add "verified_at: <hash>" to the evidence field, recording the hash of the commit the final verification pass ran on (the shared checkout HEAD at which the last acceptance check ran).',
+        })
+      );
     }
   }
   return findings;
@@ -3387,6 +3427,8 @@ const CHECKS = [
   // UX gate (T-860): visual tasks need Requires ux; requires-ux tasks past ux_passed need a ux: evidence line.
   // Active Wave records only (all-wave set, which keeps merged tasks the ux_evidence_missing check must reach).
   { name: 'ux_gate', run: (ctx) => checkUxGate(ctx.backlogAllWaveRecords, [...ctx.taskStatusRecords, ...ctx.taskStatusRecentlyCompletedRecords]) },
+  // verified_at_missing (T-926): requires-ux tasks at qa_passed or terminal status need a verified_at: token. Same Active Wave feed as ux_gate.
+  { name: 'verified_at_missing', run: (ctx) => checkVerifiedAtMissing(ctx.backlogAllWaveRecords, [...ctx.taskStatusRecords, ...ctx.taskStatusRecentlyCompletedRecords]) },
   // Docs ref validator: warn on docs/[A-Z_]+.md refs in Evidence/Notes of merged tasks.
   { name: 'docs_refs', run: (ctx) => checkDocsRefs(ctx.taskStatusRecords) },
   // dev_done branch check: warn when dev_done evidence has commit: but no branch:.
@@ -3809,6 +3851,7 @@ module.exports = {
   recomputeComparisonAggregates,
   checkCommitReachable,
   checkEvidenceNotOnFinalCommit,
+  checkVerifiedAtMissing,
   extractVerifiedAtHashes,
   resolveTaskStatusRecordRepo,
   extractCommitHashesFromEvidence,
