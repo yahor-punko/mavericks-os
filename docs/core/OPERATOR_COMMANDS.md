@@ -72,6 +72,10 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
   - It suggests `--set-status <id> merged` without ever writing state itself.
   - It stands down by name (not silently) on a shallow clone.
   - See docs/core/TASK_LIFECYCLE.md "Wave-completion announcements (T-445)".
+- Merged-evidence refusal: booking a task `merged` here (`--mark-merged T-NNN[,T-MMM,...]` in non-interactive mode, or answering merged at the interactive prompt) moves it to "## Recently completed tasks", which the validator's merged-evidence check does not read, so this refusal is the only check on that path. A task in Active tasks whose Evidence lacks the field the validator requires for its verification type is not booked merged. It uses the same decision function as the validator and `--set-status`.
+  - Non-interactive: the WHOLE run is refused before its first write: exit 1, one line per offender naming the task, its verification type and the accepted field(s), with `--set-status T-NNN merged --commit <hash>` (after committing the work) and then a re-run of `--close-session` as the route. `BACKLOG.md`, `TASK_STATUS.md` and `PROCESS_STATE.json` stay byte-identical, git HEAD does not move and no session commit is made; a listed task that holds the field does not move either.
+  - Interactive: that one merged choice is declined (the same line, no Notes question) and the task stays at its status in Active tasks; the run continues with the next task.
+  - Not refused: a `--mark-merged` task whose Evidence holds the field, an id not in Active tasks (the skipped line, as before), a run without `--mark-merged`, and a task already inside the merged class (swept as before). For a task that is refused, use `--set-status` with `--commit`.
 - Use --interactive to force interactive mode.
 - Use --push to auto-push after the session commit on a non-interactive all-tasks-merged close (interactive mode unaffected — it already prompts).
 - It prints an `Advisories this close` recap (every advisory or warning that fired this close, or `none`) immediately before `Session closed.` on both paths.
@@ -112,6 +116,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 - Sets a task's status, and optionally its owner role, in BACKLOG.md and TASK_STATUS.md, then runs the validator.
 - Takes the task id, status and owner as positional arguments, or prompts for whatever is missing (a picker over the active tasks) when the id or status is omitted.
 - It changes status and owner only. To change a task's content (title, problem, acceptance criteria and the other fields) from an architect decomposition block, use `--apply-decomposition [FILE] --onto T-NNN`.
+- Merged-evidence refusal: it writes no Evidence, and a task it sets to `merged` moves to "## Recently completed tasks", which the validator's merged-evidence check does not read, so this refusal is the only check on that path. A move from outside the merged class (`merged`, `runtime_verified`, `deployed_dev`, `deployed_prod`) into it is refused when the task's existing Evidence lacks the field the validator requires. Exit 1, zero writes (both files byte-identical), one line naming the task, its verification type and the accepted field(s), with `--set-status T-NNN <status> --commit <hash>` (after committing the work) as the route. It uses the same decision function as the validator; see `--set-status` for the cases that are not refused.
 
 ### --set-status
 
@@ -137,6 +142,12 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
   - When omitted, needs_fix_rounds: 0 is still auto-stamped only on a merged transition, and only when no digit-valued `needs_fix_rounds:` token exists anywhere in that same Evidence extent (an inline token or a sub-bullet token suppresses it; a digitless mention such as `needs_fix_rounds: N` does not).
   - A count that sits only in a top-level Notes field does not suppress the stamp: the 0 is written to Evidence and one line names the Notes value and the `--needs-fix-rounds` flag that records the true count.
 - Reminder: when a run moves a task into `qa_passed`, `merged`, `deployed_dev` or `deployed_prod`, the command prints, after the status lines, every BACKLOG task at a non-terminal status (terminal statuses, `deprecated` and `deferred` are skipped) whose Acceptance criteria contain the moved task's id as a whole id (`T-1` does not match `T-10`). Each is listed with its id, status, title and each criteria sentence that contains the id. The moved task's own `Prod prerequisites` value is printed too when present. Nothing is printed when no task matches. The reminder is read-only and never changes the exit code.
+- Merged-evidence refusal: a run that moves a task from outside the merged class (`merged`, `runtime_verified`, `deployed_dev`, `deployed_prod`) into it is refused when the resulting Evidence would fail the validator's merged-evidence check (`merged_missing_commit_field`).
+  - The decision is the validator's own function, `evidenceSatisfiesMergedCheck()` in `scripts/mavp-validator.js`, evaluated on the in-memory result before the single file write, so `--commit` in the same run counts.
+  - A refusal exits 1 and prints one line per offender naming the task, its verification type, the accepted field(s) in the validator's own wording, and the order to follow: commit the work first, then re-run with `--commit` and that commit's hash. It writes nothing: BACKLOG.md and TASK_STATUS.md stay byte-identical and the validator is not run.
+  - In a batch, one offender refuses the whole run and every offender is listed. A task skipped by `--from` keeps its status and is never counted.
+  - Not refused: the same move with `--commit`; with no flag when Evidence already holds a `commit:` field or a valid `infra:` field; on an `artifact`-type task, an `artifact:` line (an `artifact:` line does not satisfy any other verification type); a task already inside the merged class, on a further move or on `--needs-fix-rounds` (the validator's exit 2 is reported as before); a task absent from TASK_STATUS.md.
+  - Why a refusal and not a commit-creating mode: the command writes the working tree only and never stages or commits, and a merged task with no commit field makes the pre-commit hook block the very commit that would supply the hash.
 - Explicit `--commit`/`--needs-fix-rounds` writes persist on a task already at the target status (summary line `Evidence updated, status unchanged (N): ...`).
 - A `--from`-skipped task receives no evidence write.
 - The auto-stamp still requires a genuine status transition (T-779).
@@ -164,6 +175,9 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
   - On `--status deferred` relocates an existing Active tasks entry OUT into the same "## Deferred tasks" section the close-session terminal-status sweep uses (created on demand), so a deferred task never lingers in Active tasks.
 - Both relocations move the block byte-for-byte — hand-edited Evidence/Notes survive verbatim, no skeleton regeneration, exactly one heading per task.
 - Preserves the task ID, fails fast on duplicate/missing ID.
+- Merged-evidence refusal: a `--status` in the merged class (`merged`, `runtime_verified`, `deployed_dev`, `deployed_prod`) is refused when the TASK_STATUS.md entry the run would leave behind lacks the field the validator requires for the task's verification type. Without it the task would sit in Active tasks at a merged-class status, the validator would exit 2 with `merged_missing_commit_field`, and the pre-commit hook would block the very commit that supplies the hash. Exit 1, zero writes (both files byte-identical), one line naming the task, its verification type and the accepted field(s), with `--set-status T-NNN <status> --commit <hash>` (after committing the work) as the route. It uses the same decision function as the validator and `--set-status`.
+  - An entry the run would CREATE (the task has no TASK_STATUS.md entry) directly at a merged-class status is refused the same way; its route is to run `--rescope-task T-NNN --status <a status outside the merged class>` first to create the entry, then `--set-status` with `--commit`. (The other commands that refuse such a move, `--set-status`, `--update-status`, `--update-task` and `--merge-task`, create no entry and do not refuse a task absent from TASK_STATUS.md.)
+  - Not refused: Evidence that already holds the field, an entry already inside the merged class (the repair route the validator's cross-section finding prints), any target outside the class, `--owner` or `--title` alone. For a refused task, use `--set-status` with `--commit`.
 - Validator runs once at the end.
 
 ### --update-status
@@ -173,6 +187,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 ```
 
 - Atomically set a single task's status in BACKLOG + TASK_STATUS (single-task predecessor of --set-status).
+- Merged-evidence refusal: it writes no Evidence, so a move from outside the merged class (`merged`, `runtime_verified`, `deployed_dev`, `deployed_prod`) into it is refused when the task's existing Evidence lacks the field the validator requires. Exit 1, zero writes, one line naming the task, its verification type and the accepted field(s), with `--set-status T-NNN <status> --commit <hash>` (after committing the work) as the route. It uses the same decision function as the validator and `--set-status`; see `--set-status` for the cases that are not refused.
 
 ### --merge-task
 
@@ -181,6 +196,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 ```
 
 - Promote a qa_passed task to merged with evidence.
+- Merged-evidence refusal: it moves the task to "## Recently completed tasks", which the validator's merged-evidence check does not read, so this refusal is the only check on that path. Answering `none` at the commit prompt with an evidence summary that holds no field the validator requires for the task's verification type is refused before the first write: exit 1, zero writes (both files byte-identical), one line naming the task, its verification type and the accepted field(s), with a re-run of `--merge-task` giving the commit's hash at the commit prompt (after committing the work) as the route. It uses the same decision function as the validator and `--set-status`; for a task that cannot supply the field in that way, use `--set-status T-NNN merged --commit <hash>`.
 
 ### --quick-merge
 
@@ -329,7 +345,8 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 ./scripts/mavp-operator --check-sync
 ```
 
-- Compare agent/skill files in known projects against mavericks source.
+- Compare agent/skill files in known projects against mavericks source. An agent spec is compared with the project's declared tool grants (`.claude/project-agent-tools.json`) applied: a spec that differs from source only by those grants reports no drift, a declared grant missing from the installed spec is reported with a `run --update` fix, and any other difference reports `content differs`. See `docs/core/BOOTSTRAP_GUIDE.md` — "Project tool grants".
+- Exit code: `--check-sync` exits 1 when the grant file has a refused problem (the problem the installer would refuse the run for), which is reported as drift of `.claude/project-agent-tools.json`; every other kind of drift keeps exit 0.
 - Adopter-run behaviour (T-894): an adopter wrapper exports `MAVERICKS_PROJECT_ROOT` as the adopter project root, so the script treats that variable as the framework root only when it names a framework source tree (a root holding `scripts/mavp-operator-lib.js`). Otherwise the framework is the checkout the script lives in, the header names that checkout, and the adopter project is checked too, listed first, followed by any projects named in `MAVERICKS_PROJECTS` or the projects list. With `MAVERICKS_PROJECT_ROOT` naming a framework source tree, or unset, the header and the project list are as before.
 - CLAUDE.md duplicate advisory (T-894): for each checked project that has a `CLAUDE.md` and is not itself a framework source tree, one summary line gives the `CLAUDE.md` size, its always-loaded size, and the characters removable now and after update, followed by one line per framework file naming its path, a state and the `CLAUDE.md` line ranges; a project with nothing to report gets a no-duplicates line, and a skipped project gets a skip line. `findClaudeMdOnDemandDuplicates()` in `mavp-operator-lib.js` computes it, with two tiers:
   - `verbatim`: a `CLAUDE.md` line of at least 40 trimmed characters that equals a line of a framework rule, skill or agent file. Floor: 40 characters.

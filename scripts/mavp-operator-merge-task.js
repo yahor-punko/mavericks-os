@@ -7,6 +7,9 @@
  * Collects commit hash + evidence summary, updates both artifacts, runs validator.
  *
  * Usage: ./scripts/mavp-operator --merge-task
+ *
+ * Answering 'none' at the commit prompt with an evidence summary that holds no
+ * field the validator accepts is refused (exit 1, zero writes) -- T-945.
  */
 
 const fs = require('node:fs');
@@ -20,6 +23,8 @@ const {
   locateTaskBlock,
   updateTaskField,
   handleHelpFlag,
+  findMergedEvidenceOffender,
+  formatMergedEvidenceRefusal,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
@@ -255,6 +260,22 @@ async function main() {
   const evidence = hasCommit
     ? `commit: ${commitHash} — ${evidenceSummary}`
     : evidenceSummary;
+
+  // Merged-evidence refusal (T-945): answering 'none' at the commit prompt
+  // with a summary that holds no accepted field would write a merged task
+  // without the Evidence field the validator requires. This refusal is the ONLY
+  // check on this path (T-949): --merge-task moves the task to "## Recently
+  // completed tasks", which the validator's merged-evidence check does not
+  // read, so the validator would not catch the write. Decided by the
+  // validator's own function on the in-memory result, before the first write.
+  const preStatus = updateTaskField(taskStatus, taskId, 'Status', 'merged');
+  const preEvidence = updateTaskField(preStatus.updated, taskId, 'Evidence', evidence);
+  const offender = findMergedEvidenceOffender(taskStatus, preEvidence.updated, taskId);
+  if (offender) {
+    console.error(`${RED}${formatMergedEvidenceRefusal(taskId, 'merged', offender, 'merge-task')}${RESET}`);
+    process.exitCode = 1;
+    return;
+  }
 
   // Update BACKLOG.md: change status from qa_passed to merged. Bounded to
   // the target block only (T-609) — a write that ultimately changes

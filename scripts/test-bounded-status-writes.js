@@ -258,14 +258,17 @@ async function runGroupsDE() {
 
 ${archivedBlock}`);
 
-  const { output } = await runMergeTask(DIR, ['T-970', 'none', 'verified new evidence text for T-970']);
+  // T-945: answering 'none' with a summary that holds no accepted field is now
+  // refused, so the run supplies a commit hash; the evidence assertion below
+  // keeps checking the new text and now also the commit field in front of it.
+  const { output } = await runMergeTask(DIR, ['T-970', 'abc1234', 'verified new evidence text for T-970']);
 
   const backlogAfter = readUtf8(path.join(DIR, 'BACKLOG.md'));
   const taskStatusAfter = readUtf8(path.join(DIR, 'TASK_STATUS.md'));
 
   assert.ok(/### T-970[\s\S]*?- \*\*Status:\*\* merged/.test(backlogAfter), `Group D FAIL: expected T-970's BACKLOG.md Status -> merged, got:\n${backlogAfter}`);
   assert.ok(
-    /### T-970[\s\S]*?- \*\*Evidence:\*\* verified new evidence text for T-970/.test(taskStatusAfter),
+    /### T-970[\s\S]*?- \*\*Evidence:\*\* commit: abc1234 — verified new evidence text for T-970/.test(taskStatusAfter),
     `Group D FAIL: expected T-970's TASK_STATUS.md entry to gain the new Evidence line, got:\n${taskStatusAfter}`
   );
   assert.ok(

@@ -9,6 +9,16 @@
  * Usage:
  *   ./scripts/mavp-operator --update-status T-NNN <status>
  *
+ * Merged-evidence refusal (T-945): this command writes no Evidence, so a move
+ * from OUTSIDE the merged class (merged, runtime_verified, deployed_dev,
+ * deployed_prod) INTO it is refused -- exit 1, zero writes, one line -- when the
+ * task's existing Evidence lacks the field the validator requires. The line
+ * names --set-status with --commit as the route (commit the work first, then
+ * --set-status T-NNN <status> --commit <hash>). Not refused: Evidence already
+ * holds a commit field, a valid infra field, or (artifact type) an artifact
+ * line; a task already inside the merged class. Same decision function as the
+ * validator's check and as --set-status.
+ *
  * Examples:
  *   ./scripts/mavp-operator --update-status T-113 dev_done
  *   ./scripts/mavp-operator --update-status T-042 ready_for_qa
@@ -19,7 +29,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execSync } = require('node:child_process');
-const { printRepoIdentityHeader, guardMutatingRoot, locateTaskBlock, updateTaskField, handleHelpFlag } = require('./mavp-operator-lib.js');
+const { printRepoIdentityHeader, guardMutatingRoot, locateTaskBlock, updateTaskField, handleHelpFlag, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
@@ -73,12 +83,14 @@ function locateTask(markdown, taskId) {
 function printUsage() {
   console.error(`${BOLD}Usage:${RESET} ./scripts/mavp-operator --update-status T-NNN <status>`);
   console.error(`${DIM}Valid statuses: ${VALID_STATUSES.join(', ')}${RESET}`);
+  console.error(`${DIM}Entering merged/runtime_verified/deployed_dev/deployed_prod without the required Evidence field is refused with zero writes: use --set-status T-NNN <status> --commit <hash> after committing the work${RESET}`);
 }
 
 const UPDATE_STATUS_USAGE = [
   'Usage: ./scripts/mavp-operator --update-status T-NNN <status>',
   '',
   'Atomically sets a task\'s status in BACKLOG.md and TASK_STATUS.md.',
+  'A move into merged, runtime_verified, deployed_dev or deployed_prod whose Evidence lacks the field the validator requires is refused (exit 1, zero writes): commit the work first, then use --set-status T-NNN <status> --commit <hash>.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
@@ -190,6 +202,16 @@ function main() {
       updatedTaskStatus = result.updated;
       taskStatusUpdated = true;
     }
+  }
+
+  // Merged-evidence refusal (T-945): decided on the in-memory result, before
+  // the first write, by the validator's own function. --update-status writes
+  // no Evidence, so the only route through is --set-status ... --commit.
+  const offender = findMergedEvidenceOffender(taskStatus, updatedTaskStatus, normalisedId);
+  if (offender) {
+    console.error(`${RED}${formatMergedEvidenceRefusal(normalisedId, newStatus, offender, 'update-status')}${RESET}`);
+    process.exitCode = 1;
+    return;
   }
 
   // Write files

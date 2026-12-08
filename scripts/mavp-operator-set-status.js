@@ -66,6 +66,19 @@
  *                   top-level Notes field does not suppress the stamp; one
  *                   line then names the Notes value and this flag.
  *
+ * Merged-evidence refusal (T-945): a run that moves a task from OUTSIDE the
+ * merged class (merged, runtime_verified, deployed_dev, deployed_prod) INTO it
+ * is refused when the resulting Evidence would fail the validator's
+ * merged-evidence check -- exit 1, one line per offender naming the task, its
+ * verification type and the accepted field(s) in the validator's wording, and
+ * ZERO writes to BACKLOG.md and TASK_STATUS.md (the validator is not run). The
+ * order to follow: commit the work first, then re-run with --commit <hash>.
+ * Not refused: the same move with --commit; with no flag when Evidence already
+ * holds a commit field, a valid infra field, or (artifact type) an artifact
+ * line; a task already inside the merged class (a further move or
+ * --needs-fix-rounds -- the validator's exit 2 is reported as before); a task
+ * skipped by --from. In a batch every offender is listed and nothing is written.
+ *
  * Reminder (T-923): when a run moves a task into qa_passed, merged,
  * deployed_dev or deployed_prod, the command prints after the status lines
  * every open BACKLOG task (not terminal, deprecated or deferred) whose
@@ -100,6 +113,8 @@ const {
   readNotesNeedsFixRoundsValues,
   replaceEvidenceNeedsFixRounds,
   findOpenTasksCitingId,
+  findMergedEvidenceOffender,
+  formatMergedEvidenceRefusal,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
@@ -335,6 +350,7 @@ function printUsage() {
   );
   console.error(`${DIM}  --from <status>  Precondition guard: skip tasks not currently at <status>${RESET}`);
   console.error(`${DIM}  --needs-fix-rounds <N>  N must match /^\\d+$/ — replaces an existing needs_fix_rounds: value in place, or inserts it, on any target status${RESET}`);
+  console.error(`${DIM}  Entering merged/runtime_verified/deployed_dev/deployed_prod without a commit:, infra: (or artifact: on artifact tasks) Evidence field is refused with zero writes: commit first, then re-run with --commit <hash>${RESET}`);
   console.error(`${DIM}Valid statuses: ${VALID_STATUSES.join(', ')}${RESET}`);
 }
 
@@ -342,6 +358,7 @@ const SET_STATUS_USAGE = [
   'Usage: ./scripts/mavp-operator --set-status T-NNN[,T-MMM,...] <status> [--commit <hash|HEAD>] [--branch <name>] [--from <status>] [--needs-fix-rounds <N>]',
   '',
   'Batch-updates status for one or more tasks in BACKLOG.md and TASK_STATUS.md.',
+  'A move into merged, runtime_verified, deployed_dev or deployed_prod whose resulting Evidence lacks the field the validator requires is refused (exit 1, zero writes): commit the work first, then re-run with --commit <hash>.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
@@ -642,6 +659,29 @@ function main() {
       );
       skipped.push(taskId);
     }
+  }
+
+  // Merged-evidence refusal (T-945): refuse the ENTIRE run, with zero writes,
+  // when it moves any task from outside the merged class into it and the
+  // resulting TASK_STATUS.md Evidence would fail the validator's
+  // merged-evidence check. The decision is the validator's own function
+  // (findMergedEvidenceOffender -> evidenceSatisfiesMergedCheck), evaluated on
+  // the in-memory result, so --commit, an existing commit field, a valid infra
+  // field and (artifact type) an artifact line all pass exactly as the
+  // validator would pass them. A task skipped by --from keeps its status, so
+  // it can never be an offender; a task already inside the merged class is not
+  // refused (the validator reports it as before).
+  const mergedEvidenceOffenders = [];
+  for (const taskId of normalisedIds) {
+    const offender = findMergedEvidenceOffender(taskStatusAsRead, taskStatus, taskId);
+    if (offender) mergedEvidenceOffenders.push({ taskId, verdict: offender });
+  }
+  if (mergedEvidenceOffenders.length > 0) {
+    for (const { taskId, verdict } of mergedEvidenceOffenders) {
+      console.error(`${RED}${formatMergedEvidenceRefusal(taskId, newStatus, verdict, 'set-status')}${RESET}`);
+    }
+    process.exitCode = 1;
+    return;
   }
 
   // Write files when either artifact differs from its as-read content (T-779 —

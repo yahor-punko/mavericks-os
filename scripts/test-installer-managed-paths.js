@@ -87,6 +87,20 @@ try {
     assert.strictEqual(isInstallerManagedPath('.claude/rules/project-x.md', opts), false);
   });
 
+  test('T-946: the adopter-owned grant file .claude/project-agent-tools.json is never managed, even with a same-path file in the framework tree', () => {
+    assert.strictEqual(lib.PROJECT_AGENT_TOOLS_REL, '.claude/project-agent-tools.json');
+    assert.strictEqual(isInstallerManagedPath('.claude/project-agent-tools.json', opts), false, 'no framework counterpart');
+    write(fw, '.claude/project-agent-tools.json', '{}\n');
+    assert.strictEqual(isInstallerManagedPath('.claude/project-agent-tools.json', opts), false, 'framework-side file of the same name');
+    assert.strictEqual(isInstallerManagedPath('./.claude/project-agent-tools.json', opts), false);
+    assert.strictEqual(isInstallerManagedPath('.claude/project-agent-tools.json'), false, 'default framework root');
+    // the grant-file name is not in any directory the installer copies
+    assert.ok(!CLAUDE_DIRS.includes('project-agent-tools.json'));
+    const r = partitionInstallerManaged(path.join(tmp, 'adopter-grants'), ['.claude/project-agent-tools.json'], opts);
+    assert.deepStrictEqual(r.framework, []);
+    assert.deepStrictEqual(r.kept, ['.claude/project-agent-tools.json']);
+  });
+
   test('the two hooks and the three synced script paths are managed', () => {
     assert.strictEqual(isInstallerManagedPath('.claude/hooks/pre-commit', opts), true);
     assert.strictEqual(isInstallerManagedPath('.claude/hooks/pre-push', opts), true);
@@ -100,6 +114,7 @@ try {
       '.claude/hooks/pre-commit.local',
       '.claude/settings.json',
       '.claude/settings.local.json',
+      '.claude/project-agent-tools.json',
       'docs/MODULES.md',
       'docs/REPO_MAP.md',
       'scripts/mavp-operator-lib.js',

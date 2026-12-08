@@ -39,6 +39,15 @@
  *     BACKLOG.md are a fail-fast error (non-zero exit) before any file is
  *     written.
  *
+ *   - A --status in the merged class (merged, runtime_verified, deployed_dev,
+ *     deployed_prod) is refused (exit 1, one line per refusal, no file written)
+ *     when the TASK_STATUS.md entry the run would leave behind lacks the
+ *     Evidence field the validator requires for the task's verification type,
+ *     including an entry this run would create at that status (T-949). Not
+ *     refused: Evidence already holding the field, an entry already inside the
+ *     merged class, any target outside the class, --owner / --title alone.
+ *     Supply the field with --set-status <T> <status> --commit <hash>.
+ *
  * The validator runs exactly once, at the end, after both files are written.
  * Its exit code is forwarded as this script's exit code
  * (0 = healthy, 1 = drifting, 2 = repair required).
@@ -68,6 +77,8 @@ const {
   extractBlockField,
   buildTaskStatusEntry,
   handleHelpFlag,
+  findMergedEvidenceOffender,
+  formatMergedEvidenceRefusal,
 } = require('./mavp-operator-lib.js');
 
 const RESET = '\x1b[0m';
@@ -231,6 +242,9 @@ const RESCOPE_TASK_USAGE = [
   '',
   'Atomically re-scopes or un-defers a task (moves it between Deferred Tasks and Active Wave).',
   'At least one of --status / --owner / --title is required.',
+  'A --status in the merged class (merged, runtime_verified, deployed_dev, deployed_prod) is refused,',
+  'with no file written, when the resulting TASK_STATUS.md Evidence lacks the field the validator requires;',
+  'supply it with --set-status T-NNN <status> --commit <hash>.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
@@ -507,6 +521,34 @@ function main() {
   // exist, the T-574/T-576 branches above enforce the same convention by
   // relocating it out of Active tasks (or Deferred tasks) rather than
   // leaving it behind.
+
+  // Merged-evidence refusal (T-949, the T-945 refusal for this command): a
+  // --status in the merged class (merged, runtime_verified, deployed_dev,
+  // deployed_prod) is refused, with zero writes, when the TASK_STATUS.md entry
+  // this run would leave behind lacks the Evidence field the validator
+  // requires. The move would otherwise leave the task in "## Active tasks" at
+  // a merged-class status with no accepted field, which the validator reports
+  // as merged_missing_commit_field (exit 2) and the pre-commit hook then
+  // blocks the very commit that would supply the hash. The decision is the
+  // validator's own function (findMergedEvidenceOffender ->
+  // evidenceSatisfiesMergedCheck), evaluated on the in-memory result before
+  // the first write. An entry this run CREATES directly at a merged-class
+  // status counts as a move from outside the class (absentBeforeIsOutside --
+  // the four T-945 commands never create an entry and do not take this
+  // option); an entry already inside the class is not refused (the validator's
+  // cross-section finding prints that repair route), and neither is any target
+  // outside the class or an --owner/--title-only run.
+  if (newStatus) {
+    const offender = findMergedEvidenceOffender(readUtf8(TASK_STATUS_MD), taskStatus, taskId, {
+      absentBeforeIsOutside: true,
+    });
+    if (offender) {
+      const route = taskStatusLoc.count === 0 ? 'rescope-task-created' : 'rescope-task';
+      console.error(`${RED}${formatMergedEvidenceRefusal(taskId, newStatus, offender, route)}${RESET}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
 
   writeUtf8(BACKLOG_MD, backlog);
   if (taskStatusChanged) {

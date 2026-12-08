@@ -516,7 +516,9 @@ const REAL_COMMIT_SHORT = execFileSync('git', ['-C', REPO, 'rev-parse', '--short
   // (b) absent field + --needs-fix-rounds 2 on `merged` yields a single
   // needs_fix_rounds: 2 — no 0 stamped beside it (the auto-stamp branch must
   // not also fire).
-  writeFixture(REPO, 'T-961', 'qa_passed', 'qa notes: no needs_fix_rounds yet');
+  // T-945: the fixture now carries a commit field (a move into merged with no
+  // accepted evidence field is refused); the assertions below are unchanged.
+  writeFixture(REPO, 'T-961', 'qa_passed', `qa notes: no needs_fix_rounds yet commit: ${REAL_COMMIT_SHORT} branch: main`);
   const rB = runSetStatus(['T-961', 'merged', '--needs-fix-rounds', '2'], REPO, env);
   assert.ok(!/Error:/.test(rB.output), `Test 10b FAIL: expected no error, got:\n${rB.output}`);
   assert.ok(/Evidence written: needs_fix_rounds: 2/.test(rB.output), `Test 10b FAIL: expected the explicit-write summary line, got:\n${rB.output}`);
@@ -532,7 +534,8 @@ const REAL_COMMIT_SHORT = execFileSync('git', ['-C', REPO, 'rev-parse', '--short
 
   // (c) absent field, no flag, merged yields needs_fix_rounds: 0 — existing
   // behaviour preserved byte-for-byte.
-  writeFixture(REPO, 'T-962', 'qa_passed', 'qa notes: no needs_fix_rounds yet either');
+  // T-945: fixture carries a commit field (see 10b); assertions unchanged.
+  writeFixture(REPO, 'T-962', 'qa_passed', `qa notes: no needs_fix_rounds yet either commit: ${REAL_COMMIT_SHORT} branch: main`);
   const rC = runSetStatus(['T-962', 'merged'], REPO, env);
   assert.ok(/Evidence: needs_fix_rounds: 0 added where absent/.test(rC.output), `Test 10c FAIL: expected the legacy stamp-0 summary line, got:\n${rC.output}`);
   const evC = taskStatusEvidence(REPO, 'T-962');
@@ -658,7 +661,7 @@ const REAL_COMMIT_SHORT = execFileSync('git', ['-C', REPO, 'rev-parse', '--short
 - **Owner role:** developer
 - **Verification type:** runtime
 - **Last verified by:** qa
-- **Evidence:** qa notes: batch test
+- **Evidence:** qa notes: batch test commit: ${REAL_COMMIT_SHORT} branch: main
 - **Notes:** —
 
 ### T-974 — Fixture same-status task

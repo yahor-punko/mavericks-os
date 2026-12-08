@@ -10,13 +10,16 @@
  *   ./scripts/mavp-operator --update-task T-012 merged
  *   ./scripts/mavp-operator --update-task T-012 in_progress developer
  *   ./scripts/mavp-operator --update-task  (interactive picker)
+ *
+ * A move into merged from outside the merged class whose Evidence lacks the
+ * field the validator requires is refused (exit 1, zero writes) -- T-945.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 const { execSync } = require('node:child_process');
-const { writeContextBundle, updateTaskField, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag } = require('./mavp-operator-lib.js');
+const { writeContextBundle, updateTaskField, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
@@ -90,6 +93,7 @@ const UPDATE_TASK_USAGE = [
   'Usage: ./scripts/mavp-operator --update-task [T-NNN <status> [<owner>]]',
   '',
   'Updates an existing task; without arguments it prompts interactively.',
+  'A move to merged whose Evidence lacks the field the validator requires is refused (exit 1, zero writes): use --set-status T-NNN merged --commit <hash> after committing the work.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
@@ -203,6 +207,20 @@ async function main() {
   // never silently changes the semantics of an already-completed record.
   if (newOwner) {
     applyField('Owner role', newOwner);
+  }
+
+  // Merged-evidence refusal (T-945): --update-task writes no Evidence, so a move
+  // into the merged class that leaves the Evidence without the field the
+  // validator requires is refused before the first write. Same decision
+  // function as the validator (evidenceSatisfiesMergedCheck). This refusal is
+  // the ONLY check on this path (T-949): --update-task moves a merged task to
+  // "## Recently completed tasks", and the validator's merged-evidence check
+  // does not read that section, so the validator would not catch the write.
+  const mergedOffender = findMergedEvidenceOffender(taskStatus, status, taskId);
+  if (mergedOffender) {
+    console.error(`${RED}${formatMergedEvidenceRefusal(taskId, newStatus, mergedOffender, 'update-task')}${RESET}`);
+    process.exitCode = 1;
+    return;
   }
 
   // Move to completed section if merged

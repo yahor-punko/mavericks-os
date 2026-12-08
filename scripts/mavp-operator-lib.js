@@ -4680,6 +4680,103 @@ function findOpenTasksCitingId(backlogMarkdown, movedId) {
 }
 
 /**
+ * Merged-evidence refusal support (T-945). A move INTO the merged class
+ * (merged, runtime_verified, deployed_dev, deployed_prod) from outside it is
+ * refused when the resulting TASK_STATUS.md block would fail the validator's
+ * merged-evidence check. The decision is made by the validator's own function
+ * (evidenceSatisfiesMergedCheck), on the validator's own reading of the
+ * block's Status, Verification type and Evidence, so the refusal can never
+ * disagree with the finding it prevents.
+ *
+ * Reads TASK_STATUS.md only: that is where the validator's check runs, so a
+ * task absent from it (or with a duplicate heading) is never an offender.
+ *
+ * @param {string} taskStatusMarkdown
+ * @param {string} taskId
+ * @returns {null|{status: string, inMergedClass: boolean, satisfied: boolean, typeLabel: string, fieldsText: string}}
+ */
+function readMergedEvidenceVerdict(taskStatusMarkdown, taskId) {
+  const {
+    TERMINAL_TASK_STATUSES,
+    getField,
+    getFieldMultiline,
+    getAcceptedEvidenceGuidance,
+    evidenceSatisfiesMergedCheck,
+  } = require('./mavp-validator.js');
+  const loc = locateTaskBlock(taskStatusMarkdown, taskId);
+  if (loc.count !== 1) return null;
+  const status = getField(loc.rawBlock, 'Status');
+  const verificationType = getField(loc.rawBlock, 'Verification type');
+  const evidence = getFieldMultiline(loc.rawBlock, 'Evidence');
+  const guidance = getAcceptedEvidenceGuidance(verificationType);
+  return {
+    status,
+    inMergedClass: TERMINAL_TASK_STATUSES.has(status),
+    satisfied: evidenceSatisfiesMergedCheck(evidence, verificationType),
+    typeLabel: guidance.typeLabel,
+    fieldsText: guidance.fieldsText,
+  };
+}
+
+/**
+ * True when moving taskId in TASK_STATUS.md from `beforeMarkdown` to
+ * `afterMarkdown` enters the merged class from outside it AND leaves the
+ * Evidence without the field the validator requires (T-945). Returns the
+ * verdict for the offender, null otherwise. A task already inside the merged
+ * class before the move is never an offender (the validator reports it as it
+ * always did).
+ *
+ * A task absent from `beforeMarkdown` is not an offender by default (the four
+ * T-945 commands never create an entry). `options.absentBeforeIsOutside`
+ * (T-949, --rescope-task only: it CREATES a skeleton entry) counts an entry
+ * that exists after the move but not before as a move from outside the class,
+ * so a created entry that lands directly at a merged-class status is refused.
+ */
+function findMergedEvidenceOffender(beforeMarkdown, afterMarkdown, taskId, options) {
+  const before = readMergedEvidenceVerdict(beforeMarkdown, taskId);
+  const after = readMergedEvidenceVerdict(afterMarkdown, taskId);
+  if (!after) return null;
+  if (!before) {
+    if (!(options && options.absentBeforeIsOutside)) return null;
+    if (locateTaskBlock(beforeMarkdown, taskId).count !== 0) return null;
+  } else if (before.inMergedClass) {
+    return null;
+  }
+  if (!after.inMergedClass) return null;
+  return after.satisfied ? null : after;
+}
+
+/**
+ * The one-line refusal printed per offender (T-945, T-949). `route` names the
+ * command that refused: 'set-status' (re-run with --commit); 'update-status',
+ * 'update-task' or 'rescope-task' (they write no Evidence, so the line names
+ * --set-status with --commit as the way through); 'rescope-task-created'
+ * (--rescope-task would have created the TASK_STATUS.md entry directly at the
+ * target status: create it outside the class first, then --set-status with
+ * --commit); 'merge-task' (give the commit's hash at its commit prompt); or
+ * 'close-session' (--set-status with --commit, then re-run --close-session;
+ * the line states no write outcome because interactive close-session keeps
+ * going after declining one choice).
+ */
+function formatMergedEvidenceRefusal(taskId, targetStatus, verdict, route) {
+  const what = `${taskId} (verification type: ${verdict.typeLabel}) cannot move to ${targetStatus}: Evidence lacks the required field - accepted field(s): ${verdict.fieldsText}.`;
+  const viaSetStatus = `commit the work first, then run --set-status ${taskId} ${targetStatus} --commit <that commit's hash>.`;
+  if (route === 'update-status' || route === 'update-task' || route === 'rescope-task') {
+    return `${what} --${route} writes no Evidence: ${viaSetStatus} No files were written.`;
+  }
+  if (route === 'rescope-task-created') {
+    return `${what} --rescope-task would create the TASK_STATUS.md entry directly at ${targetStatus} with no Evidence: run --rescope-task ${taskId} --status <a status outside the merged class, e.g. qa_passed> to create it; ${viaSetStatus} No files were written.`;
+  }
+  if (route === 'merge-task') {
+    return `${what} Commit the work first, then re-run --merge-task and give that commit's hash at the commit prompt. No files were written.`;
+  }
+  if (route === 'close-session') {
+    return `${what} --close-session writes no Evidence: ${viaSetStatus} Then re-run --close-session.`;
+  }
+  return `${what} Commit the work first, then re-run with --commit <that commit's hash>. No files were written.`;
+}
+
+/**
  * Remove a single-line `- **Field:** value` bullet from a raw task block
  * (T-912). The bounded counterpart of setBlockField() for "this field must
  * not exist": the bullet line and any directly following indented
@@ -5248,6 +5345,366 @@ function partitionInstallerManaged(root, paths, opts) {
     else kept.push(p);
   }
   return { kept, framework };
+}
+
+/**
+ * T-946 — adopter-declared tool grants for shipped agent specs.
+ *
+ * `.claude/project-agent-tools.json` is adopter-owned (the `project-` prefix
+ * precedent of `.claude/rules/project-*.md`): the installer only reads it. It
+ * maps a shipped role name to an array of tool entries; the installer appends
+ * each entry to the `tools:` line of the spec it writes, so a grant the
+ * adopter needs survives `--update`. ONE composing function
+ * (`composeAgentSpecContent`) serves the installer and `--check-sync`.
+ *
+ * Security properties, all enforced HERE and nowhere else (so they are
+ * auditable in one place):
+ *   1. Frontmatter injection — `validateToolEntry` refuses any line break
+ *      (LF, CR, VT, FF, NEL, LS, PS), control character, any code unit outside
+ *      printable ASCII (U+0020 to U+007E; one fixed reason, checked after the
+ *      line-break and control-character checks so those reasons stay as they
+ *      were), nested or unbalanced parenthesis, whitespace outside the
+ *      parentheses, text after the closing parenthesis, and the YAML-significant
+ *      `: ` / ` #` sequences. An entry is printable ASCII only. The composer
+ *      re-validates every entry it is about to write and throws, so a caller
+ *      that skipped the reader still cannot write a bad entry.
+ *   2. Deny bound — an entry whose tool name is on the shipped spec's
+ *      `deny-tools:` line, or is another name for a denied tool in
+ *      `DENIED_TOOL_ALIASES` (the one table the reader and the composer both
+ *      read: Task and Agent refuse each other and refuse the workflow tool
+ *      Workflow and its other name RunWorkflow, which the harness describes as
+ *      orchestrating subagents; Bash refuses the other shell and code-running
+ *      tools PowerShell, Monitor, REPL and Eval; MultiEdit and NotebookEdit are
+ *      refused when Edit or Write is denied; Write and Edit are each refused
+ *      only by their own name, because the shipped ui-designer spec grants
+ *      Write and denies Edit), is refused (the harness ignores `deny-tools:`,
+ *      so this is the only place the bound exists). Checked in the reader AND
+ *      the composer, against the framework source spec. The table was drawn
+ *      from the harness at version 2.1.337, by reading its built-in tool list,
+ *      its alias map and its shell-tool group. OUTSIDE THE BOUND: the bound
+ *      covers a denied tool's own name and the table's other names only.
+ *      It does NOT cover a Bash grant on a role that holds Bash (qa already
+ *      ships a node Bash grant that can write files, so refusing the widest
+ *      form would protect nothing) and it does NOT cover mcp__ entries; both
+ *      stay accepted and are pinned as accepted by the grant tests. A
+ *      scheduling or remote-trigger tool, a tool the harness adds later and any
+ *      tool not in the table are also outside the bound. The text inside an
+ *      entry's parentheses is not searched for tool names, because the harness
+ *      keeps a parenthesised argument whole when it splits a tools line, as
+ *      read in that version; an argument holding a comma or a tool name is
+ *      accepted as one entry and pinned as accepted by the grant tests.
+ *   3. Role-key handling — a role key is matched, by exact lookup in a Map,
+ *      against the file names ENUMERATED from the framework's
+ *      `.claude/agents/` directory. The key is never joined into a path, and a
+ *      `project-` prefixed name is never a shipped role.
+ *   4. Printed untrusted text — every untrusted string a report line carries
+ *      (role key, entry, entry read from an installed spec) goes through
+ *      `quoteForReport`, which backslash-u-escapes every code unit outside
+ *      printable ASCII (an astral character as its two surrogate escapes), so a
+ *      report line holds only U+0020 to U+007E. The installer's grant line and
+ *      the --check-sync missing-grant line quote their entries the same way. The
+ *      invalid-JSON line never echoes parser text beyond a line and column.
+ *   5. Non-regular grant file — `readProjectAgentToolGrants` refuses a grant
+ *      path that is a symbolic link, FIFO, directory or other non-regular file
+ *      with a fixed reason and never echoes target content. The file type is
+ *      checked on the opened descriptor (opened O_NOFOLLOW and O_NONBLOCK where
+ *      the platform has them), so there is no window between the type check
+ *      and the read in which the path can be swapped.
+ */
+const PROJECT_AGENT_TOOLS_REL = '.claude/project-agent-tools.json';
+// U+0085 (NEL) is a C1 control and is reported with the control-character reason.
+const TOOL_ENTRY_LINE_BREAK = /[\n\r\u000b\u000c\u2028\u2029]/;
+const TOOL_ENTRY_CONTROL = /[\u0000-\u0009\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
+// Every code unit quoteForReport escapes on top of what JSON.stringify already escapes:
+// all but printable ASCII (an astral character is matched as its two surrogates).
+const REPORT_UNSAFE = /[^\u0020-\u007e]/g;
+// Any code unit outside printable ASCII, for validateToolEntry.
+const TOOL_ENTRY_NON_ASCII = /[^\u0020-\u007e]/;
+
+/**
+ * T-950 — one table for the deny bound. Key: a lower-cased tool name that may
+ * be on a deny-tools line. Value: the other names refused with it (they
+ * address the same capability). Write and Edit are NOT symmetric: each is
+ * refused only by its own name (ui-designer ships Write and denies Edit).
+ */
+const DENIED_TOOL_ALIASES = {
+  // T-951 — the harness's shell group is Bash, PowerShell and Monitor; REPL and Eval run code.
+  bash: ['powershell', 'monitor', 'repl', 'eval'],
+  // Workflow (and its other name RunWorkflow) orchestrates subagents. Kept off the Bash key
+  // so a refusal of Workflow always names Agent (or Task).
+  agent: ['task', 'workflow', 'runworkflow'],
+  task: ['agent', 'workflow', 'runworkflow'],
+  edit: ['multiedit', 'notebookedit'],
+  write: ['multiedit', 'notebookedit'],
+};
+
+/**
+ * Map of every lower-cased name refused for a role -> the denied tool it
+ * stands for (its own name maps to itself). `denyNames` is the lower-cased
+ * deny-tools list of the spec.
+ */
+function refusedToolNames(denyNames) {
+  const refused = new Map();
+  for (const denied of Array.isArray(denyNames) ? denyNames : []) {
+    if (!refused.has(denied)) refused.set(denied, denied);
+    if (Object.prototype.hasOwnProperty.call(DENIED_TOOL_ALIASES, denied)) {
+      for (const other of DENIED_TOOL_ALIASES[denied]) if (!refused.has(other)) refused.set(other, denied);
+    }
+  }
+  return refused;
+}
+const TOOL_ENTRY_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
+/** Split a tools-line value on whitespace that sits outside parentheses. Never throws. */
+function splitToolTokens(value) {
+  const tokens = [];
+  let cur = '';
+  let depth = 0;
+  for (const ch of String(value == null ? '' : value)) {
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
+    if (depth === 0 && /\s/.test(ch)) {
+      if (cur) tokens.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+/**
+ * Locate a frontmatter key's line (`tools` or `deny-tools`) in the FIRST
+ * frontmatter block of a spec. Returns { value, end } (end = offset of the
+ * line's last content character + 1) or null.
+ */
+function locateFrontmatterLine(content, key) {
+  const fm = /^---\r?\n/.exec(content);
+  if (!fm) return null;
+  const rest = content.slice(fm[0].length);
+  const close = /\r?\n---[ \t]*(\r?\n|$)/.exec(rest);
+  const body = close ? rest.slice(0, close.index) : rest;
+  const m = new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(body);
+  if (!m) return null;
+  return { value: m[1], end: fm[0].length + m.index + m[0].length };
+}
+
+function toolEntryName(entry) {
+  const i = String(entry).indexOf('(');
+  return i === -1 ? String(entry) : String(entry).slice(0, i);
+}
+
+/** Lower-cased tool names on a spec's deny-tools line. */
+function denyToolNames(specContent) {
+  const loc = locateFrontmatterLine(specContent, 'deny-tools');
+  return loc ? splitToolTokens(loc.value).map((t) => toolEntryName(t).toLowerCase()) : [];
+}
+
+/**
+ * Reason an entry may not be written into a tools line, or null when it may.
+ * `denyNames` is the lower-cased deny-tools name list of the target spec.
+ */
+function validateToolEntry(entry, denyNames) {
+  if (typeof entry !== 'string') return 'entry is not a string';
+  if (TOOL_ENTRY_LINE_BREAK.test(entry)) return 'entry contains a line break';
+  if (TOOL_ENTRY_CONTROL.test(entry)) return 'entry contains a control character';
+  if (TOOL_ENTRY_NON_ASCII.test(entry)) return 'entry contains a character outside printable ASCII';
+  let depth = 0;
+  let closedAt = -1;
+  let nameEnd = entry.length;
+  for (let i = 0; i < entry.length; i += 1) {
+    const ch = entry[i];
+    if (ch === '(') {
+      if (depth >= 1) return 'entry has nested parentheses';
+      if (closedAt !== -1) return 'entry has more than one parenthesised group';
+      if (nameEnd === entry.length) nameEnd = i;
+      depth = 1;
+    } else if (ch === ')') {
+      if (depth === 0) return 'entry has unbalanced parentheses';
+      depth = 0;
+      closedAt = i;
+    } else if (/\s/.test(ch) && depth === 0) {
+      return 'entry has whitespace outside its parentheses';
+    } else if (depth === 0 && closedAt !== -1) {
+      return 'entry has text after its closing parenthesis';
+    }
+  }
+  if (depth !== 0) return 'entry has unbalanced parentheses';
+  const name = entry.slice(0, nameEnd);
+  if (!name) return 'entry has an empty tool name';
+  if (!TOOL_ENTRY_NAME.test(name)) return 'entry tool name has characters outside letters, digits, underscore, dot and hyphen';
+  if (nameEnd < entry.length && (entry.includes(': ') || entry.includes(' #'))) {
+    return 'entry contains ": " or " #", which the frontmatter parser reads as syntax';
+  }
+  const lower = name.toLowerCase();
+  const stands = refusedToolNames(denyNames).get(lower);
+  if (stands !== undefined) {
+    if (stands === lower) return `tool ${name} is on this role's deny-tools line in the framework source`;
+    const shown = stands.charAt(0).toUpperCase() + stands.slice(1);
+    return `tool ${name} stands for ${shown}, which is on this role's deny-tools line in the framework source`;
+  }
+  return null;
+}
+
+/** Map of shipped role name -> absolute spec path, enumerated from the framework source. */
+function listShippedAgentRoles(frameworkRoot) {
+  const roles = new Map();
+  const dir = path.join(frameworkRoot, '.claude', 'agents');
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (_err) { return roles; }
+  for (const n of names.sort()) {
+    if (!n.endsWith('.md') || n.startsWith('.') || n.startsWith('project-')) continue;
+    try { if (!fs.statSync(path.join(dir, n)).isFile()) continue; } catch (_err) { continue; }
+    roles.set(n.slice(0, -3), path.join(dir, n));
+  }
+  return roles;
+}
+
+function clipForReport(text) {
+  const s = String(text);
+  return s.length > 120 ? `${s.slice(0, 117)}...` : s;
+}
+
+/**
+ * Read and validate `<projectRoot>/.claude/project-agent-tools.json`. Reads
+ * only; never writes. Returns { present, grants: Map<role, string[]>,
+ * problems: [{ role, entry, reason }] } — `role`/`entry` are null for a
+ * file-level problem. `grants` is empty whenever `problems` is non-empty, so a
+ * caller that ignores problems still applies nothing.
+ */
+function readProjectAgentToolGrants(projectRoot, frameworkRoot) {
+  const out = { present: false, grants: new Map(), problems: [] };
+  const file = path.join(projectRoot, ...PROJECT_AGENT_TOOLS_REL.split('/'));
+  const NOT_REGULAR = 'grant file is not a regular file (a symbolic link, FIFO, directory or device is refused)';
+  let raw;
+  let fd = null;
+  try {
+    let st;
+    try {
+      st = fs.lstatSync(file);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return out;
+      throw err;
+    }
+    out.present = true;
+    if (!st.isFile()) {
+      out.problems.push({ role: null, entry: null, reason: NOT_REGULAR });
+      return out;
+    }
+    // Re-check on the opened descriptor: a path swapped for a link or FIFO after the lstat
+    // above fails the open (O_NOFOLLOW) or fails the fstat, and O_NONBLOCK keeps a FIFO from blocking.
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+    fd = fs.openSync(file, flags);
+    if (!fs.fstatSync(fd).isFile()) {
+      out.problems.push({ role: null, entry: null, reason: NOT_REGULAR });
+      return out;
+    }
+    raw = fs.readFileSync(fd, 'utf8');
+  } catch (err) {
+    out.present = true;
+    out.problems.length = 0;
+    const code = err && err.code ? err.code : 'error';
+    out.problems.push({ role: null, entry: null, reason: code === 'ELOOP' ? NOT_REGULAR : `file cannot be read (${code})` });
+    return out;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (_err) { /* nothing to do */ }
+    }
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+  } catch (err) {
+    // Parser text can quote the file's own content, so none of it is echoed: only the
+    // line and column, when this runtime's parser reports them as a trailing "(line L column C)".
+    const pos = /\(line (\d+) column (\d+)\)$/.exec(String(err && err.message));
+    out.problems.push({ role: null, entry: null, reason: pos ? `invalid JSON (line ${pos[1]} column ${pos[2]})` : 'invalid JSON' });
+    return out;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    out.problems.push({ role: null, entry: null, reason: 'top level is not a JSON object mapping a role name to an array of tool entries' });
+    return out;
+  }
+  const shipped = listShippedAgentRoles(frameworkRoot);
+  const grants = new Map();
+  for (const role of Object.keys(parsed)) {
+    const value = parsed[role];
+    if (!shipped.has(role)) {
+      out.problems.push({ role, entry: null, reason: 'key is not the name of a shipped agent spec' });
+      continue;
+    }
+    if (!Array.isArray(value) || !value.every((e) => typeof e === 'string')) {
+      out.problems.push({ role, entry: null, reason: 'value is not an array of strings' });
+      continue;
+    }
+    let deny = [];
+    try { deny = denyToolNames(fs.readFileSync(shipped.get(role), 'utf8')); } catch (_err) { deny = []; }
+    for (const entry of value) {
+      const reason = validateToolEntry(entry, deny);
+      if (reason) out.problems.push({ role, entry, reason });
+    }
+    grants.set(role, value.slice());
+  }
+  if (out.problems.length === 0) out.grants = grants;
+  return out;
+}
+
+/**
+ * A JSON-quoted, single-line rendering of untrusted text for a report line.
+ * JSON.stringify leaves DEL and every code point above U+007E raw (terminals and
+ * log readers treat some as line breaks, reorder the line or render nothing), so
+ * every code unit outside printable ASCII is escaped here too: the result holds
+ * only U+0020 to U+007E, and an astral character prints as its two surrogate escapes.
+ */
+function quoteForReport(text, noClip) {
+  return JSON.stringify(noClip ? String(text) : clipForReport(text)).replace(REPORT_UNSAFE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/** One report line (no colour, no line break) for a reader problem. */
+function formatGrantProblemLine(p) {
+  const role = p.role === null ? '-' : quoteForReport(p.role);
+  const entry = p.entry === null ? '-' : quoteForReport(p.entry);
+  return `${PROJECT_AGENT_TOOLS_REL}: role ${role} entry ${entry}: ${p.reason}`;
+}
+
+/**
+ * THE composing function (installer and --check-sync share it). Appends each
+ * declared entry that is not already on the spec's tools line, in declared
+ * order, one space apart, and changes no other byte. Throws, writing nothing,
+ * if any entry about to be appended fails `validateToolEntry` against the
+ * spec's own deny-tools line. Returns { content, applied }; with nothing to
+ * apply `content` is the input string unchanged.
+ */
+function composeAgentSpecContent(srcContent, entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return { content: srcContent, applied: [] };
+  const loc = locateFrontmatterLine(srcContent, 'tools');
+  if (!loc) throw new Error('agent spec has no tools line to extend');
+  const present = new Set(splitToolTokens(loc.value));
+  const deny = denyToolNames(srcContent);
+  const applied = [];
+  for (const entry of list) {
+    if (present.has(entry)) continue;
+    const reason = validateToolEntry(entry, deny);
+    if (reason) throw new Error(`refusing to write tool entry ${quoteForReport(entry)}: ${reason}`);
+    present.add(entry);
+    applied.push(entry);
+  }
+  if (applied.length === 0) return { content: srcContent, applied };
+  return { content: `${srcContent.slice(0, loc.end)} ${applied.join(' ')}${srcContent.slice(loc.end)}`, applied };
+}
+
+/**
+ * Entries on an installed spec's tools line that an update to `srcContent`
+ * plus `declared` would drop: not on the framework line and not declared.
+ */
+function removedToolEntries(dstContent, srcContent, declared) {
+  const dst = locateFrontmatterLine(dstContent, 'tools');
+  if (!dst) return [];
+  const src = locateFrontmatterLine(srcContent, 'tools');
+  const keep = new Set([...(src ? splitToolTokens(src.value) : []), ...(Array.isArray(declared) ? declared : [])]);
+  return [...new Set(splitToolTokens(dst.value).filter((t) => !keep.has(t)))];
 }
 
 /** T-781 — default `artifact_budgets.must_read_max_chars`. */
@@ -7685,6 +8142,15 @@ module.exports = {
   isFrameworkSourceTree,
   isInstallerManagedPath,
   partitionInstallerManaged,
+  PROJECT_AGENT_TOOLS_REL,
+  splitToolTokens,
+  validateToolEntry,
+  listShippedAgentRoles,
+  readProjectAgentToolGrants,
+  formatGrantProblemLine,
+  quoteForReport,
+  composeAgentSpecContent,
+  removedToolEntries,
   splitMustReadOversized,
   DEFERRED_TASK_STATUS_HEADING,
   detectPermissionModeConflict,
@@ -7784,6 +8250,9 @@ module.exports = {
   readNotesNeedsFixRoundsValues,
   replaceEvidenceNeedsFixRounds,
   findOpenTasksCitingId,
+  readMergedEvidenceVerdict,
+  findMergedEvidenceOffender,
+  formatMergedEvidenceRefusal,
   shortenSessionKey,
   splitTrajectoriesForReflect,
   summarizeTrajectories,

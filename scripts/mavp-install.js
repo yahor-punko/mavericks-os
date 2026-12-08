@@ -132,6 +132,8 @@ const {
   HOOK_NAMES, CLAUDE_DIRS, SYNC_SCRIPTS, PROJECT_FILES, BASH_FILE,
   computeRetirableWorkarounds, listIntakeItems, resolveIntakeDir,
   findClaudeMdOnDemandDuplicates,
+  PROJECT_AGENT_TOOLS_REL, readProjectAgentToolGrants, formatGrantProblemLine, quoteForReport,
+  composeAgentSpecContent, removedToolEntries,
 } = require('./mavp-operator-lib.js');
 
 const RESET = '\x1b[0m';
@@ -186,6 +188,51 @@ const ARTIFACT_TEMPLATES = [
   // ARCHITECTURE.md goes in docs/ — project fills in its own architecture details
   { template: 'ARCHITECTURE.md', target: path.join('docs', 'ARCHITECTURE.md') },
 ];
+
+/**
+ * T-946: write one shipped agent spec into the target, composing the adopter's
+ * declared tool grants (.claude/project-agent-tools.json, read-only here) onto
+ * its tools line via the lib's shared composeAgentSpecContent(). With no
+ * grant to apply the file is a byte-exact copy. `grantInfo` comes from
+ * readProjectAgentToolGrants() and was validated before any write; `role` is
+ * only ever used as a Map key, never joined into a path (srcPath/dstPath are
+ * built from the enumerated directory entry by the caller). Returns
+ * { applied, removed }: `applied` are the entries appended, `removed` the
+ * undeclared entries an overwrite of an existing target dropped.
+ */
+function writeAgentSpec(srcPath, dstPath, role, grantInfo, overwrite) {
+  const declared = grantInfo.grants.get(role) || [];
+  let removed = [];
+  if (overwrite && fs.existsSync(dstPath)) {
+    removed = removedToolEntries(readUtf8(dstPath) || '', fs.readFileSync(srcPath, 'utf8'), declared);
+  }
+  let applied = [];
+  if (declared.length > 0) {
+    const composed = composeAgentSpecContent(fs.readFileSync(srcPath, 'utf8'), declared);
+    applied = composed.applied;
+    if (applied.length > 0) {
+      fs.writeFileSync(dstPath, composed.content, 'utf8');
+      return { applied, removed };
+    }
+  }
+  fs.copyFileSync(srcPath, dstPath);
+  return { applied, removed };
+}
+
+function printGrantApplied(role, applied) {
+  for (const entry of applied) {
+    // `role` is an enumerated shipped role name. Each `entry` has passed validateToolEntry,
+    // so under today's validator the report escaper changes nothing but the quotes; it is
+    // here so a later loosening of the validator cannot put an unescaped entry on a line.
+    console.log(`  ${GREEN}grant${RESET}    ${role}: ${quoteForReport(entry, true)} ${DIM}(applied from ${PROJECT_AGENT_TOOLS_REL} to .claude/agents/${role}.md)${RESET}`);
+  }
+}
+
+function printGrantRemoved(relFile, removed) {
+  for (const entry of removed) {
+    console.log(`  ${YELLOW}removed${RESET}  ${relFile}: tool grant ${quoteForReport(entry, true)} is not declared in ${PROJECT_AGENT_TOOLS_REL} ${DIM}(add it there to keep it across --update)${RESET}`);
+  }
+}
 
 /**
  * Seed every missing ARTIFACT_TEMPLATES target in targetDir from templates/.
@@ -1615,6 +1662,24 @@ async function main() {
     return;
   }
 
+  // T-946: adopter-declared tool grants. Read and validated BEFORE any write, so an
+  // invalid .claude/project-agent-tools.json refuses install, --update and --check
+  // with exit 1 and a byte-identical target tree. The file is only ever read here.
+  // Self-install reads no grant file (the framework source IS the spec set); --strip
+  // never writes specs and ignores it.
+  let grantInfo = { present: false, grants: new Map(), problems: [] };
+  if (!selfInstall && !stripMode) {
+    grantInfo = readProjectAgentToolGrants(targetDir, path.join(FRAMEWORK_DIR, '..'));
+    if (grantInfo.problems.length > 0) {
+      for (const problem of grantInfo.problems) {
+        console.error(`${RED}refused${RESET}  ${formatGrantProblemLine(problem)}`);
+      }
+      console.error(`${RED}Refusing to proceed: ${grantInfo.problems.length} problem(s) in ${PROJECT_AGENT_TOOLS_REL}. Nothing was written.${RESET}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   // Check project-specific files
   const results = PROJECT_FILES.map(file => {
     const dst = readUtf8(path.join(targetScripts, file));
@@ -1676,9 +1741,19 @@ async function main() {
               updateDirRecursive(srcPath, dstPath, relPath);
             } else {
               const existed = fs.existsSync(dstPath);
-              fs.copyFileSync(srcPath, dstPath);
+              // T-946: a top-level shipped agent spec goes through the grant composer.
+              const isAgentSpec = dir === 'agents' && !relBase && entry.name.endsWith('.md');
+              const role = isAgentSpec ? entry.name.slice(0, -3) : null;
+              let written = { applied: [], removed: [] };
+              if (isAgentSpec) {
+                written = writeAgentSpec(srcPath, dstPath, role, grantInfo, true);
+                printGrantRemoved(`.claude/${dir}/${relPath}`, written.removed);
+              } else {
+                fs.copyFileSync(srcPath, dstPath);
+              }
               const label = existed ? `${YELLOW}updated${RESET}` : `${GREEN}new${RESET}   `;
               console.log(`  ${label}  .claude/${dir}/${relPath}`);
+              if (isAgentSpec) printGrantApplied(role, written.applied);
               updatedCount++;
             }
           }
@@ -2323,8 +2398,17 @@ async function main() {
           copyDirRecursive(srcPath, dstPath, relPath);
         } else {
           if (!fs.existsSync(dstPath)) {
-            fs.copyFileSync(srcPath, dstPath);
+            // T-946: a top-level shipped agent spec goes through the grant composer.
+            const isAgentSpec = dir === 'agents' && !relBase && entry.name.endsWith('.md');
+            const role = isAgentSpec ? entry.name.slice(0, -3) : null;
+            let applied = [];
+            if (isAgentSpec) {
+              applied = writeAgentSpec(srcPath, dstPath, role, grantInfo, false).applied;
+            } else {
+              fs.copyFileSync(srcPath, dstPath);
+            }
             console.log(`  ${GREEN}✓${RESET} .claude/${dir}/${relPath} ${DIM}(from mavericks)${RESET}`);
+            if (isAgentSpec) printGrantApplied(role, applied);
           }
         }
       }

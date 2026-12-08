@@ -29,7 +29,11 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 
 const { composePostToolUseHookCommand, isManagedPostToolUseCommand } = require('./mavp-install.js');
-const { findClaudeMdOnDemandDuplicates, isFrameworkSourceTree, handleHelpFlag } = require('./mavp-operator-lib.js');
+const {
+  findClaudeMdOnDemandDuplicates, isFrameworkSourceTree, handleHelpFlag,
+  PROJECT_AGENT_TOOLS_REL, readProjectAgentToolGrants, formatGrantProblemLine,
+  composeAgentSpecContent, quoteForReport,
+} = require('./mavp-operator-lib.js');
 
 /**
  * Resolve the framework root --check-sync compares against (T-894).
@@ -108,11 +112,35 @@ function walkDir(dirPath, ext) {
 }
 
 /**
+ * T-946: judge an installed agent spec that has declared grants against the
+ * content the installer would write (shared composeAgentSpecContent). Returns
+ * null when it matches, a reason naming --update when the only difference is
+ * declared grants absent from the tools line, and 'content differs' otherwise.
+ */
+function compareComposedAgentSpec(srcText, dstText, declared) {
+  try {
+    const expected = composeAgentSpecContent(srcText, declared);
+    if (dstText === expected.content) return null;
+    const missing = expected.applied.filter((entry) => composeAgentSpecContent(dstText, [entry]).applied.length === 1);
+    if (missing.length > 0 && composeAgentSpecContent(dstText, missing).content === expected.content) {
+      // Each entry has passed validateToolEntry (composeAgentSpecContent throws otherwise), so
+      // under today's validator the report escaper changes nothing but the quotes; it keeps
+      // a later loosening of the validator from putting an unescaped entry on this line.
+      return `declared grant missing from installed spec: ${missing.map((entry) => quoteForReport(entry, true)).join(' ')} — run --update`;
+    }
+  } catch (_err) {
+    // fall through: an uncomposable spec is simply a difference
+  }
+  return 'content differs';
+}
+
+/**
  * Compare a single sync target (e.g. .claude/agents) between mavericks source
  * and a project directory.
  * Returns array of { file, reason } for drifted files.
  */
-function compareSyncTarget(target, mavRoot, projectRoot) {
+function compareSyncTarget(target, mavRoot, projectRoot, grantInfoArg) {
+  const grantInfo = grantInfoArg || readProjectAgentToolGrants(projectRoot, mavRoot);
   const srcDir = path.join(mavRoot, target.src);
   const dstDir = path.join(projectRoot, target.src);
 
@@ -129,6 +157,19 @@ function compareSyncTarget(target, mavRoot, projectRoot) {
 
     if (!fs.existsSync(dstPath)) {
       drifted.push({ file: path.join(target.src, relFile), reason: 'missing in project' });
+      continue;
+    }
+
+    // T-946: an agent spec is compared against what the installer WRITES — the
+    // framework spec with the project's declared tool grants composed onto its tools
+    // line, by the same lib function the installer uses. Everything else compares
+    // against the source file as before.
+    const declared = target.src === '.claude/agents' && relFile.endsWith('.md') && !relFile.includes(path.sep)
+      ? grantInfo.grants.get(relFile.slice(0, -3))
+      : null;
+    if (declared && declared.length > 0) {
+      const verdict = compareComposedAgentSpec(fs.readFileSync(srcPath, 'utf8'), fs.readFileSync(dstPath, 'utf8'), declared);
+      if (verdict) drifted.push({ file: path.join(target.src, relFile), reason: verdict });
       continue;
     }
 
@@ -377,10 +418,16 @@ function renderClaudeMdDuplicateLines(result) {
 
 function checkProject(projectPath) {
   const drifted = [];
+  // T-946: an invalid grant file cannot be composed, and --update would refuse it, so each
+  // problem is reported as drift (same line the installer prints) and no grant is applied.
+  const grantInfo = readProjectAgentToolGrants(projectPath, MAVERICKS_ROOT);
+  for (const problem of grantInfo.problems) {
+    drifted.push({ file: PROJECT_AGENT_TOOLS_REL, reason: formatGrantProblemLine(problem), refused: true });
+  }
   for (const target of SYNC_TARGETS) {
     const srcDir = path.join(MAVERICKS_ROOT, target.src);
     if (!fs.existsSync(srcDir) && target.optional) continue;
-    const results = compareSyncTarget(target, MAVERICKS_ROOT, projectPath);
+    const results = compareSyncTarget(target, MAVERICKS_ROOT, projectPath, grantInfo);
     drifted.push(...results);
   }
   return drifted;
@@ -436,6 +483,9 @@ function main() {
       console.log(`${GREEN}✓ ${BOLD}${label}${RESET}${GREEN} — all in sync${RESET}`);
     } else {
       anyDrift = true;
+      // T-950: a grant file the installer would refuse (--update exits 1) fails this run too;
+      // every other kind of drift keeps today's exit code.
+      if (drifted.some((item) => item.refused)) process.exitCode = 1;
       console.log(`${RED}✗ ${BOLD}${label}${RESET}${RED} — ${drifted.length} file(s) drifted:${RESET}`);
       for (const item of drifted) {
         console.log(`  ${YELLOW}${item.file}${RESET} ${DIM}(${item.reason})${RESET}`);
@@ -478,6 +528,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  compareSyncTarget,
   resolveFrameworkRoot,
   renderClaudeMdDuplicateLines,
   readMaverticksVersion,

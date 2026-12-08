@@ -14,6 +14,19 @@
  * Usage:
  *   ./scripts/mavp-operator --close-session
  *   ./scripts/mavp-operator --close-session --non-interactive [--summary "text"] [--mark-merged T-001,T-002]
+ *
+ * Merged-evidence refusal (T-949): booking a task merged here (--mark-merged,
+ * or the interactive merged choice) moves it to "## Recently completed tasks",
+ * which the validator's merged-evidence check does not read, so this command
+ * checks it itself, with the validator's own decision function. A task whose
+ * TASK_STATUS.md Evidence lacks the field the validator requires for its
+ * verification type is refused: non-interactive refuses the WHOLE run (exit 1,
+ * one line per offender, nothing written, no session commit); interactive
+ * declines that one choice (no Notes question, the task stays in Active tasks)
+ * and continues. Supply the field with --set-status <T> merged --commit <hash>
+ * after committing the work, then run --close-session again. Not refused: an
+ * id not in Active tasks, a run without --mark-merged, a task already inside
+ * the merged class (swept as before).
  */
 
 const fs = require('node:fs');
@@ -47,7 +60,7 @@ function resolveMavericksScriptsDir() {
 }
 
 const MAVERICKS_SCRIPTS_DIR = resolveMavericksScriptsDir();
-const { handleHelpFlag, normalizeDeployField, generateProcessStateMd, archiveActiveWaveInBacklog, archiveMergedTasksFromActiveWave, classifyNextAction, classifyWorktrees, formatWorktreeHygieneAdvisory, formatWorktreePruneSuggestion, parseActiveWaveMergedTitles, parseMidWaveArchivedTasks, resolvePermissionMode, printRepoIdentityHeader, guardMutatingRoot, parseRepoMap, getCommitHashesReachable, isShallowRepository, extractCommitHashesFromEvidence, buildReachableHashIndex, isHashReachable, isSelfHostedRoot, isTaskHeadingFor, headingLeadingTaskId, moveTaskBlockToSection, TERMINAL_SKIP_STATUSES, ARCHIVABLE_TERMINAL_STATUSES, DEFERRED_TASK_STATUS_HEADING, UnresolvableMainRefError, pruneStaleActiveSlices, parseFeedbackNotes, listIntakeItems, listFeedbackDrafts, formatFeedbackDraftLine, resolveIntakeDir, findPreviousCloseSessionCommit, FEEDBACK_ALIAS_PATTERN } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
+const { handleHelpFlag, normalizeDeployField, generateProcessStateMd, archiveActiveWaveInBacklog, archiveMergedTasksFromActiveWave, classifyNextAction, classifyWorktrees, formatWorktreeHygieneAdvisory, formatWorktreePruneSuggestion, parseActiveWaveMergedTitles, parseMidWaveArchivedTasks, resolvePermissionMode, printRepoIdentityHeader, guardMutatingRoot, parseRepoMap, getCommitHashesReachable, isShallowRepository, extractCommitHashesFromEvidence, buildReachableHashIndex, isHashReachable, isSelfHostedRoot, isTaskHeadingFor, headingLeadingTaskId, moveTaskBlockToSection, TERMINAL_SKIP_STATUSES, ARCHIVABLE_TERMINAL_STATUSES, DEFERRED_TASK_STATUS_HEADING, UnresolvableMainRefError, pruneStaleActiveSlices, parseFeedbackNotes, listIntakeItems, listFeedbackDrafts, formatFeedbackDraftLine, resolveIntakeDir, findPreviousCloseSessionCommit, FEEDBACK_ALIAS_PATTERN, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
 
 // T-530: checkVersionBump()'s release-awareness reads the public mirror's
 // tags EXCLUSIVELY through these check-changelog-frozen.js exports — never
@@ -2327,6 +2340,27 @@ function buildFeedbackCaptureAdvisory(root, options = {}) {
   }
 }
 
+/**
+ * Merged-evidence refusal for --close-session (T-949). Booking a task `merged`
+ * here moves it to "## Recently completed tasks", a section the validator's
+ * merged-evidence check does not read, so without this check a task could be
+ * committed at merged with no Evidence field the validator would otherwise
+ * require -- the bypass for a --set-status that has just refused it. The
+ * decision is the validator's own (findMergedEvidenceOffender ->
+ * evidenceSatisfiesMergedCheck), evaluated on the in-memory result of setting
+ * the Status to merged. A task already inside the merged class is never an
+ * offender (it is swept as before). Pure: no I/O.
+ *
+ * @param {string} taskStatusMarkdown - TASK_STATUS.md content as it stands
+ * @param {string} taskId
+ * @returns {string|null} the one-line refusal, or null when the move is allowed
+ */
+function buildMergedEvidenceRefusalLine(taskStatusMarkdown, taskId) {
+  const after = updateTaskStatusField(taskStatusMarkdown, taskId, 'Status', 'merged');
+  const offender = findMergedEvidenceOffender(taskStatusMarkdown, after, taskId);
+  return offender ? formatMergedEvidenceRefusal(taskId, 'merged', offender, 'close-session') : null;
+}
+
 async function runNonInteractive(args) {
   resetAdvisoryCollector();
   const today = new Date().toISOString().slice(0, 10);
@@ -2387,6 +2421,27 @@ async function runNonInteractive(args) {
   // T-438: tasks merged this run, tracked with their final status so BACKLOG.md
   // can be synced symmetrically (see syncBacklogMergedTasks doc comment).
   const mergedTaskRecords = [];
+
+  // Merged-evidence refusal (T-949): refuse the WHOLE run, before its first
+  // write, when any --mark-merged id that is in Active tasks would be booked
+  // merged without the Evidence field the validator requires -- every offender
+  // is listed, and a refused run leaves TASK_STATUS.md, BACKLOG.md and
+  // PROCESS_STATE.json untouched and makes no session commit. An id not in
+  // Active tasks is not an offender (it is skipped below, as before).
+  {
+    const refusals = [];
+    for (const taskId of [...new Set(args.markMerged)]) {
+      if (!activeTasks.some(t => t.id === taskId)) continue;
+      const line = buildMergedEvidenceRefusalLine(taskStatusContent, taskId);
+      if (line) refusals.push(line);
+    }
+    if (refusals.length > 0) {
+      for (const line of refusals) console.error(`${RED}${line}${RESET}`);
+      console.error(`${RED}--close-session refused: no files were written and no session commit was made.${RESET}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
 
   // Apply --mark-merged
   for (const taskId of args.markMerged) {
@@ -2791,6 +2846,15 @@ async function runInteractive() {
     const choice = answer.trim().toLowerCase();
 
     if (choice === 'm' || choice === 'merged') {
+      // T-949: decline this one choice when the task would be booked merged
+      // without the Evidence field the validator requires; the run continues
+      // and the task stays at its status in Active tasks (no Notes question).
+      const refusal = buildMergedEvidenceRefusalLine(updatedContent, task.id);
+      if (refusal) {
+        console.error(`${RED}${refusal}${RESET}`);
+        console.log(`  ${YELLOW}⚠ ${task.id} left at ${task.status} in Active tasks — the run continues${RESET}\n`);
+        continue;
+      }
       const notesAnswer = await prompt(rl, `  Notes (optional, enter to skip): `);
       const notes = notesAnswer.trim() || `Completed ${today}.`;
       updatedContent = updateTaskStatusField(updatedContent, task.id, 'Status', 'merged');
@@ -3034,6 +3098,9 @@ const CLOSE_SESSION_USAGE = [
   'End-of-session ritual: sweeps terminal tasks, writes the session summary and makes the',
   'session commit. Never advances the wave (--close-wave is the only wave-advance path) and',
   'never pushes on its own in non-interactive mode.',
+  'A task whose Evidence lacks the field the validator requires is not booked merged: --non-interactive',
+  'refuses the whole --mark-merged run (nothing written, no commit), --interactive declines that one',
+  'choice; supply the field with --set-status T-NNN merged --commit <hash>, then run --close-session again.',
   '--help prints this text and exits 0 before reading, writing or committing anything.',
 ];
 
@@ -3066,4 +3133,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory };
+module.exports = { buildMergedEvidenceRefusalLine, NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory };

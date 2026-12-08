@@ -463,6 +463,30 @@ function getAcceptedEvidenceGuidance(verificationType) {
   };
 }
 
+/**
+ * The ONE decision behind the merged-evidence check (T-945): does this Evidence
+ * text carry a field the validator accepts for a task in a merged-class status?
+ * `commit:` always counts; a valid `infra:` (an AWS ARN, a git hash, a Terraform
+ * serial or an @vN tag) counts; an `artifact:` line counts only for the
+ * `artifact` verification type. The merged_missing_commit_field /
+ * merged_missing_commit_format check below calls this, and so do the operator
+ * commands that refuse a move into the merged class (--set-status,
+ * --update-status, ...) -- one function, so the refusal can never disagree
+ * with the finding it is meant to prevent.
+ *
+ * @param {string|null} evidence  the Evidence field as getFieldMultiline reads it
+ * @param {string|null} verificationType  the task's declared verification type
+ * @returns {boolean}
+ */
+function evidenceSatisfiesMergedCheck(evidence, verificationType) {
+  const infraMatch = evidence && evidence.match(/infra:\s*(.+)/i);
+  const hasValidInfra = infraMatch && /arn:[a-z][a-z0-9:\/\-.*]+|[a-f0-9]{7,40}|serial[\/:\-]\d+|@v\d+/i.test(infraMatch[1]);
+  // artifact: is accepted for artifact-verification tasks without code diff (exploration/initiative/audit tasks)
+  const isArtifactType = verificationType && verificationType.toLowerCase() === 'artifact';
+  const hasArtifactField = isArtifactType && evidence && /^artifact:\s*.+/im.test(evidence);
+  return Boolean(evidence && (evidence.includes('commit:') || hasValidInfra || hasArtifactField));
+}
+
 function createFinding({ checkName, severity, taskId, message, repairTarget, suggestedAction, details }) {
   return {
     severity: severity || getSeverityForCheck(checkName),
@@ -648,12 +672,7 @@ function compareRecords({ backlogRecords, taskStatusRecords }) {
   for (const record of taskStatusRecords) {
     if (TERMINAL_TASK_STATUSES.has(record.status)) {
       const evidence = getFieldMultiline(record.rawBlock, 'Evidence');
-      const infraMatch = evidence && evidence.match(/infra:\s*(.+)/i);
-      const hasValidInfra = infraMatch && /arn:[a-z][a-z0-9:\/\-.*]+|[a-f0-9]{7,40}|serial[\/:\-]\d+|@v\d+/i.test(infraMatch[1]);
-      // artifact: is accepted for artifact-verification tasks without code diff (exploration/initiative/audit tasks)
-      const isArtifactType = record.verificationType && record.verificationType.toLowerCase() === 'artifact';
-      const hasArtifactField = isArtifactType && evidence && /^artifact:\s*.+/im.test(evidence);
-      const hasCommitField = evidence && (evidence.includes('commit:') || hasValidInfra || hasArtifactField);
+      const hasCommitField = evidenceSatisfiesMergedCheck(evidence, record.verificationType);
       if (!hasCommitField) {
         const guidance = getAcceptedEvidenceGuidance(record.verificationType);
         const hasMalformedCommit = evidence && /\bcommit\s+[a-f0-9]{6,40}\b/i.test(evidence);
@@ -3868,6 +3887,7 @@ module.exports = {
   createFinding,
   createTaskRecordIndex,
   getAcceptedEvidenceGuidance,
+  evidenceSatisfiesMergedCheck,
   getExitCode,
   getField,
   getFieldMultiline,
