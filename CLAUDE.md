@@ -42,7 +42,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 
 ## Architecture
 
-**Direct-reference model** — bootstrapped projects do NOT copy core scripts. Their `scripts/mavp-operator` bash wrapper delegates to this mavericks installation via `MAVERICKS_PROJECT_ROOT` env var. Only project-specific scripts (agent.js, close-session.js) live in the project.
+**Direct-reference model** — bootstrapped projects do NOT copy core scripts. Their `scripts/mavp-operator` bash wrapper delegates to this mavericks installation via `MAVERICKS_PROJECT_ROOT` env var, `--agent` and `--close-session` too. No framework script lives in the project.
 
 **Core layer** (`docs/core/`) — task lifecycle, roles (incl. UX sub-agent), orchestration rules, QA handoff, bootstrap guide.
 
@@ -56,7 +56,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 
 **Rules files** — `.claude/rules/` contains six supplementary constraint files (backlog.md, docs.md, execution-log.md, process-state.md, publish-manifest.md, scripts.md) that extend the conventions in this file. They are path-scoped (loaded when a matching file is touched — see the Load map) and authoritative for their respective domains.
 
-**Bootstrap** — `node scripts/mavp-install.js <target-dir>` seeds a new project with the bash wrapper, project-specific scripts, and artifact templates, and activates the Claude Code hooks (`SessionStart`, `PostCompact`, `PostToolUse`) in `.claude/settings.local.json` by default. Use `--check` to preview, `--update` to re-sync agents/rules/hooks — idempotent, and it only ever replaces the installer-managed hook entries, never operator-authored ones. Pass `--no-hooks` to `--update` to skip the hooks merge for that run. See `docs/core/BOOTSTRAP_GUIDE.md` — "Claude Code hooks activation" for the managed-entry ownership rule and the canonical self-activation step. VSCode projects whose sub-agent spawns silently stall should check the **VSCode Agent permissions** convention below (a conditional diagnostic, not a required setup step).
+**Bootstrap** — `node scripts/mavp-install.js <target-dir>` seeds a new project with the bash wrapper and artifact templates, and activates the Claude Code hooks (`SessionStart`, `PostCompact`, `PostToolUse`) in `.claude/settings.local.json` by default. Use `--check` to preview, `--update` to re-sync agents/rules/hooks — idempotent, and it only ever replaces the installer-managed hook entries, never operator-authored ones. Pass `--no-hooks` to `--update` to skip the hooks merge for that run. See `docs/core/BOOTSTRAP_GUIDE.md` — "Claude Code hooks activation" for the managed-entry ownership rule and the canonical self-activation step. VSCode projects whose sub-agent spawns silently stall should check the **VSCode Agent permissions** convention below (a conditional diagnostic, not a required setup step).
 
 **Pre-commit hook** — `.claude/hooks/pre-commit` runs the validator on every `git commit`. Exit code 2 blocks the commit. It fires via `git config core.hooksPath .claude/hooks/`, set automatically by `mavp-install.js` (see `docs/core/BOOTSTRAP_GUIDE.md`); while `core.hooksPath` is set this way, git ignores `.git/hooks` entirely. An optional adopter-owned `.claude/hooks/pre-commit.local` is run by a stanza at the end of the hook (non-zero exit blocks the commit; install and `--update` never touch it or `.claude/rules/project-*.md` — see `docs/core/BOOTSTRAP_GUIDE.md` — "Project checks"). Liveness check: `git config core.hooksPath`.
 

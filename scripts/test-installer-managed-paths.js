@@ -19,8 +19,7 @@ const lib = require('./mavp-operator-lib.js');
 const {
   HOOK_NAMES,
   CLAUDE_DIRS,
-  SYNC_SCRIPTS,
-  PROJECT_FILES,
+  LEGACY_PROJECT_SCRIPTS,
   BASH_FILE,
   isFrameworkSourceTree,
   isInstallerManagedPath,
@@ -56,15 +55,18 @@ try {
   test('the installer write-set constants are exported from the lib', () => {
     assert.deepStrictEqual([...HOOK_NAMES], ['pre-commit', 'pre-push']);
     assert.deepStrictEqual([...CLAUDE_DIRS], ['agents', 'skills', 'rules']);
-    assert.deepStrictEqual([...SYNC_SCRIPTS], ['mavp-operator-agent.js', 'mavp-operator-close-session.js']);
-    assert.deepStrictEqual([...PROJECT_FILES], [...SYNC_SCRIPTS]);
+    // T-956: the two scripts are legacy project-local copies that --update removes,
+    // no longer a sync set; the old names must not linger as exports.
+    assert.deepStrictEqual([...LEGACY_PROJECT_SCRIPTS], ['mavp-operator-agent.js', 'mavp-operator-close-session.js']);
+    assert.strictEqual(lib.SYNC_SCRIPTS, undefined, 'SYNC_SCRIPTS was retired by T-956');
+    assert.strictEqual(lib.PROJECT_FILES, undefined, 'PROJECT_FILES was retired by T-956');
     assert.strictEqual(BASH_FILE, 'mavp-operator');
   });
 
   test('mavp-install.js requires those constants from the lib and keeps no local copy', () => {
     const src = fs.readFileSync(path.join(__dirname, 'mavp-install.js'), 'utf8');
     assert.ok(/require\('\.\/mavp-operator-lib\.js'\)/.test(src), 'FAIL: installer must require the lib');
-    for (const name of ['HOOK_NAMES', 'CLAUDE_DIRS', 'SYNC_SCRIPTS', 'PROJECT_FILES', 'BASH_FILE']) {
+    for (const name of ['HOOK_NAMES', 'CLAUDE_DIRS', 'LEGACY_PROJECT_SCRIPTS', 'BASH_FILE']) {
       assert.ok(!new RegExp(`^\\s*const ${name}\\s*=`, 'm').test(src), `FAIL: installer still defines its own ${name}`);
     }
   });
@@ -101,7 +103,7 @@ try {
     assert.deepStrictEqual(r.kept, ['.claude/project-agent-tools.json']);
   });
 
-  test('the two hooks and the three synced script paths are managed', () => {
+  test('the two hooks, the wrapper and the two legacy project-local script paths are managed', () => {
     assert.strictEqual(isInstallerManagedPath('.claude/hooks/pre-commit', opts), true);
     assert.strictEqual(isInstallerManagedPath('.claude/hooks/pre-push', opts), true);
     assert.strictEqual(isInstallerManagedPath('scripts/mavp-operator', opts), true);

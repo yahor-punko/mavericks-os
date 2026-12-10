@@ -171,9 +171,7 @@ If you ask an agent to install Mavericks from a session where shell access is de
 
 This creates, in `your-project/`:
 
-- `scripts/mavp-operator` — a bash wrapper that delegates to this Mavericks installation
-- `scripts/mavp-operator-agent.js` — project-specific session-start summary
-- `scripts/mavp-operator-close-session.js` — end-of-session ritual
+- `scripts/mavp-operator` — a bash wrapper that runs every command, session start and end-of-session ritual included, from this Mavericks installation
 - `BACKLOG.md`, `TASK_STATUS.md`, `PROCESS_STATE.md`, `PROCESS_STATE.json` — live state artifacts, from templates
 - `.claude/agents/*.md`, `.claude/skills/*/SKILL.md`, `.claude/rules/*.md` — sub-agent specs, skills, and rules, copied from this repo
 - `.claude/settings.json` / `.claude/settings.local.json` — shared and personal Claude Code settings (see **[Security model](#security-model)** below)
@@ -182,7 +180,7 @@ This creates, in `your-project/`:
 
 Pass `--transcript-archive` to opt into a gitignored session-transcript archive at `.mavp/transcripts/`, with retention bounded via the `MAVP_TRANSCRIPT_RETENTION_DAYS` env var — off by default. See **[`docs/core/BOOTSTRAP_GUIDE.md`](docs/core/BOOTSTRAP_GUIDE.md)** for details.
 
-Core framework scripts (the operator library, dashboard, validator) are **not copied** into your project — the generated `scripts/mavp-operator` wrapper runs them directly from this Mavericks checkout.
+No framework script is copied into your project — the generated `scripts/mavp-operator` wrapper runs every command (the operator library, dashboard, validator, `--agent` and `--close-session` included) directly from this Mavericks installation.
 
 The wrapper resolves the Mavericks install location in this order: an explicit `MAVERICKS_HOME` env var, if set, always wins; otherwise the checkout the wrapper was generated from is used, as long as it still holds the framework; otherwise `$HOME/.mavericks` — the canonical default, and where `install.sh` clones Mavericks — is used if it exists; otherwise `$HOME/Documents/mavericks` is used as a legacy fallback. If none of these resolves, the wrapper refuses and names every location it tried. If you moved or deleted the checkout you installed from, set `MAVERICKS_HOME` to its new path (e.g. in your shell profile or before invoking the wrapper):
 
@@ -208,7 +206,7 @@ Re-running the `curl | sh` installer does the same thing — it is idempotent an
 
 The clone `install.sh` creates tracks the stable `main` branch by default, and stable releases are tagged `v<version>`. An `edge` branch carries every working build and is opt-in: switch with `git -C "${MAVERICKS_HOME:-$HOME/.mavericks}" checkout edge && git -C "${MAVERICKS_HOME:-$HOME/.mavericks}" pull`, and go back with `checkout main`. Edge moves several times a day, so it trips the installer's behind-upstream guard more often. To pin a branch or tag at clone time, pass `install.sh --ref <branch/tag>`.
 
-**2. Re-sync each bootstrapped project.** The files the installer *copied* into your project (`.claude/` agents, skills, rules, hooks, and the wrapper and project scripts) don't update themselves. From each project's directory:
+**2. Re-sync each bootstrapped project.** The files the installer *copied* into your project (`.claude/` agents, skills, rules, hooks, and the wrapper) don't update themselves. From each project's directory:
 
 ```bash
 ./scripts/mavp-operator --install --update .

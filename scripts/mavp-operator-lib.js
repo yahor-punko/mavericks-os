@@ -5255,14 +5255,21 @@ const MUST_READ_EXCLUDED_PREFIXES = Object.freeze([
  * scripts/mavp-install.js (which previously kept local copies). These are the
  * files `mavp-install.js --update` rewrites from the framework source, so an
  * adopter's copy of them is framework text, not adopter-owned text.
+ *
+ * T-956 — the two project-local operator scripts are no longer part of any
+ * install: the adopter wrapper dispatches --agent and --close-session from the
+ * framework installation, because a project-local .js file is loaded under the
+ * project's own package.json and dies in a "type": "module" project.
+ * LEGACY_PROJECT_SCRIPTS names the copies older installs left behind;
+ * `--update` removes them (installer-side guards apply), and they stay
+ * installer-managed paths so a leftover copy is still classed as framework text.
  */
 const HOOK_NAMES = Object.freeze(['pre-commit', 'pre-push']);
 const CLAUDE_DIRS = Object.freeze(['agents', 'skills', 'rules']);
-const SYNC_SCRIPTS = Object.freeze([
+const LEGACY_PROJECT_SCRIPTS = Object.freeze([
   'mavp-operator-agent.js',
   'mavp-operator-close-session.js',
 ]);
-const PROJECT_FILES = SYNC_SCRIPTS;
 const BASH_FILE = 'mavp-operator';
 /** Marker file: present in a framework source tree, never copied to an adopter. */
 const FRAMEWORK_MARKER_PATH = 'scripts/mavp-operator-lib.js';
@@ -5298,8 +5305,9 @@ function isFrameworkSourceTree(root, opts) {
  * adopter-created file with no framework counterpart is never managed; a
  * `project-*` rule is the adopter's own rule home (T-788) and is never
  * managed. Also true for the two git hooks and the wrapper plus the two
- * synced scripts. False for everything else (.claude/settings.json,
- * .claude/hooks/pre-commit.local, template-seeded docs, ...). Never throws.
+ * legacy project-local scripts (removed by --update since T-956). False for
+ * everything else (.claude/settings.json, .claude/hooks/pre-commit.local,
+ * template-seeded docs, ...). Never throws.
  *
  * @param {string} rel
  * @param {{frameworkRoot?: string}} [opts]
@@ -5319,7 +5327,7 @@ function isInstallerManagedPath(rel, opts) {
     }
   }
   if (parts[0] === '.claude' && parts.length === 3 && parts[1] === 'hooks') return HOOK_NAMES.includes(parts[2]);
-  if (parts[0] === 'scripts' && parts.length === 2) return parts[1] === BASH_FILE || SYNC_SCRIPTS.includes(parts[1]);
+  if (parts[0] === 'scripts' && parts.length === 2) return parts[1] === BASH_FILE || LEGACY_PROJECT_SCRIPTS.includes(parts[1]);
   return false;
 }
 
@@ -8135,8 +8143,7 @@ module.exports = {
   MUST_READ_DEFAULT_MAX_CHARS,
   HOOK_NAMES,
   CLAUDE_DIRS,
-  SYNC_SCRIPTS,
-  PROJECT_FILES,
+  LEGACY_PROJECT_SCRIPTS,
   BASH_FILE,
   FRAMEWORK_MARKER_PATH,
   isFrameworkSourceTree,

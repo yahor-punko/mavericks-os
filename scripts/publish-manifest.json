@@ -181,6 +181,7 @@
     "scripts/test-install-behind-upstream-guard.js",
     "scripts/test-install-bypass-default.js",
     "scripts/test-install-completion-output.js",
+    "scripts/test-install-esm-project.js",
     "scripts/test-install-help-no-side-effects.js",
     "scripts/test-install-hook-merge.js",
     "scripts/test-install-hook-precommit-local.js",
@@ -332,6 +333,7 @@
     "docs/rca/2026-07-subagent-truncation-cap-hits.md": "per-incident RCA record (T-551), not framework content shipped to adopters",
     "docs/audits/2026-08-unintegrated-worktrees.md": "per-incident audit record (T-655) — this repo's own worktree disposition history, not framework content shipped to adopters",
     "docs/audits/2026-11-subagent-turn-budget-hook-probe.md": "harness measurement record (T-933) — this repo's own probe of sub-agent hook reach, not framework content shipped to adopters",
+    "docs/audits/2026-12-suite-receipt-release-rerun.md": "release-ritual cost analysis (T-955) — this repo's own measurement of the second full-suite run after the DR-008 ledger review, not framework content shipped to adopters",
     "docs/rca/2026-08-operator-channel-state-artifacts.md": "per-incident RCA record (T-627), not framework content shipped to adopters"
   },
   "preserve": {

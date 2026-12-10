@@ -21,6 +21,10 @@
 //   (c) a non-self target whose EXISTING wrapper is already in canonical
 //       ($SCRIPT_DIR, no MAVERICKS_PROJECT_ROOT) form triggers the content-sniff
 //       refusal guard: wrapper left unchanged + a warning is printed.
+//   (a3) T-956: the legacy-script removal that --update now performs on an adopter
+//       target is skipped on self-install, and the skip is attributed to the
+//       self-install guard (not to the framework-source-tree guard, which this
+//       fixture also trips because it holds a copy of the lib) — see (a) and (a2).
 //   (d) `--hooks-only <dir>` changes only .claude/settings.local.json (+ the
 //       .mavp-hook-ts gitignore entry) — no wrapper, agents/skills/rules, or
 //       artifact files are touched.
@@ -87,6 +91,16 @@ function readOrNull(p) {
   try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
 }
 
+// T-956: the self-install guard around the legacy-script removal must be the one
+// that acts (and say so), and nothing may be reported as removed.
+function selfInstallGuardActed(out) {
+  const plain = out.replace(/\x1b\[[0-9;]*m/g, '');
+  const guardLine = plain.split('\n').some(l =>
+    l.includes('scripts/{mavp-operator-agent.js,mavp-operator-close-session.js}') && l.includes('self-install'));
+  const removed = plain.split('\n').some(l => /^\s*removed\s+scripts\//.test(l));
+  return guardLine && !removed;
+}
+
 let failures = 0;
 function check(condition, message) {
   if (!condition) {
@@ -117,6 +131,7 @@ try {
     );
 
     check(out.includes('self-install detected'), '(a) self-install notice printed');
+    check(selfInstallGuardActed(out), '(a3) the self-install guard skipped the legacy-script removal and nothing was reported removed');
 
     const scriptsDir = path.join(root, 'scripts');
     const claudeDir = path.join(root, '.claude');
@@ -181,6 +196,7 @@ try {
     );
 
     check(out.includes('self-install detected'), '(a2 symlink) self-install notice printed via symlinked target');
+    check(selfInstallGuardActed(out), '(a3) the self-install guard skipped the legacy-script removal via a symlinked target');
 
     const scriptsDir = path.join(root, 'scripts');
     const claudeDir = path.join(root, '.claude');

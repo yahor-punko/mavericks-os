@@ -433,4 +433,69 @@ const block = (doc, id) => lib.locateTaskBlock(doc, id).rawBlock;
   console.log('Test T-925 passed: proposed_solution at registration and under --onto (bullet / paragraph / added / absent / empty)');
 }
 
+// ---------------------------------------------------------------------------
+// T-957: `output_doc:` key under --onto — present key replaces the BACKLOG.md
+// field (and is listed among the replaced fields), an absent key leaves it
+// byte-identical, an empty value removes it; TASK_STATUS.md never gains it.
+// ---------------------------------------------------------------------------
+{
+  const withOutputDoc = (name) => {
+    const root = makeRoot(name);
+    const file = path.join(root, 'BACKLOG.md');
+    fs.writeFileSync(file, read(root, 'BACKLOG.md').replace('- **Touches:** old/file.js\n', '- **Touches:** old/file.js\n- **Output doc:** docs/audits/old-findings.md\n'), 'utf8');
+    return root;
+  };
+  const reportLine = (out) => out.split('\n').find((l) => l.includes('re-scoped "Onto OD"'));
+  const taskText = (extra) => `title: Onto OD\nowner_role: developer\nverification_type: unit${extra}`;
+  const OLD = '- **Output doc:** docs/audits/old-findings.md';
+
+  // (3a) new path replaces the existing field and is listed as replaced.
+  let root = withOutputDoc('t957-replace');
+  let res = run(root, wrap(taskText('\noutput_doc: docs/audits/sample-findings.md')), ['--onto', 'T-5']);
+  assert.strictEqual(res.status, 0, `T-957 (3a) FAIL: ${res.stdout}\n${res.stderr}`);
+  let b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+  assert.strictEqual(count(b5, 'Output doc'), 1, `T-957 (3a) FAIL: exactly one Output doc field:\n${b5}`);
+  assert.strictEqual(count(b5, '- **Output doc:** docs/audits/sample-findings.md'), 1, `T-957 (3a) FAIL: new path must be written:\n${b5}`);
+  assert.ok(!b5.includes('old-findings'), 'T-957 (3a) FAIL: old path must be gone');
+  assert.ok(reportLine(res.stdout).includes('Output doc'), `T-957 (3a) FAIL: Output doc must be listed as replaced: ${reportLine(res.stdout)}`);
+  assert.ok(!read(root, 'TASK_STATUS.md').includes('Output doc'), 'T-957 (3a) FAIL: TASK_STATUS.md must never gain the field');
+  console.log(`T-957 --onto new path replaces -> ${reportLine(res.stdout).trim()}`);
+
+  // (3a') a task with no field gains it.
+  root = makeRoot('t957-add');
+  res = run(root, wrap(taskText('\noutput_doc: docs/audits/sample-findings.md')), ['--onto', 'T-5']);
+  assert.strictEqual(res.status, 0, `T-957 (3a') FAIL: ${res.stdout}\n${res.stderr}`);
+  b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+  assert.strictEqual(count(b5, '- **Output doc:** docs/audits/sample-findings.md'), 1, `T-957 (3a') FAIL: field must be added:\n${b5}`);
+  assert.ok(!read(root, 'TASK_STATUS.md').includes('Output doc'), "T-957 (3a') FAIL: TASK_STATUS.md must never gain the field");
+
+  // (3b) absent key leaves the field byte-identical and unlisted.
+  root = withOutputDoc('t957-absent');
+  const beforeBlock = block(read(root, 'BACKLOG.md'), 'T-5');
+  res = run(root, wrap(taskText('')), ['--onto', 'T-5']);
+  assert.strictEqual(res.status, 0, `T-957 (3b) FAIL: ${res.stdout}\n${res.stderr}`);
+  b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+  assert.strictEqual(lib.extractBlockField(b5, 'Output doc'), 'docs/audits/old-findings.md', `T-957 (3b) FAIL: absent key must leave the field alone:\n${b5}`);
+  assert.strictEqual(count(b5, OLD + '\n'), 1, 'T-957 (3b) FAIL: the existing line must remain byte-identical');
+  assert.ok(beforeBlock.includes(OLD + '\n'), 'T-957 (3b) FAIL: fixture sanity');
+  assert.ok(!reportLine(res.stdout).includes('Output doc'), `T-957 (3b) FAIL: must not be listed: ${reportLine(res.stdout)}`);
+
+  // (3c) empty value removes the field and lists it.
+  root = withOutputDoc('t957-empty');
+  res = run(root, wrap(taskText('\noutput_doc:')), ['--onto', 'T-5']);
+  assert.strictEqual(res.status, 0, `T-957 (3c) FAIL: ${res.stdout}\n${res.stderr}`);
+  b5 = block(read(root, 'BACKLOG.md'), 'T-5');
+  assert.ok(!b5.includes('Output doc'), `T-957 (3c) FAIL: empty value must remove the field:\n${b5}`);
+  assert.ok(reportLine(res.stdout).includes('Output doc'), `T-957 (3c) FAIL: removal is listed among replaced fields: ${reportLine(res.stdout)}`);
+  assert.ok(!read(root, 'TASK_STATUS.md').includes('Output doc'), 'T-957 (3c) FAIL: TASK_STATUS.md must never gain the field');
+  assert.strictEqual(validatorStatus(root), 0, 'T-957 (3c) FAIL: validator healthy');
+
+  // (3d) `new` entry under --onto registers the field too.
+  root = makeRoot('t957-new');
+  res = run(root, wrap(taskText('\noutput_doc: docs/audits/sample-findings.md')), ['--onto', 'new']);
+  assert.strictEqual(res.status, 0, `T-957 (3d) FAIL: ${res.stdout}\n${res.stderr}`);
+  assert.strictEqual(count(block(read(root, 'BACKLOG.md'), 'T-007'), '- **Output doc:** docs/audits/sample-findings.md'), 1, 'T-957 (3d) FAIL: new task registers the field');
+  console.log('Test T-957 passed: output_doc under --onto (replace / add / absent / empty / new), TASK_STATUS.md never gains it');
+}
+
 console.log('apply-decomposition --onto: all tests passed');

@@ -5,13 +5,16 @@
  *
  * Bootstraps Mavericks framework into a new project.
  *
- * Copies only project-specific files (templates) into target/scripts/:
+ * Writes one file into target/scripts/:
  *   - mavp-operator          (bash wrapper that delegates to mavericks)
- *   - mavp-operator-agent.js (project-specific agent summary)
- *   - mavp-operator-close-session.js (project-specific close-session)
  *
- * Core framework files (lib, dashboard, snapshot, validator) are NOT copied.
- * They are used directly from the local mavericks installation via the bash wrapper.
+ * Every operator script — including --agent and --close-session — runs from the
+ * local mavericks installation via the bash wrapper; none is copied into the
+ * project. A project-local .js file is loaded under the project's own
+ * package.json, so a copy there fails in a "type": "module" project (T-956).
+ * Older installs left two project-local copies (scripts/mavp-operator-agent.js
+ * and scripts/mavp-operator-close-session.js); --update removes them (see
+ * removeLegacyProjectScripts()).
  *
  * Usage:
  *   node /path/to/mavericks/scripts/mavp-install.js <target-dir>
@@ -24,14 +27,19 @@
  *   node /path/to/mavericks/scripts/mavp-install.js <target-dir> --stale-source-ok
  *
  * Modes:
- *   (default)    — copy project-specific templates if missing, show status
- *   --check      — report what would be done, exit 1 if not bootstrapped
- *   --update     — re-sync entire framework from mavericks: .claude/ + all scripts (overwrites existing)
+ *   (default)    — write the wrapper if missing, show status (names any legacy project-local
+ *                  script copy that --update would remove)
+ *   --check      — report what would be done, exit 1 if not bootstrapped. Writes nothing in every
+ *                  flag combination: --check wins over --update, --hooks-only and --strip, which
+ *                  are then not performed (one notice line names them), as --help wins over all.
+ *   --update     — re-sync the framework from mavericks: .claude/ (overwrites existing), the
+ *                  wrapper, and remove the two legacy project-local copies (symbolic-link
+ *                  scripts/ entry: copies left alone; a failed unlink is reported, not fatal)
  *                  does NOT touch artifacts (BACKLOG.md, TASK_STATUS.md, PROCESS_STATE.*)
  *   --hooks-only — sync ONLY the managed hooks (PostToolUse validator hook, SessionStart,
  *                  PostCompact) into .claude/settings.local.json, plus the .mavp-hook-ts
  *                  and HANDOFF.md gitignore entries. Touches no other file — no wrapper, no agents/skills/rules,
- *                  no project-specific script sync. This is the safe, narrow command to run
+ *                  no legacy-script removal. This is the safe, narrow command to run
  *                  when only hooks need to be activated/refreshed in a directory — including
  *                  the canonical self-activation case described below.
  *   --strip      — remove mavericks files from the project (pre-publish cleanup).
@@ -106,7 +114,7 @@
  * Self-install detection — if the resolved target directory (compared via fs.realpathSync on
  * both sides, so a symlinked home like ~/.mavericks -> ~/Documents/mavericks is still caught) IS
  * the mavericks framework's own root, --update (and a fresh install's wrapper write) skip:
- * overwriting scripts/mavp-operator, the project-specific script sync, and the .claude/
+ * overwriting scripts/mavp-operator, the legacy-script removal, and the .claude/
  * {agents,skills,rules} copy — those files ARE the source here, copying them onto themselves
  * would be a no-op at best and a downgrade at worst. Only the hooks/config-related steps still
  * run (mergeManagedHooks, settings backfills, the .mavp-hook-ts gitignore entry, the pre-commit
@@ -129,7 +137,7 @@ const { MAVERICKS_VERSION } = require('./mavp-version.js');
 // T-799: the installer's write set (hooks, .claude dirs, synced scripts, wrapper
 // name) lives once in the lib, which also derives isInstallerManagedPath() from it.
 const {
-  HOOK_NAMES, CLAUDE_DIRS, SYNC_SCRIPTS, PROJECT_FILES, BASH_FILE,
+  HOOK_NAMES, CLAUDE_DIRS, LEGACY_PROJECT_SCRIPTS, BASH_FILE, isFrameworkSourceTree,
   computeRetirableWorkarounds, listIntakeItems, resolveIntakeDir,
   findClaudeMdOnDemandDuplicates,
   PROJECT_AGENT_TOOLS_REL, readProjectAgentToolGrants, formatGrantProblemLine, quoteForReport,
@@ -164,9 +172,9 @@ const MAVERICKS_IGNORE_PATTERNS = [
   'scripts/mavp-operator-close-session.js',
 ];
 
-// Project-specific files (PROJECT_FILES) and the wrapper name (BASH_FILE) come
-// from the lib (T-799). Core framework files (lib, dashboard, snapshot,
-// validator) stay in mavericks only.
+// The wrapper name (BASH_FILE) and the legacy project-local script names
+// (LEGACY_PROJECT_SCRIPTS) come from the lib (T-799, T-956). Every operator
+// script stays in mavericks only.
 
 function readUtf8(p) {
   try { return fs.readFileSync(p, 'utf8'); }
@@ -377,6 +385,66 @@ function isCanonicalSelfReferentialWrapperContent(content) {
   return content.includes('$SCRIPT_DIR/mavp-operator-dashboard.js') && !content.includes('MAVERICKS_PROJECT_ROOT');
 }
 
+/**
+ * T-961: the one place that decides whether the target's scripts entry is itself a
+ * symbolic link (an lstat of <target>/scripts; false when it does not exist or cannot
+ * be inspected). Both the legacy-copy listing's callers and the removal consult it,
+ * so a linked scripts directory never has its contents removed by --update.
+ */
+function isScriptsEntrySymlink(targetDir) {
+  try { return fs.lstatSync(path.join(targetDir, 'scripts')).isSymbolicLink(); } catch { return false; }
+}
+
+/**
+ * T-956: classify the legacy project-local operator scripts older installs left in
+ * <target>/scripts. Read-only: each of the two names is lstat-ed, so a symbolic link
+ * AT a legacy name is reported as a link, never followed. The path is the target's
+ * scripts directory joined with one of the two fixed names in LEGACY_PROJECT_SCRIPTS;
+ * nothing else reaches it. If the scripts entry itself is a link, the lstat resolves
+ * through it, which is why removal consults isScriptsEntrySymlink() first (T-961).
+ * Returns one entry per existing entry:
+ * { file, kind: 'file' | 'symlink' | 'directory' | 'other' }.
+ */
+function listLegacyProjectScripts(targetDir) {
+  const found = [];
+  for (const file of LEGACY_PROJECT_SCRIPTS) {
+    let st;
+    try { st = fs.lstatSync(path.join(targetDir, 'scripts', file)); } catch { continue; }
+    const kind = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other';
+    found.push({ file, kind });
+  }
+  return found;
+}
+
+/**
+ * T-956: remove the legacy project-local operator scripts (--update only; the caller
+ * applies the self-install and framework-source-tree guards before calling). A regular
+ * file or a symlink at a legacy name is unlinked with fs.unlinkSync, never a recursive
+ * removal, and such a symlink's target is never touched. A directory (or anything that
+ * is not a file or symlink) at the path is left alone. T-961: when the target's scripts
+ * entry is itself a symbolic link nothing is removed (isScriptsEntrySymlink()), and an
+ * unlink that throws is recorded and the loop carries on. Returns
+ * { removed: [file names], failed: [{ file, code }], linkedScripts: boolean }.
+ */
+function removeLegacyProjectScripts(targetDir) {
+  const result = { removed: [], failed: [], linkedScripts: false };
+  if (isScriptsEntrySymlink(targetDir)) {
+    result.linkedScripts = true;
+    return result;
+  }
+  for (const { file, kind } of listLegacyProjectScripts(targetDir)) {
+    if (kind !== 'file' && kind !== 'symlink') continue;
+    try {
+      fs.unlinkSync(path.join(targetDir, 'scripts', file));
+    } catch (err) {
+      result.failed.push({ file, code: (err && err.code) || 'UNKNOWN' });
+      continue;
+    }
+    result.removed.push(file);
+  }
+  return result;
+}
+
 function buildBashWrapper(mavericksDirHint) {
   return `#!/usr/bin/env bash
 set -euo pipefail
@@ -534,10 +602,10 @@ elif [[ "\${1-}" == "--handoff" ]]; then
   node "$MAVERICKS/mavp-operator-handoff.js" "$@"
 elif [[ "\${1-}" == "--agent" ]]; then
   shift
-  node "$SCRIPT_DIR/mavp-operator-agent.js" "$@"
+  node "$MAVERICKS/mavp-operator-agent.js" "$@"
 elif [[ "\${1-}" == "--close-session" ]]; then
   shift
-  node "$SCRIPT_DIR/mavp-operator-close-session.js" "$@"
+  node "$MAVERICKS/mavp-operator-close-session.js" "$@"
 elif [[ "\${1-}" == "--close-wave" ]]; then
   shift
   node "$MAVERICKS/mavp-operator-close-wave.js" "$@"
@@ -1535,8 +1603,10 @@ function buildInstallerUsage() {
     '  target-dir             Project directory to install into (default: the current directory)',
     '',
     'Modes (at most one; with none, a fresh install creates the missing files):',
-    '  --check                Report what would be done; exit 1 if not bootstrapped. Writes nothing.',
-    '  --update               Re-sync agents, skills, rules, hooks and project scripts from the framework.',
+    '  --check                Report what would be done; exit 1 if not bootstrapped. Writes nothing in every',
+    '                         combination: a mode flag given with it is not performed (a notice names it).',
+    '  --update               Re-sync agents, skills, rules and hooks from the framework, refresh the wrapper and',
+    '                         remove the two legacy project-local operator script copies.',
     '                         Never touches BACKLOG.md, TASK_STATUS.md or PROCESS_STATE.*.',
     '  --hooks-only           Sync only the managed hooks into .claude/settings.local.json.',
     '  --strip                Destructive pre-publish cleanup; needs an interactive terminal and confirmation.',
@@ -1563,10 +1633,15 @@ async function main() {
     process.exitCode = 0;
     return;
   }
+  // T-961: --check wins over every other mode, as --help wins over all of them. This is
+  // the single place the three mode flags are read from argv; with --check present they
+  // are all false, so --check writes nothing in any flag combination. The modes that
+  // were asked for and are not performed are named in ignoredModes for the notice below.
   const checkOnly = args.includes('--check');
-  const updateOnly = args.includes('--update');
-  const stripMode = args.includes('--strip');
-  const hooksOnlyMode = args.includes('--hooks-only');
+  const ignoredModes = checkOnly ? ['--update', '--hooks-only', '--strip'].filter(m => args.includes(m)) : [];
+  const updateOnly = !checkOnly && args.includes('--update');
+  const stripMode = !checkOnly && args.includes('--strip');
+  const hooksOnlyMode = !checkOnly && args.includes('--hooks-only');
   const yesFlag = args.includes('--yes') || args.includes('-y');
   const noHooksFlag = args.includes('--no-hooks');
   const transcriptArchiveFlag = args.includes('--transcript-archive');
@@ -1581,6 +1656,10 @@ async function main() {
   console.log(`${DIM}Core framework scripts (dashboard, lib, snapshot, validator) are used directly`);
   console.log(`from mavericks — not copied. Resolved as ~/.mavericks (canonical), falling back to`);
   console.log(`~/Documents/mavericks (legacy) — set MAVERICKS_HOME to override.${RESET}\n`);
+
+  if (ignoredModes.length > 0) {
+    console.log(`${YELLOW}--check writes nothing: ${ignoredModes.join(', ')} not performed; reporting status only.${RESET}\n`);
+  }
 
   if (!fs.existsSync(targetDir)) {
     console.error(`${RED}Target directory not found: ${targetDir}${RESET}`);
@@ -1680,12 +1759,9 @@ async function main() {
     }
   }
 
-  // Check project-specific files
-  const results = PROJECT_FILES.map(file => {
-    const dst = readUtf8(path.join(targetScripts, file));
-    const exists = dst !== null;
-    return { file, exists, isNew: !exists };
-  });
+  // Legacy project-local operator scripts (T-956): never installed any more; an older
+  // install may have left them. Report-only here, only --update removes them.
+  const legacyScripts = listLegacyProjectScripts(targetDir);
 
   const bashDst = readUtf8(path.join(targetScripts, BASH_FILE));
   const bashExists = bashDst !== null;
@@ -1693,15 +1769,19 @@ async function main() {
   // Print status
   const bashLabel = bashExists ? `${DIM}exists${RESET}` : `${GREEN}NEW${RESET}`;
   console.log(`  ${bashLabel}  ${BASH_FILE} ${DIM}(bash wrapper)${RESET}`);
-  for (const r of results) {
-    const label = r.exists ? `${DIM}exists${RESET}` : `${GREEN}NEW${RESET}`;
-    console.log(`  ${label}  ${r.file} ${DIM}(project-specific)${RESET}`);
+  const linkedScripts = isScriptsEntrySymlink(targetDir);
+  for (const l of legacyScripts) {
+    const note = l.kind === 'directory' || l.kind === 'other'
+      ? 'not a file — left alone by --update'
+      : linkedScripts
+        ? 'scripts/ is a symbolic link — left alone by --update'
+        : 'legacy project-local copy — removed by --update';
+    console.log(`  ${YELLOW}legacy${RESET}  scripts/${l.file} ${DIM}(${note})${RESET}`);
   }
   console.log('');
 
-  const newFiles = results.filter(r => r.isNew);
   const needsBash = !bashExists;
-  const nothingToDo = newFiles.length === 0 && !needsBash;
+  const nothingToDo = !needsBash;
 
   if (updateOnly) {
     // --update: re-sync entire framework from mavericks, overwriting existing files
@@ -1776,28 +1856,6 @@ async function main() {
       }
     }
 
-    // Sync project-specific scripts from mavericks (agent, close-session).
-    // mavp-operator-lib.js and mavp-version.js are NOT synced — projects resolve
-    // them at runtime from the mavericks install via MAVERICKS_SCRIPTS (direct-reference model).
-    // (SYNC_SCRIPTS is required from the lib, T-799.)
-    // Self-install (T-406): these ARE the framework source files — skip the copy.
-    if (selfInstall) {
-      console.log(`  ${DIM}skipped${RESET}  scripts/{${SYNC_SCRIPTS.join(',')}} ${DIM}(self-install — framework files are the source)${RESET}`);
-    } else {
-      for (const scriptFile of SYNC_SCRIPTS) {
-        const srcScript = path.join(FRAMEWORK_DIR, scriptFile);
-        const dstScript = path.join(targetDir, 'scripts', scriptFile);
-        if (!fs.existsSync(srcScript)) continue;
-        if (!fs.existsSync(path.dirname(dstScript))) continue;
-        const existed = fs.existsSync(dstScript);
-        fs.copyFileSync(srcScript, dstScript);
-        const label = existed ? `${YELLOW}updated${RESET}` : `${GREEN}new${RESET}   `;
-        const versionSuffix = scriptFile === 'mavp-version.js' ? ` ${DIM}(→ ${MAVERICKS_VERSION})${RESET}` : '';
-        console.log(`  ${label}  scripts/${scriptFile}${versionSuffix}`);
-        updatedCount++;
-      }
-    }
-
     // Re-sync the generated bash wrapper (scripts/mavp-operator) from the current
     // (flag-parity) buildBashWrapper() output — overwrites the existing wrapper,
     // same "overwrites existing" contract used for agent.js/close-session.js above.
@@ -1814,6 +1872,7 @@ async function main() {
     // to overwrite it — this catches the installer being run from one mavericks checkout
     // against a *different* mavericks checkout's directory (not self-install by realpath,
     // but still a canonical wrapper that must not be downgraded).
+    let wrapperKeptCanonical = false;
     if (selfInstall) {
       console.log(`  ${DIM}skipped${RESET}  scripts/${BASH_FILE} ${DIM}(self-install — this IS the canonical wrapper)${RESET}`);
     } else {
@@ -1822,12 +1881,51 @@ async function main() {
         const existedWrapper = fs.existsSync(wrapperDst);
         const existingWrapperContent = existedWrapper ? readUtf8(wrapperDst) : null;
         if (existedWrapper && isCanonicalSelfReferentialWrapperContent(existingWrapperContent)) {
+          wrapperKeptCanonical = true;
           console.log(`  ${RED}${BOLD}WARNING:${RESET} ${RED}scripts/${BASH_FILE} is in canonical self-referential form (dispatches via $SCRIPT_DIR, no MAVERICKS_PROJECT_ROOT export) — refusing to downgrade it to the adopter form. If this directory is really meant to be an adopter project, remove the existing wrapper first.${RESET}`);
         } else {
           writeExecutableAtomicSync(wrapperDst, buildBashWrapper(path.join(FRAMEWORK_DIR, '..')));
           const label = existedWrapper ? `${YELLOW}updated${RESET}` : `${GREEN}new${RESET}   `;
           console.log(`  ${label}  scripts/${BASH_FILE} ${DIM}(bash wrapper)${RESET}`);
           updatedCount++;
+        }
+      }
+    }
+
+    // Remove the legacy project-local operator scripts (T-956): the wrapper above now
+    // dispatches --agent and --close-session from the framework installation, and a
+    // project-local .js copy dies in a type-module project. Only --update reaches this.
+    // Guards, in order: self-install (the framework's own scripts ARE the source), a
+    // target holding scripts/mavp-operator-lib.js (a framework source tree, never an
+    // adopter), and a wrapper left in canonical form (it still dispatches them from
+    // $SCRIPT_DIR). Each guard names itself in the output.
+    const legacyBefore = listLegacyProjectScripts(targetDir);
+    if (selfInstall) {
+      console.log(`  ${DIM}skipped${RESET}  scripts/{${LEGACY_PROJECT_SCRIPTS.join(',')}} ${DIM}(self-install — framework files are the source)${RESET}`);
+    } else if (isFrameworkSourceTree(targetDir)) {
+      console.log(`  ${DIM}skipped${RESET}  scripts/{${LEGACY_PROJECT_SCRIPTS.join(',')}} ${DIM}(target holds scripts/mavp-operator-lib.js — a framework source tree)${RESET}`);
+    } else if (wrapperKeptCanonical) {
+      console.log(`  ${DIM}skipped${RESET}  scripts/{${LEGACY_PROJECT_SCRIPTS.join(',')}} ${DIM}(wrapper kept in canonical form — it still dispatches them from $SCRIPT_DIR)${RESET}`);
+    } else {
+      const removal = removeLegacyProjectScripts(targetDir);
+      if (removal.linkedScripts) {
+        // T-961: only reported when copies exist, so a clean linked scripts/ stays quiet.
+        if (legacyBefore.length > 0) {
+          console.log(`  ${DIM}skipped${RESET}  scripts/{${LEGACY_PROJECT_SCRIPTS.join(',')}} ${DIM}(scripts/ is a symbolic link — legacy copies left alone)${RESET}`);
+        }
+      } else {
+        for (const file of removal.removed) {
+          console.log(`  ${RED}removed${RESET}  scripts/${file} ${DIM}(legacy project-local copy — now dispatched from the framework installation)${RESET}`);
+          updatedCount++;
+        }
+        // T-961: a failed unlink is reported, never fatal — the rest of --update runs.
+        for (const f of removal.failed) {
+          console.log(`  ${YELLOW}could not remove${RESET}  scripts/${f.file} ${DIM}(${f.code} — left in place)${RESET}`);
+        }
+        for (const l of legacyBefore) {
+          if (l.kind === 'directory' || l.kind === 'other') {
+            console.log(`  ${DIM}left${RESET}     scripts/${l.file} ${DIM}(not a file — left alone)${RESET}`);
+          }
         }
       }
     }
@@ -2144,7 +2242,7 @@ async function main() {
 
   if (nothingToDo) {
     console.log(`${GREEN}✓ Project already bootstrapped.${RESET}`);
-    console.log(`${DIM}Project-specific files exist. Edit them to add project-specific logic.${RESET}`);
+    console.log(`${DIM}Operator scripts run from the mavericks installation via scripts/${BASH_FILE}; there is nothing project-local to edit.${RESET}`);
     console.log(`${DIM}To sync updated agents/skills/rules: run with --update${RESET}\n`);
     return;
   }
@@ -2155,7 +2253,7 @@ async function main() {
     return;
   }
 
-  const filesToCreate = [...(needsBash ? [BASH_FILE] : []), ...newFiles.map(r => r.file)];
+  const filesToCreate = needsBash ? [BASH_FILE] : [];
 
   if (!process.stdin.isTTY) {
     console.log(`${DIM}Non-interactive session — creating ${filesToCreate.length} file(s) in ${targetScripts} (install is additive; only missing files are created).${RESET}`);
@@ -2186,23 +2284,6 @@ async function main() {
     const destPath = path.join(targetScripts, BASH_FILE);
     writeExecutableAtomicSync(destPath, buildBashWrapper(path.join(FRAMEWORK_DIR, '..')));
     console.log(`  ${GREEN}✓${RESET} ${BASH_FILE}`);
-  }
-
-  // Copy project-specific templates
-  for (const r of newFiles) {
-    const srcPath = path.join(FRAMEWORK_DIR, r.file);
-    const dstPath = path.join(targetScripts, r.file);
-    const src = readUtf8(srcPath);
-    if (!src) {
-      console.log(`  ${YELLOW}⚠ ${r.file} — template not found in framework, skipping${RESET}`);
-      continue;
-    }
-    // NOTE: The regex patch below is superseded by the source fix in mavp-operator-agent.js
-    // (line 24 now uses MAVERICKS_SCRIPTS || homedir fallback directly, so no post-copy
-    // rewrite is needed). Kept here as a no-op to preserve the surrounding structure.
-    const patched = src; // was: src.replace(/const VALIDATOR = path\.join\(__dirname.*?\);/s, `...`)
-    fs.writeFileSync(dstPath, patched, 'utf8');
-    console.log(`  ${GREEN}✓${RESET} ${r.file}`);
   }
 
   // Bootstrap project root artifacts from templates (only if missing)

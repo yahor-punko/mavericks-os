@@ -131,7 +131,7 @@ function parseTaskBlock(raw) {
     if ([
       'title', 'owner_role', 'depends_on', 'verification_type',
       'problem', 'proposed_solution', 'acceptance_criteria', 'evidence_expected',
-      'requires_ux', 'requires_security_review', 'touches', 'type', 'repo', 'deploy',
+      'requires_ux', 'requires_security_review', 'touches', 'type', 'repo', 'deploy', 'output_doc',
     ].includes(key)) {
       task[key] = value;
     }
@@ -294,6 +294,9 @@ function buildBacklogEntry(id, task, repoName) {
   if (task.type && task.type.trim()) {
     lines.push(`- **Type:** ${task.type}`);
   }
+  if (task.output_doc && task.output_doc.trim()) {
+    lines.push(`- **Output doc:** ${task.output_doc.trim()}`);
+  }
   // Only `Deploy: none` is meaningful (T-815); other values are reserved and omitted.
   if (normalizeDeployField(task.deploy) === 'none') {
     lines.push(`- **Deploy:** none`);
@@ -408,6 +411,7 @@ function rescopeBacklogBlock(block, task, repoName) {
   }
   if (hasKey(task, 'touches')) setOrRemove('Touches', task.touches || null);
   if (hasKey(task, 'type')) setOrRemove('Type', task.type.trim() || null);
+  if (hasKey(task, 'output_doc')) setOrRemove('Output doc', task.output_doc.trim() || null);
   if (hasKey(task, 'repo') || repoName) {
     // Single repo -> `Repo`, several -> `Repos` (same rendering as registration);
     // the other spelling is removed so exactly one of the two remains.

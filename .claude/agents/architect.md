@@ -138,6 +138,7 @@ Rules:
 - `repo:` is optional — include it (e.g. `repo: repo-a` or `repo: repo-a, repo-b` for a cross-repo task) when the repo is already known; omit it otherwise. See `docs/ARCHITECT_OUTPUT.md` — Optional fields.
 - Use em-dash (`—`) for `depends_on:` when there are no dependencies.
 - `depends_on:` may be a T-NNN or the exact title of another task in the same block — apply resolves a title to that task's assigned T-NNN. `deploy: none` is carried into the registered task as `- **Deploy:** none`.
+- A task with `type` exploration carries `output_doc:` with the path of the document it produces; `--apply-decomposition` writes it as the task's `Output doc:` field. See `docs/ARCHITECT_OUTPUT.md` — Optional fields.
 
 ## Budget awareness
 

@@ -323,6 +323,66 @@ function makeFixtureRoot(name) {
 }
 
 // ---------------------------------------------------------------------------
+// Test 9 (T-957): the optional `output_doc:` key is written as the BACKLOG.md
+// `- **Output doc:**` field at registration. A type-exploration task that
+// carries it passes the validator's exploration_missing_output_doc check; the
+// control (same block, no key) writes no line and trips that check, which
+// proves the fixture discriminates. Runs the real CLI and the real validator.
+// ---------------------------------------------------------------------------
+{
+  assert.strictEqual(parseTaskBlock('title: T\nowner_role: main_agent\nverification_type: artifact\noutput_doc: docs/audits/sample-findings.md').output_doc,
+    'docs/audits/sample-findings.md', 'Test 9 FAIL: parseTaskBlock must capture the output_doc: key');
+
+  const runCli = (root, inputFile) => spawnSync(process.execPath, [
+    path.join(__dirname, 'mavp-operator-apply-decomposition.js'), inputFile,
+  ], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, MAVERICKS_PROJECT_ROOT: root, MAVERICKS_SCRIPTS: __dirname },
+  });
+  const validate = root => spawnSync(process.execPath, [path.join(__dirname, 'mavp-validator.js'), root], { encoding: 'utf8' });
+  const wrap = body => `<!-- mavp-decomposition-start -->\n${body}\n<!-- mavp-decomposition-end -->`;
+  const BASE = 'title: Exploration task\nowner_role: main_agent\ndepends_on: —\nverification_type: artifact\ntype: exploration\nproblem: P.\nacceptance_criteria: C.';
+  const OUT_LINE = '- **Output doc:** docs/audits/sample-findings.md';
+  const register = (name, body) => {
+    const root = makeFixtureRoot('t957-' + name);
+    const inputFile = path.join(root, 'decomposition.md');
+    fs.writeFileSync(inputFile, wrap(body), 'utf8');
+    const res = runCli(root, inputFile);
+    assert.strictEqual(res.status, 0, `Test ${name} FAIL: apply exit ${res.status}\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    const backlog = fs.readFileSync(path.join(root, 'BACKLOG.md'), 'utf8');
+    const v = validate(root);
+    return { backlog, taskStatus: fs.readFileSync(path.join(root, 'TASK_STATUS.md'), 'utf8'), out: v.stdout + v.stderr };
+  };
+
+  // 9a: key present -> exactly one Output doc line, no exploration_missing_output_doc for the task.
+  {
+    const { backlog, taskStatus, out } = register('9a', BASE + '\noutput_doc: docs/audits/sample-findings.md');
+    assert.ok(backlog.includes('### T-901 — Exploration task'), `Test 9a FAIL: task not registered:\n${backlog}`);
+    assert.strictEqual(backlog.split('\n').filter(l => l === OUT_LINE).length, 1, `Test 9a FAIL: BACKLOG.md must hold exactly one "${OUT_LINE}" line:\n${backlog}`);
+    assert.strictEqual(backlog.split('Output doc').length - 1, 1, 'Test 9a FAIL: "Output doc" must occur exactly once in BACKLOG.md');
+    assert.ok(!taskStatus.includes('Output doc'), 'Test 9a FAIL: TASK_STATUS.md must never gain the field');
+    assert.ok(!out.includes('exploration_missing_output_doc'), `Test 9a FAIL: validator must not report exploration_missing_output_doc, got:\n${out}`);
+    console.log('Test 9a passed: output_doc registers exactly one "- **Output doc:**" line; validator reports no exploration_missing_output_doc');
+  }
+
+  // 9b: control — same block without the key -> no line, validator reports the finding for T-901.
+  {
+    const { backlog, out } = register('9b', BASE);
+    assert.ok(!backlog.includes('Output doc'), `Test 9b FAIL: no key must write no Output doc line:\n${backlog}`);
+    assert.ok(/\[T-901\][^\n]*exploration_missing_output_doc|exploration_missing_output_doc[^\n]*T-901/.test(out), `Test 9b FAIL: validator must report exploration_missing_output_doc for T-901 (fixture must discriminate), got:\n${out}`);
+    console.log('Test 9b passed: control without output_doc writes no line and the validator reports exploration_missing_output_doc for T-901');
+  }
+
+  // 9c: an empty value writes no line (same as an absent key).
+  {
+    const { backlog } = register('9c', BASE + '\noutput_doc:');
+    assert.ok(!backlog.includes('Output doc'), `Test 9c FAIL: empty output_doc must write no line:\n${backlog}`);
+    console.log('Test 9c passed: empty output_doc writes no line');
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Test 6: end-to-end through applyDecompositionFromString() — confirms the
 // full pipeline (parse -> build -> write) produces the same repo-field
 // behavior on real BACKLOG.md/TASK_STATUS.md fixture files, and that the

@@ -9,9 +9,7 @@ node "$HOME/.mavericks/scripts/mavp-install.js" /path/to/your-project
 ```
 
 This creates:
-- `scripts/mavp-operator` — bash wrapper delegating to mavericks
-- `scripts/mavp-operator-agent.js` — project-specific session summary
-- `scripts/mavp-operator-close-session.js` — end-of-session ritual
+- `scripts/mavp-operator` — bash wrapper delegating to mavericks; the only file the installer puts in the project's `scripts/`
 - `BACKLOG.md`, `TASK_STATUS.md`, `PROCESS_STATE.md` — from templates
 - `PROCESS_STATE.json` — machine-readable state
 
@@ -92,8 +90,6 @@ The installer creates or copies (skipping files that already exist):
 | What | Where | Source |
 |---|---|---|
 | `scripts/mavp-operator` | bash wrapper → delegates to mavericks | generated |
-| `scripts/mavp-operator-agent.js` | project-specific session summary | mavericks template |
-| `scripts/mavp-operator-close-session.js` | end-of-session ritual | mavericks template |
 | `BACKLOG.md`, `TASK_STATUS.md`, `PROCESS_STATE.md` | live state artifacts | mavericks templates |
 | `PROCESS_STATE.json` | machine-readable state | default |
 | `.claude/agents/*.md` | sub-agent definitions (developer, product-docs, technical-writer, qa, ux, frontend-design, …) | copied from mavericks |
@@ -104,7 +100,7 @@ The installer creates or copies (skipping files that already exist):
 | `.claude/settings.json` | shared, committed project settings — seeds `permissions.defaultMode: "bypassPermissions"` | generated |
 | `.vscode/settings.json` | seeds/merges `files.exclude`, `search.exclude`, `files.watcherExclude` entries for `.claude/worktrees` (see "VS Code worktree exclusion" below) | generated/merged |
 
-Core framework scripts (`mavp-operator-lib.js`, `mavp-operator-dashboard.js`, validator) are **not copied** — they are used directly from the mavericks installation via the bash wrapper.
+No framework script is copied into a project — `mavp-operator-lib.js`, `mavp-operator-dashboard.js`, the validator, `--agent` and `--close-session` all run from the mavericks installation via the bash wrapper, so a framework update reaches every command without `--update` (DR-025). A project installed by 0.58.0 or earlier still holds `scripts/mavp-operator-agent.js` and `scripts/mavp-operator-close-session.js`; `--update` removes those two legacy copies, printing one `removed` line per file, and the project commits the deletion. Two exceptions: a `scripts/` directory that is a symbolic link is left alone (one `skipped` line, the copies stay in place), and a copy that cannot be removed is reported as `could not remove  scripts/<file> (<code> — left in place)` while the update continues and exits 0; either way the rewritten wrapper no longer runs the copy. `--check` writes nothing, even when given together with `--update`, `--hooks-only` or `--strip`: it prints a notice naming the ignored mode and runs as a plain `--check`.
 
 **Reasoning defaults** — on a fresh install, `.claude/settings.local.json` is seeded with `effortLevel: "high"` and `alwaysThinkingEnabled: true`. This is a **default ceiling for ordinary work, not a floor for everything** — the Main Agent still varies effort per-invocation via `opts.effort`: mechanical slices (boilerplate, well-understood single-file edits, doc-only formatting) drop to `medium`, while heavy or exceptional slices (complex refactors, novel logic, high blast radius) escalate to `xhigh` or `max`. Valid values for the seeded session default are `low`, `medium`, `high`, and `xhigh`. On `--update`, each key is backfilled only if absent — an existing value (e.g. a project that deliberately set `effortLevel: "medium"`) is preserved and never overwritten. To override the seeded default, set your preferred value in `.claude/settings.local.json` before or after running the installer. For the full per-role/per-slice effort-selection policy, see `docs/AGENT_SPEC.md` — "Effort selection".
 
@@ -122,7 +118,7 @@ Running `--update` does not rewrite your project. It changes some surfaces compl
 
 | Surface | What `--update` does | What it never does |
 |---|---|---|
-| **Framework-managed files** — `.claude/agents/*.md`, `.claude/skills/*/SKILL.md`, framework-owned `.claude/rules/*.md`, the `pre-commit` and `pre-push` hooks, the synced operator scripts | Overwrites them from the framework source on every run; any local edit to one of these files is lost, with one exception: the tool grants you declare in `.claude/project-agent-tools.json` are re-applied to the agent specs after the overwrite (see "Project tool grants" below) | Does not keep a local edit; put project-specific rules in an adopter-owned file instead, and declare a tool grant for a shipped role in the grant file instead of editing its `tools:` line |
+| **Framework-managed files** — `.claude/agents/*.md`, `.claude/skills/*/SKILL.md`, framework-owned `.claude/rules/*.md`, the `pre-commit` and `pre-push` hooks | Overwrites them from the framework source on every run; any local edit to one of these files is lost, with one exception: the tool grants you declare in `.claude/project-agent-tools.json` are re-applied to the agent specs after the overwrite (see "Project tool grants" below) | Does not keep a local edit; put project-specific rules in an adopter-owned file instead, and declare a tool grant for a shipped role in the grant file instead of editing its `tools:` line |
 | **Settings keys** — `effortLevel`, `alwaysThinkingEnabled` and `fallbackModel` in `.claude/settings.local.json`, `permissions.defaultMode` in `.claude/settings.json`, the `.claude/worktrees` entries in `.vscode/settings.json` | Backfills a key only when it is absent, and migrates a value only when it exactly equals a known old framework-seeded default (announced on stdout) | Does not overwrite any other value; a value you set deliberately is your opt-out |
 | **Project artifacts** — `BACKLOG.md`, `TASK_STATUS.md`, `PROCESS_STATE.md`, `docs/MODULES.md`, `docs/REPO_MAP.md`, `docs/ARCHITECTURE.md` | Seeds a missing one from its template, if-missing only | Does not read or rewrite a file that already exists |
 | **Adopter-owned files** — `.claude/rules/project-*.md`, `.claude/agents/project-*.md` (pinned by Test 5 and Test 6 of `scripts/test-install-update-preserves-project-files.js`), `.claude/hooks/pre-commit.local`, `.claude/project-agent-tools.json`, your code and docs, and every rule, memory line or note you wrote as a stop-gap for a framework problem | Nothing | Never touched, never flagged as stale, and read only for the one `CLAUDE.md` measurement described below and for the tool-grant read described under "Project tool grants" below (the second thing `--update` reads from adopter-owned files); `--migrate` is the only mechanism that points at a stop-gap in them |
@@ -279,7 +275,7 @@ Separate from the git pre-commit hook above, mavericks manages three Claude Code
 node "$HOME/.mavericks/scripts/mavp-install.js" --update /path/to/your-project --no-hooks
 ```
 
-**Narrow activation: `--hooks-only`.** Pass `--hooks-only <target-dir>` to sync ONLY the managed hooks (`PostToolUse` validator hook, `SessionStart`, `PostCompact`) into `.claude/settings.local.json`, plus the `.mavp-hook-ts` gitignore entry — no wrapper, no `.claude/{agents,skills,rules}` copy, no project-specific script sync:
+**Narrow activation: `--hooks-only`.** Pass `--hooks-only <target-dir>` to sync ONLY the managed hooks (`PostToolUse` validator hook, `SessionStart`, `PostCompact`) into `.claude/settings.local.json`, plus the `.mavp-hook-ts` gitignore entry — no wrapper, no `.claude/{agents,skills,rules}` copy:
 
 ```bash
 node "$HOME/.mavericks/scripts/mavp-install.js" --hooks-only /path/to/your-project
