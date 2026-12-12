@@ -592,4 +592,76 @@ function buildFixture() {
   }
 }
 
+// T-976 — exit code after a successful write. Expected values come from the
+// contract: exit 0 when the validator reports healthy or drifting (the drifting
+// line still printed), 2 when it reports repair required; the usage error with
+// nothing written stays exit 1.
+{
+  const { spawnSync } = require('node:child_process');
+  const mkRoot = (name, state) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `t976-${name}-`));
+    writeUtf8(path.join(root, 'BACKLOG.md'), `# Backlog
+
+## Active Wave
+
+### T-001 — First task
+- **Status:** planned
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Repo:** fixture
+`);
+    writeUtf8(path.join(root, 'TASK_STATUS.md'), `# Task Status
+
+## Active tasks
+
+### T-001 — First task
+- **Status:** planned
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Evidence:** none yet
+`);
+    writeUtf8(path.join(root, 'PROCESS_STATE.json'), JSON.stringify(Object.assign({
+      initiative: 'fixture', stage: 'execution', wave: 1, wave_status: 'execution', active_slices: [],
+      next_action: 'noop', blocker: null, stage_owner: 'main_agent', last_task_id: 1, last_updated: '2026-01-01',
+    }, state), null, 2) + '\n');
+    return root;
+  };
+  const runPark = (root, args) => {
+    const r = spawnSync(process.execPath, [PARK_WAVE_PATH, ...args], {
+      cwd: root, env: { ...process.env, MAVERICKS_PROJECT_ROOT: root }, encoding: 'utf8',
+    });
+    return { status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` };
+  };
+
+  // Drifting: active_slices names a task absent from BACKLOG.md (a warning the
+  // park does not clear), no failure.
+  const drift = mkRoot('park-drift', { active_slices: ['T-099'] });
+  const rPark = runPark(drift, ['--park-wave', '1', '--reason', 'pause']);
+  assert.strictEqual(rPark.status, 0, `Test 7a FAIL: --park-wave on a drifting fixture must exit 0, got ${rPark.status}:\n${rPark.out}`);
+  assert.ok(/Validator: drifting \(exit 1\)/.test(rPark.out), `Test 7a FAIL: the drifting line must still be printed:\n${rPark.out}`);
+  assert.ok(/## Wave 1 — Parked/.test(readUtf8(path.join(drift, 'BACKLOG.md'))), 'Test 7a FAIL: the wave must have been parked');
+  const rUnpark = runPark(drift, ['--unpark-wave', '1']);
+  assert.strictEqual(rUnpark.status, 0, `Test 7b FAIL: --unpark-wave on a drifting fixture must exit 0, got ${rUnpark.status}:\n${rUnpark.out}`);
+  assert.ok(/Validator: drifting \(exit 1\)/.test(rUnpark.out), `Test 7b FAIL: the drifting line must still be printed:\n${rUnpark.out}`);
+  console.log('Test 7a/7b passed: --park-wave and --unpark-wave on a drifting fixture exit 0 with the drifting line printed');
+
+  // Repair required: a next_action carrying a volatile state fact is a failure
+  // the park does not clear.
+  const repair = mkRoot('park-repair', { next_action: 'Push v9.9.9 which is currently live and has 12 commits ahead' });
+  assert.strictEqual(spawnSync(process.execPath, [VALIDATOR_PATH, repair], { encoding: 'utf8' }).status, 2, 'Test 7c setup FAIL: the fixture must make the validator exit 2');
+  const rRepair = runPark(repair, ['--park-wave', '1', '--reason', 'pause']);
+  assert.strictEqual(rRepair.status, 2, `Test 7c FAIL: a park that leaves the validator at repair required must exit 2, got ${rRepair.status}:\n${rRepair.out}`);
+  console.log('Test 7c passed: --park-wave on a repair-required fixture exits 2');
+
+  // Usage error: nothing written, exit 1.
+  const usage = mkRoot('park-usage', {});
+  const before = readUtf8(path.join(usage, 'BACKLOG.md'));
+  const rUsage = runPark(usage, ['--unpark-wave']);
+  assert.strictEqual(rUsage.status, 1, `Test 7d FAIL: --unpark-wave without a number must exit 1, got ${rUsage.status}:\n${rUsage.out}`);
+  assert.strictEqual(readUtf8(path.join(usage, 'BACKLOG.md')), before, 'Test 7d FAIL: BACKLOG.md changed on a usage error');
+  console.log('Test 7d passed: usage error exits 1 with BACKLOG.md untouched');
+
+  for (const r of [drift, repair, usage]) fs.rmSync(r, { recursive: true, force: true });
+}
+
 console.log('\nAll test-park-wave.js assertions passed.');

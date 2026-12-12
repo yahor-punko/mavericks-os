@@ -208,6 +208,8 @@ function runAgent(projectRoot, { input, timeout, env } = {}) {
 // --- T-321: persisted runtime permission_mode + close-session push gate precedence ---
 
 const CLOSE_SESSION_SCRIPT = path.join(__dirname, 'mavp-operator-close-session.js');
+// T-990: the one message the non-interactive path prints for --push, whatever the mode.
+const { NON_INTERACTIVE_PUSH_IGNORED_MESSAGE } = require('./mavp-operator-close-session.js');
 
 // Minimal close-session fixture: settings.json (shared permission mode),
 // an empty "## Active tasks" section (so the wave is immediately "complete"
@@ -228,12 +230,29 @@ function runCloseSessionPush(root) {
   });
 }
 
+// T-990: the shared expectation for every --push run below: the ignored-flag message
+// is printed, no permission mode is named, no push is attempted or reported.
+function assertPushIgnored(output, label) {
+  assert.ok(
+    output.includes(NON_INTERACTIVE_PUSH_IGNORED_MESSAGE),
+    `${label} FAIL: expected the ignored-flag message. Output was:\n${output}`
+  );
+  assert.ok(
+    output.includes('--push is ignored') && output.includes('run `git push` yourself'),
+    `${label} FAIL: the message must say the flag is ignored and that the operator runs git push. Output was:\n${output}`
+  );
+  assert.ok(!/bypassPermissions|acceptEdits|dontAsk|permission mode/i.test(output.split('\n').filter((l) => l.includes('--push is ignored')).join('\n')),
+    `${label} FAIL: the message must not name a permission mode. Output was:\n${output}`);
+  assert.ok(!/Pushed/.test(output), `${label} FAIL: no Pushed line may print on the non-interactive path. Output was:\n${output}`);
+  assert.ok(!/Push failed or skipped/.test(output), `${label} FAIL: no push may be attempted on the non-interactive path (this fixture is not a git repo, so an attempt would print the failure line). Output was:\n${output}`);
+  assert.ok(!output.includes('push suppressed under'), `${label} FAIL: the per-mode suppression line must be gone. Output was:\n${output}`);
+}
+
 // Test 10: hook payload with permission_mode "bypassPermissions" is persisted to
 // .mavp/permission-mode (T-663: session-scoped JSON {mode, session_id?, written_at},
-// not a bare string) even when settings files say "acceptEdits", and a subsequent
-// non-interactive close-session --push suppresses the push with the gate message
-// (persisted value takes precedence over settings-file resolution via the shared
-// resolvePermissionMode() fallback order).
+// not a bare string) even when settings files say "acceptEdits". T-990: a subsequent
+// non-interactive close-session --push no longer consults that mode at all — it
+// prints the one ignored-flag message and never names a permission mode.
 {
   const root = makeCloseSessionFixture('close-session-persisted-bypass', {
     shared: { permissions: { defaultMode: 'acceptEdits' } },
@@ -266,39 +285,23 @@ function runCloseSessionPush(root) {
   );
 
   const output = runCloseSessionPush(root);
-  assert.ok(
-    output.includes('push suppressed under bypassPermissions'),
-    'Test 10 FAIL: expected close-session --push to print the bypassPermissions gate message ' +
-      `even though settings.json says "acceptEdits". Output was:\n${output}`
-  );
-  console.log('Test 10 passed: hook payload permission_mode is persisted to .mavp/permission-mode as session-scoped JSON {mode, session_id, written_at}, and close-session --push honors it over settings-file "acceptEdits"');
+  assertPushIgnored(output, 'Test 10');
+  console.log('Test 10 passed: hook payload permission_mode is persisted to .mavp/permission-mode as session-scoped JSON {mode, session_id, written_at}, and close-session --push ignores the flag without naming the persisted mode');
 }
 
-// Test 11: no persisted state file present — close-session falls back to
-// readPermissionMode(ROOT) with unchanged (T-320) behavior in both directions.
+// Test 11: no persisted state file present — T-990: the outcome no longer depends on the
+// settings-file mode in either direction: every declared mode, and none, gets the same
+// ignored-flag message and no push.
 {
-  // 11a: settings say "bypassPermissions", no state file -> still suppressed
-  const rootBypass = makeCloseSessionFixture('close-session-no-state-bypass', {
-    shared: { permissions: { defaultMode: 'bypassPermissions' } },
-  });
-  assert.ok(!fs.existsSync(path.join(rootBypass, '.mavp', 'permission-mode')), 'Test 11a FAIL: fixture must start with no state file');
-  const outputBypass = runCloseSessionPush(rootBypass);
-  assert.ok(
-    outputBypass.includes('push suppressed under bypassPermissions'),
-    `Test 11a FAIL: expected fallback to settings-file "bypassPermissions" to suppress push. Output was:\n${outputBypass}`
-  );
-  console.log('Test 11a passed: no state file — close-session falls back to settings-file "bypassPermissions" (suppressed), unchanged T-320 behavior');
-
-  // 11b: settings say "acceptEdits", no state file -> push is attempted (not suppressed)
-  const rootAccept = makeCloseSessionFixture('close-session-no-state-accept', {
-    shared: { permissions: { defaultMode: 'acceptEdits' } },
-  });
-  const outputAccept = runCloseSessionPush(rootAccept);
-  assert.ok(
-    !outputAccept.includes('push suppressed under bypassPermissions'),
-    `Test 11b FAIL: expected no gate message when falling back to settings-file "acceptEdits". Output was:\n${outputAccept}`
-  );
-  console.log('Test 11b passed: no state file — close-session falls back to settings-file "acceptEdits" (not suppressed), unchanged T-320 behavior');
+  for (const mode of ['bypassPermissions', 'acceptEdits', 'default', 'dontAsk', undefined]) {
+    const label = `Test 11 (${mode === undefined ? 'no mode declared' : mode})`;
+    const root = makeCloseSessionFixture(`close-session-no-state-${mode === undefined ? 'none' : mode}`, {
+      shared: mode === undefined ? undefined : { permissions: { defaultMode: mode } },
+    });
+    assert.ok(!fs.existsSync(path.join(root, '.mavp', 'permission-mode')), `${label} FAIL: fixture must start with no state file`);
+    assertPushIgnored(runCloseSessionPush(root), label);
+  }
+  console.log('Test 11 passed: no state file — --push is ignored with the same message under bypassPermissions, acceptEdits, default, dontAsk and with no mode declared');
 }
 
 // --- T-354: MAVERICKS_PROJECT_ROOT redirects agent.js's data-root reads, not just permission_mode ---

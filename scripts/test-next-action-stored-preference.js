@@ -19,12 +19,12 @@ process.on('exit', () => fs.rmSync(BASE, { recursive: true, force: true }));
 
 function backlog(blocks) {
   return '# BACKLOG\n\n## Active Wave\n\n' + blocks.map(b =>
-    `### ${b.id} — ${b.title}\n- **Status:** ${b.status}\n- **Owner role:** developer\n` +
+    `### ${b.id} — ${b.title}\n- **Status:** ${b.status}\n- **Owner role:** ${b.owner || 'developer'}\n` +
     (b.dep ? `- **Depends on:** ${b.dep}\n` : '') + '\n').join('');
 }
 function taskStatus(blocks) {
   return '# TASK_STATUS\n\n## Active tasks\n\n' + blocks.map(b =>
-    `### ${b.id} — ${b.title}\n- **Status:** ${b.status}\n- **Owner:** developer\n- **Evidence:** none\n\n`).join('');
+    `### ${b.id} — ${b.title}\n- **Status:** ${b.status}\n- **Owner:** ${b.owner || 'developer'}\n- **Evidence:** none\n\n`).join('');
 }
 function makeProject(name, blocks, state) {
   const dir = path.join(BASE, name);
@@ -229,6 +229,65 @@ const merged = [{ id: 'T-7', title: 'done', status: 'merged', owner: 'developer'
   // unit level: displaced key never present on the fallback / null results (also covered by Test 5 deepStrictEqual)
   assert.ok(!('displaced' in resolveNextAction(merged, planned, 'T-2 → developer → do B')), 'Test 11 FAIL: no displaced when stored wins');
   console.log('Test 11 passed: displaced absent for no/leading-id-less/stale directive; status and not-found reasons');
+}
+
+// ---- T-977: next lifecycle actor in the computed action; dependency-first choice ----
+{ // Test 12: actor rule per status (unit) — unlisted statuses stay byte-identical to the owner form
+  const expectedActor = {
+    dev_done: ['main_agent', 'promote from dev_done: Parser'],
+    ux_passed: ['main_agent', 'promote from ux_passed: Parser'],
+    security_passed: ['main_agent', 'promote from security_passed: Parser'],
+    ready_for_qa: ['qa', 'Parser'],
+    qa_in_progress: ['qa', 'Parser'],
+    ux_review: ['ux', 'Parser'],
+    security_review: ['security-reviewer', 'Parser'],
+  };
+  for (const [status, [actor, action]] of Object.entries(expectedActor)) {
+    const r = resolveNextAction([{ id: 'T-40', title: 'Parser', status, owner: 'developer' }], [], null);
+    assert.strictEqual(r.value, `T-40 → ${actor} → ${action}`, `Test 12 FAIL: ${status}`);
+    assert.strictEqual(r.source, 'computed');
+  }
+  for (const status of ['in_progress', 'needs_fix', 'ux_needs_fix', 'security_needs_fix']) {
+    const r = resolveNextAction([{ id: 'T-40', title: 'Parser', status, owner: 'developer' }], [], null);
+    assert.strictEqual(r.value, 'T-40 → developer → Parser', `Test 12 FAIL: ${status} must stay owner form`);
+  }
+  assert.strictEqual(resolveNextAction([], [{ id: 'T-1', title: 'task A', status: 'planned', owner: 'architect' }], null).value,
+    'T-1 → architect → task A', 'Test 12 FAIL: planned must stay owner form');
+  console.log('Test 12 passed: actor rule per status; planned/in_progress/needs_fix/ux_needs_fix/security_needs_fix keep the owner');
+}
+{ // Test 13: stored eligible task still wins verbatim; no stored directive keeps the same winner
+  const active = [
+    { id: 'T-1', title: 'Design', status: 'dev_done', owner: 'architect' },
+    { id: 'T-2', title: 'Build', status: 'in_progress', owner: 'developer' },
+  ];
+  const stored = 'T-2 → operator → some stored wording';
+  assert.deepStrictEqual(resolveNextAction(active, [], stored), { value: stored, source: 'stored' }, 'Test 13 FAIL: stored wins verbatim');
+  assert.strictEqual(resolveNextAction(active, [], null).value, 'T-1 → main_agent → promote from dev_done: Design', 'Test 13 FAIL: same winner, actor rendered');
+  console.log('Test 13 passed: eligible stored directive verbatim; unchanged winner without one');
+}
+{ // Test 14 (--agent, the architect-executed fixture): displaced stored directive prefers its unmet dependencies
+  const stored = 'T-012 → operator → confirm the importer cutover window';
+  const blocks = [
+    { id: 'T-001', title: 'Design brief for the importer', status: 'dev_done', owner: 'architect' },
+    { id: 'T-035', title: 'Parser', status: 'dev_done' },
+    { id: 'T-037', title: 'Writer', status: 'dev_done' },
+    { id: 'T-012', title: 'Cutover window', status: 'planned', dep: 'T-035, T-037' },
+  ];
+  const out = runAgent(makeProject('dep-first', blocks, { wave: 1, stage: 'execution', next_action: stored }));
+  assert.strictEqual(out.next_action, 'T-035 → main_agent → promote from dev_done: Parser', 'Test 14 FAIL: next_action');
+  assert.strictEqual(out.next_action_source, 'computed');
+  assert.deepStrictEqual(out.next_action_displaced,
+    { stored, task: 'T-012', reason: 'depends on T-035 (dev_done), T-037 (dev_done)' }, 'Test 14 FAIL: displaced unchanged');
+  assert.strictEqual(out.next_action_unverified, undefined, 'Test 14 FAIL: still a directive');
+  // without the stored directive the pre-change winner (first by rank and order) is unchanged
+  const out2 = runAgent(makeProject('dep-first-nostored', blocks, { wave: 1, stage: 'execution', next_action: null }));
+  assert.strictEqual(out2.next_action, 'T-001 → main_agent → promote from dev_done: Design brief for the importer', 'Test 14 FAIL: no-stored winner');
+  // a dependency that is not a candidate (qa_passed) leaves the top-ranked candidate in charge
+  const out3 = runAgent(makeProject('dep-first-noncandidate', [blocks[0],
+    { id: 'T-035', title: 'Parser', status: 'qa_passed' }, { ...blocks[3], dep: 'T-035' }],
+    { wave: 1, stage: 'execution', next_action: stored }));
+  assert.strictEqual(out3.next_action, 'T-001 → main_agent → promote from dev_done: Design brief for the importer', 'Test 14 FAIL: non-candidate dependency');
+  console.log('Test 14 passed: displaced stored directive chooses among its unmet candidate dependencies first');
 }
 
 console.log('All T-807 tests passed');

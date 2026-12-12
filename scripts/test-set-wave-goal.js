@@ -64,7 +64,7 @@ const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 't819-fixture-'));
 {
   writeFixture(ROOT);
   const { status, output } = run(['Ship the goal-scoped wave'], ROOT);
-  // Exit status mirrors the validator on a bare fixture, so assert on the artifacts.
+  // A bare fixture has no BACKLOG.md, so the exit status is not under test here; assert on the artifacts.
   assert.ok(/Wave goal set: Ship the goal-scoped wave/.test(output), `Test 1 FAIL: expected a set confirmation (exit ${status}):\n${output}`);
   assert.strictEqual(stateOf(ROOT).wave_goal, 'Ship the goal-scoped wave', 'Test 1 FAIL: wave_goal not written verbatim');
   const md = readUtf8(path.join(ROOT, 'PROCESS_STATE.md'));
@@ -126,6 +126,33 @@ const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 't819-fixture-'));
   assert.strictEqual(r.status, 1, `Test 5 FAIL: wrapper should dispatch and exit 1 on a missing argument, got ${r.status}`);
   assert.ok(/Usage: --set-wave-goal/.test(`${r.stdout}${r.stderr}`), 'Test 5 FAIL: wrapper did not reach the script usage line');
   console.log('Test 5 passed: canonical wrapper lists and dispatches --set-wave-goal');
+}
+
+// Test 6 (T-976): exit code after the write. Contract: 0 when the validator
+// reports healthy or drifting (the drifting line still printed), 2 when it
+// reports repair required; the missing-argument refusal (Test 3) stays 1.
+{
+  const mkProject = (name, state) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `t976-${name}-`));
+    writeUtf8(path.join(root, 'BACKLOG.md'), '# Backlog\n\n## Active Wave\n\n### T-001 — First task\n- **Status:** planned\n- **Owner role:** developer\n- **Verification type:** artifact\n- **Repo:** fixture\n');
+    writeUtf8(path.join(root, 'TASK_STATUS.md'), '# Task Status\n\n## Active tasks\n\n### T-001 — First task\n- **Status:** planned\n- **Owner role:** developer\n- **Verification type:** artifact\n- **Evidence:** none yet\n');
+    writeUtf8(path.join(root, 'PROCESS_STATE.json'), JSON.stringify(Object.assign({
+      initiative: 'fixture', stage: 'execution', wave: 1, wave_status: 'execution', active_slices: [],
+      next_action: 'noop', blocker: null, stage_owner: 'main_agent', last_task_id: 1, last_updated: '2026-01-01',
+    }, state), null, 2) + '\n');
+    return root;
+  };
+  const drift = mkProject('goal-drift', { active_slices: ['T-099'] });
+  const rDrift = run(['Drifting goal'], drift);
+  assert.strictEqual(rDrift.status, 0, `Test 6a FAIL: expected exit 0 on a drifting fixture, got ${rDrift.status}:\n${rDrift.output}`);
+  assert.ok(/Validator: drifting \(exit 1\)/.test(rDrift.output), `Test 6a FAIL: the drifting line must still be printed:\n${rDrift.output}`);
+  assert.strictEqual(stateOf(drift).wave_goal, 'Drifting goal', 'Test 6a FAIL: the goal must have been written');
+
+  const repair = mkProject('goal-repair', { next_action: 'Push v9.9.9 which is currently live and has 12 commits ahead' });
+  const rRepair = run(['Repair goal'], repair);
+  assert.strictEqual(rRepair.status, 2, `Test 6b FAIL: expected exit 2 on a repair-required fixture, got ${rRepair.status}:\n${rRepair.output}`);
+  console.log('Test 6 passed: drifting fixture exits 0 with the drifting line, repair-required fixture exits 2');
+  for (const r of [drift, repair]) fs.rmSync(r, { recursive: true, force: true });
 }
 
 fs.rmSync(ROOT, { recursive: true, force: true });

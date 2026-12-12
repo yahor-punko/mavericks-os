@@ -51,6 +51,9 @@ const {
   // below, so existing require()rs (scripts/test-commit-reachable.js) are
   // unaffected.
   extractCommitHashesFromEvidence,
+  // T-975: the commit-entry grammar is defined once in the lib; the writer
+  // (mergeCommitEvidenceDetailed) builds its replace pattern from the same source.
+  buildCommitEntryPattern,
   buildReachableHashIndex,
   isHashReachable,
   findAnnotatedFieldVariant,
@@ -2046,7 +2049,7 @@ function checkMissingBacklogRecordAnywhere(allBacklogRecords, allTaskStatusRecor
 function extractCommitEntriesFromEvidence(evidence) {
   if (!evidence) return [];
   const HASH_PATTERN = /^[0-9a-f]{7,40}$/;
-  const ENTRY_PATTERN = /commit:\s*([0-9a-f]{7,40})\b(?:\s*\(([^)]*)\))?/gi;
+  const ENTRY_PATTERN = buildCommitEntryPattern('gi');
   const entries = [];
   let match;
   while ((match = ENTRY_PATTERN.exec(evidence)) !== null) {

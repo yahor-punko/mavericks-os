@@ -147,7 +147,7 @@ function runInteractive(fx) {
     { match: 'Run git push?', answer: 'n' },
   ];
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLOSE_SESSION, '--interactive'], { cwd: fx.dir, env: envFor(fx.dir, fx.inbox) });
+    const child = spawn(process.execPath, [CLOSE_SESSION, '--interactive'], { cwd: fx.dir, env: { ...envFor(fx.dir, fx.inbox), MAVERICKS_TEST_ALLOW_PIPED_TERMINAL: '1' } }); // T-989: the push prompt is refused over a pipe without the test-only override
     let out = '';
     let i = 0;
     const timer = setTimeout(() => {

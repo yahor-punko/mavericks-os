@@ -94,7 +94,10 @@ function runCloseSessionInteractiveSequential(dir, argv, steps, scriptPath = CLO
   return new Promise((resolve, reject) => {
     const child = spawn('node', [scriptPath, ...argv], {
       cwd: dir,
-      env: { ...process.env, MAVERICKS_PROJECT_ROOT: dir, MAVERICKS_SCRIPTS: SCRIPTS_DIR },
+      // T-987/T-989: this child's stdin is a pipe, and both the --close-wave
+      // terminal path and --close-session's push prompt refuse a pipe unless
+      // the test-only override is set.
+      env: { ...process.env, MAVERICKS_PROJECT_ROOT: dir, MAVERICKS_SCRIPTS: SCRIPTS_DIR, MAVERICKS_TEST_ALLOW_PIPED_TERMINAL: '1' },
     });
     let out = '';
     let stepIndex = 0;

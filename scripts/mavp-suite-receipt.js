@@ -61,7 +61,20 @@
 // discovers it as a test file.
 //
 // Usage:
-//   node scripts/mavp-suite-receipt.js [--if-canonical]
+//   node scripts/mavp-suite-receipt.js [--if-canonical] [--journal]
+//   node scripts/mavp-suite-receipt.js --journal-skipped "<the line the hook printed>"
+//
+// PUSH JOURNAL (T-972) — the verdict line above otherwise lives only in
+// terminal scrollback, and a session's last push is its last act, so nothing
+// ever wrote it into EXECUTION_LOG.md. With `--journal` (the hook passes it,
+// with git's ref lines on stdin) a canonical repository appends one JSON line
+// per pushed ref to .mavp/push-journal.jsonl: time, ref, old, new, outcome
+// (passed | refused | skipped) and gate_line — the exact line this script (or
+// the hook's skip notice) printed. `--journal-skipped` records the skipped
+// outcome for the hook's escape hatch. Non-canonical repositories get no
+// journal. A failed journal write is swallowed: it never changes the exit
+// code and never prints. `--agent` reads the journal (read-only) and names
+// passed pushes the execution log does not quote.
 //
 // No external dependencies — Node built-ins only (.claude/rules/scripts.md).
 
@@ -79,6 +92,9 @@ const RECEIPT_RELATIVE_PATH = path.join('.mavp', 'suite-receipt.json');
 // Bumped only on an incompatible shape change; a receipt at any other schema
 // reads as "no current receipt" (fail closed).
 const RECEIPT_SCHEMA = 1;
+
+// Push journal location, relative to the repo root (T-972). Git-ignored.
+const JOURNAL_RELATIVE_PATH = path.join('.mavp', 'push-journal.jsonl');
 
 // The exact remedy command every refusal names. Exported so the close-session
 // advisory and the tests reference the same literal.
@@ -543,12 +559,83 @@ function formatCloseSessionReceiptLine(root) {
 }
 
 // ---------------------------------------------------------------------------
+// Push journal (T-972)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parses the pre-push hook's stdin — one `<local ref> <local sha> <remote ref>
+ * <remote sha>` line per pushed ref — into `{ ref, old, new }` entries, where
+ * ref is the REMOTE ref, old the remote sha and new the local sha, exactly as
+ * git passed them. Lines that do not have the four-field shape are dropped.
+ */
+function parsePushRefLines(text) {
+  const entries = [];
+  for (const line of String(text || '').split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length !== 4) continue;
+    const [, localSha, remoteRef, remoteSha] = parts;
+    if (!/^[0-9a-f]{40}$/.test(localSha) || !/^[0-9a-f]{40}$/.test(remoteSha)) continue;
+    entries.push({ ref: remoteRef, old: remoteSha, new: localSha });
+  }
+  return entries;
+}
+
+/**
+ * Appends one journal line per ref entry. Canonical repositories only, and it
+ * never throws: any failure returns false and the caller's exit code is
+ * untouched.
+ */
+function appendPushJournal(root, refEntries, outcome, gateLine) {
+  try {
+    if (!Array.isArray(refEntries) || refEntries.length === 0) return false;
+    if (!isCanonicalRoot(root)) return false;
+    const time = new Date().toISOString();
+    const body = refEntries
+      .map((e) => `${JSON.stringify({ time, ref: e.ref, old: e.old, new: e.new, outcome, gate_line: gateLine })}\n`)
+      .join('');
+    const journalPath = path.join(root, JOURNAL_RELATIVE_PATH);
+    fs.mkdirSync(path.dirname(journalPath), { recursive: true });
+    // A repository whose own .gitignore does not (yet) name the journal must
+    // still never see it as an addable file: a `git add -A` would commit it and
+    // then the receipt gate would read it as a non-state change since the
+    // receipt commit. A self-ignoring file naming only the journal and itself keeps
+    // it untracked without touching the repo's own ignore rules or
+    // .git/info/exclude (and without hiding other files under .mavp/, some of
+    // which are tracked).
+    const selfIgnore = path.join(path.dirname(journalPath), '.gitignore');
+    if (!fs.existsSync(selfIgnore)) fs.writeFileSync(selfIgnore, 'push-journal.jsonl\n.gitignore\n', 'utf8');
+    fs.appendFileSync(journalPath, body, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readStdinText() {
+  try {
+    return fs.readFileSync(0, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
 function main(argv) {
   const ifCanonical = argv.includes('--if-canonical');
+  const journalSkippedAt = argv.indexOf('--journal-skipped');
+  const journalMode = argv.includes('--journal') || journalSkippedAt !== -1;
+  // Drain stdin first in every journalling mode so the hook's writer never
+  // meets a closed pipe, whatever branch runs below.
+  const refEntries = journalMode ? parsePushRefLines(readStdinText()) : [];
   const root = resolveGitRoot(path.resolve(__dirname, '..'));
+  if (journalSkippedAt !== -1) {
+    // The hook's skip notice: record it, print nothing, always exit 0.
+    if (root) appendPushJournal(root, refEntries, 'skipped', String(argv[journalSkippedAt + 1] || ''));
+    return 0;
+  }
   if (!root) {
     console.error(`${LINE_PREFIX} cannot check — ${path.resolve(__dirname, '..')} is not inside a git repository.`);
     return 1;
@@ -558,6 +645,7 @@ function main(argv) {
     return 0;
   }
   const result = checkReceipt(root);
+  if (journalMode) appendPushJournal(root, refEntries, result.ok ? 'passed' : 'refused', result.message);
   if (result.ok) {
     console.log(result.message);
     return 0;
@@ -572,6 +660,9 @@ module.exports = {
   REMEDY_COMMAND,
   CI_WORKFLOW_RELATIVE_PATH,
   LINE_PREFIX,
+  JOURNAL_RELATIVE_PATH,
+  parsePushRefLines,
+  appendPushJournal,
   parsePathsIgnore,
   patternToRegExp,
   matchesAnyPattern,

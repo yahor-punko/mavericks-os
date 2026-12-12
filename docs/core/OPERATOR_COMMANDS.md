@@ -8,6 +8,8 @@ This is the on-demand reference for `./scripts/mavp-operator` and the two node e
 
 Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 
+**Exit code of a command that writes and then runs the validator** — `--set-status`, `--rename-task`, `--rescope-task`, `--archive-merged`, `--park-wave`, `--unpark-wave` and `--set-wave-goal` do not return the validator's code. After the write they exit `0` when the validator reports healthy or drifting (a drifting report is still printed in full) and `2` when it reports repair required. Exit `1` is used only for a refusal or a usage error, and only when nothing was written. A caller can therefore read `0` as "the write happened" and `2` as "the write happened and the artifacts now need repair". `--validate` is unchanged and still exits `1` on a drifting state. One shared helper, `exitCodeAfterWrite()` in `scripts/mavp-operator-lib.js`, holds the mapping.
+
 ### ./scripts/mavp-operator
 
 ```bash
@@ -26,6 +28,8 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 - Prints the session context as one JSON object (stage, wave, permission mode and its provenance, active and planned tasks, `next_action`, `blocker`, the must-read set and the additive counters) for the Main Agent; additive fields only, so the schema stays stable.
 - `--brief` (T-888) runs the same collection with the same side effects (the `PROCESS_STATE.md` regeneration and the `.mavp/permission-mode` record, skipped in a never-a-project root) and prints the operator-facing session brief text instead of JSON, rendered by `renderSessionBrief()` in `scripts/mavp-operator-lib.js`: each line appears only when its field is present, and the first-run goal prompt appears when `ONBOARDING.md` is still present and `next_action` is null. The `session-start` skill embeds this invocation; run `--agent` without `--brief` when you need the full JSON.
 - `next_action_displaced` (T-924, additive) appears with `next_action_source` `computed` when the stored `PROCESS_STATE.json` `next_action` led with a task that was not an eligible candidate: `{stored, task, reason}`, where `reason` names each unmet dependency with its BACKLOG status (`depends on T-4 (qa_passed)`), the task's own status, or `not found in BACKLOG.md`. The brief prints `Stored next action not used: <stored> — <reason>` directly after its `Next action` line; the field is absent when the stored directive wins, there is none, it has no leading task id, or `next_action_stale` applies.
+- The computed `next_action` (T-977) reads `T-NNN → <actor> → <action>`, naming the next lifecycle actor for the task's status: `dev_done`, `ux_passed` and `security_passed` give `main_agent` and `promote from <status>: <title>`; `ready_for_qa` and `qa_in_progress` give `qa`; `ux_review` gives `ux`; `security_review` gives `security-reviewer`; every other status (`planned`, `in_progress`, the `*_needs_fix` statuses, anything unrecognised) keeps the task's owner and title. When a stored directive is displaced by unmet dependencies that are themselves candidates, the computed winner is chosen among those dependencies first. A stored directive that names an eligible task still wins verbatim.
+- `unlogged_pushes` (T-972, additive) is an array, omitted when empty, listing each passed branch push in the untracked `.mavp/push-journal.jsonl` (written by the canonical pre-push gate, one JSON line per evaluation, canonical repo only) whose `old..new` range `EXECUTION_LOG.md` does not quote: `{time, ref, old, new, gate_line}`, where `gate_line` is the gate's literal output line. Refused and skipped evaluations, non-branch refs, a branch's first push and a deletion are never listed. The brief prints each entry with its range and gate line under an `Unlogged pushes` note, so the session quotes the push, the previous session's last one included, in `EXECUTION_LOG.md`; the field only reads the journal and the log and writes nothing.
 - Both the canonical wrapper and the installer-generated adopter wrapper pass `--brief` through to `mavp-operator-agent.js`, and `--help` on either lists it.
 
 ### --watch
@@ -52,7 +56,9 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 
 - End-of-session ritual. Auto-detects mode.
 - Interactive (TTY): runs per-task prompts, a wave-goal prompt (only when no goal is set) and a git-push prompt.
-- Non-interactive (agent/headless): prints a git-push reminder instead of prompting. When every task is merged it reads `` All tasks merged — run `git push` to publish this session ``.
+- The git-push prompt needs a real terminal (stdin is a TTY). Without one — including `--interactive` over a pipe — it is never shown: the command prints `` review the results above, then run `git push` yourself `` after the results table, does not push, and still makes the session commit; the operator runs `git push` themselves.
+- `MAVERICKS_TEST_ALLOW_PIPED_TERMINAL=1` lets the test suite answer the push prompt over a pipe (the success line is then labelled `answer was piped input under test override` and one line says the override is in effect). It is for the test suite only, never an operator route.
+- Non-interactive (agent/headless): prints a git-push reminder instead of prompting, and never pushes. When every task is merged it reads `` All tasks merged — run `git push` to publish this session ``; with `--push` it prints the ignored-flag line described below in its place.
 - It NEVER advances the wave counter (only `--close-wave` does).
 - It prints exactly one announcement line in both modes:
   - once Active tasks is empty: `Wave N — all tasks merged; wave stays open until the operator confirms the goal is met and --close-wave runs (goal: <goal, or "not set">)`
@@ -77,7 +83,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
   - Interactive: that one merged choice is declined (the same line, no Notes question) and the task stays at its status in Active tasks; the run continues with the next task.
   - Not refused: a `--mark-merged` task whose Evidence holds the field, an id not in Active tasks (the skipped line, as before), a run without `--mark-merged`, and a task already inside the merged class (swept as before). For a task that is refused, use `--set-status` with `--commit`.
 - Use --interactive to force interactive mode.
-- Use --push to auto-push after the session commit on a non-interactive all-tasks-merged close (interactive mode unaffected — it already prompts).
+- The command pushes only from the push prompt at a real terminal. `--push` is accepted and ignored on the non-interactive path, under every permission mode and when none is declared: the results table prints as before, the session commit is still made, and one line says the flag is ignored and that the operator runs `git push` after reviewing the results table. The exit code is the same as the same run without the flag.
 - It prints an `Advisories this close` recap (every advisory or warning that fired this close, or `none`) immediately before `Session closed.` on both paths.
 - It prints RENAME_SESSION: at the end; in CLI: `/rename <value>`; in VSCode: hover session in sidebar → rename.
 
@@ -125,10 +131,14 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 ```
 
 - Batch status update across BACKLOG + TASK_STATUS.
+- Exit code: `0` after the write when the validator reports healthy or drifting (the Updated line and the drifting report are printed), `2` when it reports repair required, `1` only for a refusal or usage error with nothing written.
 - Optional --from guard: only transitions tasks whose current status equals <current_status>, skips others with a warning.
 - Optional --commit merges "commit: <hash> branch: <name>" into each updated task's TASK_STATUS.md Evidence field.
   - Other evidence text (e.g. QA notes) is preserved.
-  - The first existing commit fragment (a `commit:` key with its optional `branch:`) is replaced in place; with none present the pair is appended.
+  - Only a hash-shaped commit declaration is replaced in place: the first `commit:` key followed by 7 to 40 hex characters ending at a word boundary, the grammar the validator's own commit-entry reader uses (one shared definition in `scripts/mavp-operator-lib.js`), together with the optional `branch:` token right after it. Punctuation attached to the old hash or the old branch name (`; QA ok`) survives.
+  - A `commit:` key followed by anything else (prose such as `merge of worktree-agent-x (...)`, a single non-hash word such as `pending`, a backticked hash) is not a declaration: that text is kept byte-identical, the new pair is appended after it, and the command prints one line naming the task and saying the existing commit text is not a commit hash, was kept, and the new pair was appended (no replaced line). Evidence with no `commit:` key at all gets the pair appended silently.
+  - Known boundary: a prose word that is itself 7 to 40 hex characters directly after the key is still read as a hash, exactly as the validator reads it.
+  - `--merge-task` resolves its commit prompt through the same `resolveCommitHash()` but writes its own Evidence line and does not use this replace rule.
   - When that replacement swaps in a different commit, the command prints one line naming the task, the replaced hash and the new hash. Re-running with the same hash, or a longer or shorter form of it, prints no such line.
   - A field holding several commit fragments has only its first rewritten, and the line then also states how many fragments the field holds and that only the first was rewritten. Evidence that needs several commits is written by hand.
   - Accepts a hex hash (7-40 chars) or the literal HEAD (auto-resolved to the current repo's short hash).
@@ -160,6 +170,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 ```
 
 - Atomically rename task title in BACKLOG + TASK_STATUS.
+- Exit code: `0` after the write when the validator reports healthy or drifting, `2` when it reports repair required, `1` when the id is not found (nothing written).
 
 ### --rescope-task
 
@@ -178,7 +189,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 - Merged-evidence refusal: a `--status` in the merged class (`merged`, `runtime_verified`, `deployed_dev`, `deployed_prod`) is refused when the TASK_STATUS.md entry the run would leave behind lacks the field the validator requires for the task's verification type. Without it the task would sit in Active tasks at a merged-class status, the validator would exit 2 with `merged_missing_commit_field`, and the pre-commit hook would block the very commit that supplies the hash. Exit 1, zero writes (both files byte-identical), one line naming the task, its verification type and the accepted field(s), with `--set-status T-NNN <status> --commit <hash>` (after committing the work) as the route. It uses the same decision function as the validator and `--set-status`.
   - An entry the run would CREATE (the task has no TASK_STATUS.md entry) directly at a merged-class status is refused the same way; its route is to run `--rescope-task T-NNN --status <a status outside the merged class>` first to create the entry, then `--set-status` with `--commit`. (The other commands that refuse such a move, `--set-status`, `--update-status`, `--update-task` and `--merge-task`, create no entry and do not refuse a task absent from TASK_STATUS.md.)
   - Not refused: Evidence that already holds the field, an entry already inside the merged class (the repair route the validator's cross-section finding prints), any target outside the class, `--owner` or `--title` alone. For a refused task, use `--set-status` with `--commit`.
-- Validator runs once at the end.
+- Validator runs once at the end; exit `0` after the write unless the validator reports repair required (exit `2`), see the exit-code note at the top of this file.
 
 ### --update-status
 
@@ -224,18 +235,29 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 ### --integrate
 
 ```bash
-./scripts/mavp-operator --integrate <commit|base..tip> [--task T-NNN]
+./scripts/mavp-operator --integrate <commit|base..tip>... [--task T-NNN]
+./scripts/mavp-operator --integrate --branch <name> [--task T-NNN]
 ```
 
-- Cherry-pick a commit or range into the resolved project root.
+- Cherry-pick commits into the resolved project root: one or more positional specs (each a commit or a range, landed in the order given) or `--branch <name>`.
+  - `--branch <name>` lands every commit in `HEAD..<name>`, oldest first; zero commits ahead exits 0 with the nothing-to-integrate line; it cannot be combined with a positional spec.
+  - A range `A..B` excludes `A` (git's own meaning); use `first^..tip` to include the first commit.
   - The git operation itself is pinned to that root regardless of the caller's cwd (removes the hand-typed, cwd-dependent cherry-pick class).
   - See docs/core/ORCHESTRATION_RULES.md "Worktree integration — Main Agent".
 - Runs guardMutatingRoot() FIRST (T-624/T-670 — refuses and NAMES the primary checkout on a never-a-project root or a linked worktree, never auto-retargets).
 - Refuses when a cherry-pick or merge is already in progress in the resolved root.
 - Picks with `git cherry-pick -x`, so every landed commit carries one whole-line origin record, `(cherry picked from commit <full-hash>)`, naming the commit it came from (T-899). `--worktree-report` and `--prune-worktrees` read it as the second integration basis (see those sections).
-- Prints one `integrated: <short-hash>` line per landed commit.
+- Before the first pick prints `Integrating N commit(s) into <root>:` and one line per commit (short hash and subject); then one `integrated: <short-hash>` line per landed commit, unchanged.
+- Refuses before any pick (each names its cause and says no pick was started):
+  - a spec or `--branch` value beginning with a dash, before any git call (dash-leading values would be read by git as options);
+  - `--branch` together with a positional spec;
+  - a single positional naming a local branch more than one commit ahead of HEAD (it would land only the tip) — names `--branch`; one commit ahead proceeds;
+  - a range whose left endpoint is neither an ancestor of HEAD nor recorded as a pick origin in HEAD's history — names the `first^..tip` form;
+  - an index that differs from HEAD — a `REFUSED:` line naming the staged paths; when the working tree equals HEAD for those paths it says the index alone is stale and names `git reset -q`; no conflict, abort or continue wording;
+  - with `--branch` only, a source branch checked out in a linked worktree holding uncommitted or untracked files — names the worktree and the paths (the positional form does not inspect the source worktree).
 - When `--task T-NNN` is given and resolves to exactly one task block, it also prints a ready-to-run `--set-status` suggestion — `--task` is optional.
-- On conflict exits non-zero naming `git cherry-pick --abort`/`--continue` with no auto-abort, and says the origin record is already in the pending message and survives `cherry-pick --continue`, while abort-and-reapply-by-hand loses it (git writes the origin line into the pending message before it stops on a conflict).
+- A pick that fails with no pick left in progress prints git's stderr verbatim and none of the conflict wording below; that wording appears only when a pick is in progress.
+- On conflict (a pick left in progress) exits non-zero naming `git cherry-pick --abort`/`--continue` with no auto-abort, and says the origin record is already in the pending message and survives `cherry-pick --continue`, while abort-and-reapply-by-hand loses it (git writes the origin line into the pending message before it stops on a conflict).
 - Residual cases that carry no record and so stay unintegrated in the worktree surfaces: a hand-typed pick without `-x`, abort-and-reapply by hand, an empty resolution (nothing is committed), and picks made before this change.
 - Writes NO state artifacts itself, so integration and status-booking stay decoupled.
 
@@ -248,7 +270,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 - Mid-wave archival: moves merged/deployed task blocks out of BACKLOG.md's Active Wave (and their TASK_STATUS.md Active tasks counterparts) into the same archive destinations --close-session uses, without closing the wave.
 - Leaves in-flight tasks untouched.
 - --close-session still surfaces these titles in its results table, and --close-wave in wave_summary, once the wave finally closes.
-- Validator runs once at the end.
+- Validator runs once at the end; exit `0` after the write unless the validator reports repair required (exit `2`), see the exit-code note at the top of this file.
 
 ### --park-wave
 
@@ -261,7 +283,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 - Appends "Wave N — <reason>" to parked_waves.
 - --agent then reports 0 active slices for that wave.
 - --until additionally arms a wave-keyed rechecks[] entry due on that date (today or later, validated before any write) so the park resurfaces as a due recheck.
-- Validator runs once at the end.
+- Validator runs once at the end; exit `0` after the write unless the validator reports repair required (exit `2`), see the exit-code note at the top of this file.
 
 ### --unpark-wave
 
@@ -271,7 +293,7 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 
 - Inverse of --park-wave: restores wave N's blocks (and its trailing sub-heading) to Active Wave / Active tasks byte-for-byte and removes its parked_waves entry.
 - Also auto-acks any --until recheck armed for that wave, printing "acked RC-N (parked-wave reminder)".
-- Validator runs once at the end.
+- Validator runs once at the end; exit `0` after the write unless the validator reports repair required (exit `2`), see the exit-code note at the top of this file.
 
 ### --set-strategy-note
 
@@ -294,22 +316,32 @@ Validator exit codes: `0` = healthy, `1` = drifting, `2` = repair required.
 - Empty string clears it.
 - A missing argument prints usage and exits 1 before anything is read or written.
 - Only wave_goal and last_updated change, PROCESS_STATE.md is regenerated, validator runs once at the end.
+- Exit code: `0` after the write when the validator reports healthy or drifting, `2` when it reports repair required; the missing-argument usage error stays `1`.
 
 ### --close-wave
 
 ```bash
-./scripts/mavp-operator --close-wave [--interactive] [--operator-confirmed "<the operator's exact statement>"] [--next-goal "text"]
+./scripts/mavp-operator --close-wave [--interactive] [--operator-confirmed "<the operator's exact statement>"] [--carry-over ["<the operator's exact statement>"]] [--next-goal "text"]
 ```
 
 - The ONLY command that advances the wave counter (--close-session never does).
-- Needs the operator's confirmation that the wave's goal is met, by one of two paths chosen by the same mode rule as --close-session.
-  - Terminal path (TTY or --interactive): prints the wave goal, summary, suite receipt and git ahead/behind, then the operator must TYPE the wave number (anything else aborts with nothing written), then is asked for the next wave's goal and a `git push` [Y/n].
-  - Agent path (otherwise): requires `--operator-confirmed` with a non-empty value, optional `--next-goal`, no prompts and no push.
+- Needs the operator's confirmation that the wave's goal is met, by one of two paths chosen by the same mode rule as --close-session, plus a real-terminal requirement for the terminal path.
+  - Terminal path (needs a real terminal: stdin must be a terminal): prints the wave goal, summary, suite receipt and git ahead/behind, then the operator must TYPE the wave number (anything else aborts with nothing written), then is asked for the next wave's goal and a `git push` [Y/n].
+  - Agent path (otherwise): requires `--operator-confirmed` with a non-empty value, optional `--next-goal`, no prompts and no push. The statement is a recorded claim: the command cannot verify that the operator made it, only that it is non-empty and where it was written.
+  - The terminal path needs a real terminal. `--interactive` while stdin is not a terminal (piped or redirected input) is refused: exit 1, a message naming the two sanctioned routes (run `--close-wave` yourself at a terminal, or use the agent path with `--operator-confirmed`), and PROCESS_STATE.json, BACKLOG.md, TASK_STATUS.md and git HEAD untouched. The decision is the exported pure function `decideConfirmationPath()`.
+  - Test-suite override: setting `MAVERICKS_TEST_ALLOW_PIPED_TERMINAL=1` lets piped input take the terminal path. It exists for the test suite only, never for operator use. It is recorded: the command prints one line saying the override is in effect, and the confirmation label in the trailers (`Operator-Confirmed`, `Carry-Over-Confirmed`) and in the EXECUTION_LOG line reads `piped input under test override` instead of `typed at terminal`. A terminal check does not prove a person is present (a process can allocate a pseudo-terminal and an agent can set an environment variable); the check closes the piped route, and the distinct label keeps an override run visible in the record.
 - Four refusals, all exit 1 with PROCESS_STATE.json, BACKLOG.md and TASK_STATUS.md untouched, both paths except where noted:
   - (a) agent path without `--operator-confirmed` or with an empty value — `--close-wave needs operator confirmation.` followed by the terminal instruction and the agent instruction (full text in docs/core/TASK_LIFECYCLE.md);
-  - (b) any entry left in TASK_STATUS.md's Active tasks section — sweep it with --close-session first;
+  - (b) any entry left in TASK_STATUS.md's Active tasks section. Every entry is listed as `T-NNN still <status>`, and the guidance then splits the ids into two groups. Entries the `--close-session` sweep moves (the merged class `merged`, `runtime_verified`, `deployed_dev`, `deployed_prod`, plus `deferred` and `deprecated`) are sent to `--close-session`, then re-run `--close-wave`. Unfinished entries it never moves (`planned`, `in_progress`, `dev_done`, `qa_passed` and every other in-flight status) are told to finish them, or to run `--rescope-task T-NNN --status deferred` for each; the deferral replaces the task's status and takes the entry out of Active tasks, so `--close-session` is not needed for it. Both confirmation paths print the same guidance;
   - (c) `wave_goal` is null and the wave is not in `parked_waves` — record one with --set-wave-goal first;
   - (d) validator exit 2.
+  - Refusal (b) also names `--carry-over` as the third way out and states its precondition: the operator's own statement that the unfinished entries move to the next wave as they are, and no finished entry left in Active tasks.
+- Opt-in `--carry-over` (without it every behaviour and refusal above is unchanged): the unfinished entries left in Active tasks (`planned`, `qa_passed` and the in-flight statuses) move into the next wave intact instead of refusing (b).
+  - Agent path: its value is the operator's verbatim statement that the unfinished tasks move to the next wave — required and non-empty, checked right after refusal (a) (so `--carry-over` without `--operator-confirmed` gets refusal (a) first), and recorded in its own trailer. Terminal path: the unfinished tasks are listed before the prompt, the prompt names their count, and the typed wave number is the single confirmation.
+  - Still refused with everything byte-identical: an Active entry at a merged-class status, `deferred` or `deprecated` (sweep it with `--close-session` first), an entry at an unrecognised status (fail-closed), a carried id with no block in BACKLOG.md's Active Wave section, and refusals (c) and (d).
+  - The carried BACKLOG.md blocks move byte-for-byte, in their original order, under the fresh `## Active Wave` heading; everything else in the old section, including any non-task sub-heading, stays under the archived heading. TASK_STATUS.md is not touched, so the entries stay in Active tasks.
+  - The carried ids with their statuses go into `wave_summary` (a trailing `Carried over to wave N+1: K task(s) — T-001 (planned), ...` sentence), into the trailers `Carry-Over-Confirmed: <the statement, or "typed at terminal">` and `Carried-Over: T-001 (planned), ...`, and into the printed EXECUTION_LOG line (` — carry-over-confirmed: "..." — carried over: ...` before `close commit`). Both statements pass through the same one-line normaliser, so a line break in either cannot forge a second trailer.
+  - With the flag and nothing unfinished the wave closes as a plain close: no `Carry-Over-Confirmed` or `Carried-Over` trailer.
 - On success it archives the Active Wave heading, increments `wave`, resets `wave_session` to 1, clears `wave_goal` and the strategy note, resets `wave_status` to `planning`, writes `wave_summary`.
 - It commits (`git add -u`, tracked files only) as `chore: close wave N` with the trailers `Operator-Confirmed: <the statement, or "typed at terminal">` and `Wave-Goal: <the goal, or "parked — <reason>">`. When the closing wave is in `parked_waves`, `Wave-Goal:` is always `parked — <reason>` — the confirmation closes a parked wave and does not claim its goal was met — and a non-empty `wave_goal` is kept in a separate `Parked-Goal: <the goal>` trailer. On a parked wave the terminal path prints the parked reason first, shows the goal as `recorded goal (not confirmed as met)`, and its prompt asks to confirm closing the parked wave, not that its goal is met.
 - It then prints the ready-to-paste EXECUTION_LOG line `wave close: W<N> → W<N+1> — goal: "..." — operator-confirmed: "..." — close commit <hash>` (a bare hash — never the `commit:` key form, which the validator would read as evidence; for a parked wave with a goal set, `goal:` shows the parked reason and ` — recorded goal, not confirmed as met: "<goal>"` follows it).

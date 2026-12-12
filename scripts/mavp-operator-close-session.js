@@ -8,8 +8,10 @@
  * 2. Prompts operator to mark tasks as merged / needs_fix / keep
  * 3. Updates TASK_STATUS.md and PROCESS_STATE.md
  * 4. Runs the MavP validator and reports health
- * 5. If all tasks merged, prompts git push (the wave itself is advanced only
- *    by --close-wave — T-820; this command never touches the wave counter)
+ * 5. If all tasks merged, prompts git push at a real terminal only; the
+ *    non-interactive path never pushes and ignores --push (T-990). The wave
+ *    itself is advanced only by --close-wave — T-820; this command never
+ *    touches the wave counter
  *
  * Usage:
  *   ./scripts/mavp-operator --close-session
@@ -60,7 +62,7 @@ function resolveMavericksScriptsDir() {
 }
 
 const MAVERICKS_SCRIPTS_DIR = resolveMavericksScriptsDir();
-const { handleHelpFlag, normalizeDeployField, generateProcessStateMd, archiveActiveWaveInBacklog, archiveMergedTasksFromActiveWave, classifyNextAction, classifyWorktrees, formatWorktreeHygieneAdvisory, formatWorktreePruneSuggestion, parseActiveWaveMergedTitles, parseMidWaveArchivedTasks, resolvePermissionMode, printRepoIdentityHeader, guardMutatingRoot, parseRepoMap, getCommitHashesReachable, isShallowRepository, extractCommitHashesFromEvidence, buildReachableHashIndex, isHashReachable, isSelfHostedRoot, isTaskHeadingFor, headingLeadingTaskId, moveTaskBlockToSection, TERMINAL_SKIP_STATUSES, ARCHIVABLE_TERMINAL_STATUSES, DEFERRED_TASK_STATUS_HEADING, UnresolvableMainRefError, pruneStaleActiveSlices, parseFeedbackNotes, listIntakeItems, listFeedbackDrafts, formatFeedbackDraftLine, resolveIntakeDir, findPreviousCloseSessionCommit, FEEDBACK_ALIAS_PATTERN, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
+const { handleHelpFlag, normalizeDeployField, generateProcessStateMd, archiveActiveWaveInBacklog, archiveMergedTasksFromActiveWave, classifyNextAction, classifyWorktrees, formatWorktreeHygieneAdvisory, formatWorktreePruneSuggestion, parseActiveWaveMergedTitles, parseMidWaveArchivedTasks, printRepoIdentityHeader, guardMutatingRoot, parseRepoMap, getCommitHashesReachable, isShallowRepository, extractCommitHashesFromEvidence, buildReachableHashIndex, isHashReachable, isSelfHostedRoot, isTaskHeadingFor, headingLeadingTaskId, moveTaskBlockToSection, TERMINAL_SKIP_STATUSES, ARCHIVABLE_TERMINAL_STATUSES, DEFERRED_TASK_STATUS_HEADING, UnresolvableMainRefError, pruneStaleActiveSlices, parseFeedbackNotes, listIntakeItems, listFeedbackDrafts, formatFeedbackDraftLine, resolveIntakeDir, findPreviousCloseSessionCommit, FEEDBACK_ALIAS_PATTERN, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
 
 // T-530: checkVersionBump()'s release-awareness reads the public mirror's
 // tags EXCLUSIVELY through these check-changelog-frozen.js exports — never
@@ -1921,6 +1923,41 @@ function resolveMode({ interactive, nonInteractive, isTTY } = {}) {
   return isTTY === true ? 'interactive' : 'non-interactive';
 }
 
+// T-989: the push prompt needs a real terminal. The override name, its value
+// test (=== '1') and the label mirror decideConfirmationPath() in
+// mavp-operator-close-wave.js (T-987); they are restated here because that
+// module requires this one, so importing them back would be a cycle.
+const PIPED_TERMINAL_OVERRIDE_ENV = 'MAVERICKS_TEST_ALLOW_PIPED_TERMINAL';
+const PIPED_PUSH_ANSWER_LABEL = 'piped input under test override';
+const PUSH_PROMPT_OVERRIDE_NOTICE =
+  `${PIPED_TERMINAL_OVERRIDE_ENV}=1 is in effect: stdin is not a terminal, so the push answer below is piped input, ` +
+  `labelled "${PIPED_PUSH_ANSWER_LABEL}". This override is for the test suite only.`;
+const PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE =
+  'push not offered — stdin is not a terminal, so a piped answer cannot stand in for the operator — ' +
+  'review the results above, then run `git push` yourself.';
+
+// T-990: the non-interactive path never pushes, whatever flag is passed.
+const NON_INTERACTIVE_PUSH_IGNORED_MESSAGE =
+  '--push is ignored on the non-interactive path — nothing was pushed — ' +
+  'review the results table above, then run `git push` yourself.';
+
+/**
+ * T-989: decide whether --close-session's interactive path may show the
+ * "Run git push? [Y/n]" prompt. Pure — takes stdin's terminal flag and the
+ * override env value, touches nothing.
+ *   - isTTY === true            -> prompt, unlabelled
+ *   - not a terminal, override  -> prompt, answer labelled as piped input
+ *                                  under the test override (override === '1')
+ *   - not a terminal, otherwise -> no prompt, the review-then-push-yourself message
+ * @param {{isTTY?: boolean, override?: string}} [input]
+ * @returns {{prompt: boolean, label: string|null, overrideInEffect: boolean, message: string|null}}
+ */
+function decidePushPrompt({ isTTY, override } = {}) {
+  if (isTTY === true) return { prompt: true, label: null, overrideInEffect: false, message: null };
+  if (override === '1') return { prompt: true, label: PIPED_PUSH_ANSWER_LABEL, overrideInEffect: true, message: PUSH_PROMPT_OVERRIDE_NOTICE };
+  return { prompt: false, label: null, overrideInEffect: false, message: PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE };
+}
+
 /**
  * T-350: build the (non-blocking) advisory notice text printed when
  * --close-session preserves an existing next_action that carries volatile
@@ -2665,42 +2702,19 @@ async function runNonInteractive(args) {
   const backlogContent = fs.existsSync(BACKLOG_MD) ? readUtf8(BACKLOG_MD) : '';
   printSessionCompletedTable(sessionCompletedIds, updatedContent, backlogContent, deployContours, finalStatusMap, ROOT);
 
-  // Wave complete: push (if --push flag set) or print reminder — runs AFTER
-  // commit AND after the results table above. Under bypassPermissions, --push
-  // is ignored entirely and an explicit gate message is printed instead —
-  // there must be no code path that pushes without a human between the table
-  // and the push under bypass mode.
+  // Wave complete: this path never pushes. --push is still accepted (an
+  // existing caller's argv must not break) and is ignored with one message;
+  // without it the existing reminder prints. Runs AFTER the commit and after
+  // the results table above. T-990: no declared mode is consulted here — a
+  // push needs a person between the table and the push, and the only place
+  // this command offers one is the interactive prompt at a real terminal.
   if (allMerged) {
     const suiteReceiptLine = buildSuiteReceiptLine(ROOT);
     if (args.push) {
-      // T-763: before any push attempt/suppression, so the operator sees
-      // the receipt state the pre-push hook is about to judge.
+      // T-763: directly above the line that tells the operator to push, so
+      // the receipt state the pre-push hook will judge is visible first.
       if (suiteReceiptLine) console.log(`\n${suiteReceiptLine}`);
-      // T-663: shared fallback order with --agent — persisted (from an
-      // earlier session's SessionStart hook payload; see
-      // mavp-operator-agent.js — persistRuntimePermissionMode) over the
-      // settings-file resolution, so a `--permission-mode bypassPermissions`
-      // override is honored by the gate even when settings files say
-      // otherwise. --close-session never reads stdin itself, so it always
-      // omits hookPayloadMode — this call reduces to persisted > settings,
-      // unchanged in gate BEHAVIOR from T-320 (readPersistedPermissionMode(ROOT)
-      // || readPermissionMode(ROOT)), now routed through the one resolver
-      // --agent also uses instead of a duplicated local fallback chain.
-      const { mode: permissionMode } = resolvePermissionMode(ROOT);
-      if (permissionMode === 'bypassPermissions') {
-        console.log(`\n${YELLOW}${BOLD}push suppressed under bypassPermissions${RESET} — review the results above, then run \`git push\` yourself.`);
-      } else {
-        console.log('');
-        const pushed = tryGitPush();
-        if (pushed) {
-          console.log(`${GREEN}✓ Pushed${RESET}`);
-          // T-689 (b): genuinely post-push here — the push above just ran.
-          console.log(CI_CHECK_POST_PUSH_LINE);
-        } else {
-          recordAdvisory('push failed or skipped — push manually if needed');
-          console.log(`${YELLOW}⚠ Push failed or skipped — push manually if needed${RESET}`);
-        }
-      }
+      console.log(`\n${YELLOW}${BOLD}${NON_INTERACTIVE_PUSH_IGNORED_MESSAGE}${RESET}`);
     } else {
       // T-689 (c): a reminder to push, not a post-push confirmation — the
       // suffix must not claim a push has happened yet.
@@ -3063,23 +3077,35 @@ async function runInteractive() {
     // receipt state the pre-push hook is about to judge.
     const suiteReceiptLine = buildSuiteReceiptLine(ROOT);
     if (suiteReceiptLine) console.log(suiteReceiptLine);
-    const rl2 = readline.createInterface({ input: process.stdin, output: process.stdout });
-    const pushAnswer = await new Promise(resolve => rl2.question(`Run git push? [Y/n]: `, resolve));
-    rl2.close();
-
-    if (pushAnswer.trim().toLowerCase() !== 'n') {
-      console.log('');
-      const pushed = tryGitPush();
-      if (pushed) {
-        console.log(`${GREEN}✓ Pushed${RESET}`);
-        // T-689 (a): genuinely post-push here — the confirmed push above just ran.
-        console.log(CI_CHECK_POST_PUSH_LINE);
-      } else {
-        recordAdvisory('push failed or skipped — push manually if needed');
-        console.log(`${YELLOW}⚠ Push failed or skipped — push manually if needed${RESET}`);
-      }
+    // T-989: the guard. The prompt is shown only when stdin is a terminal; a
+    // piped answer would otherwise push with no person between the results
+    // table and the push. The terminal case cannot be produced in the test
+    // suite (no pseudo-terminal), so it is pinned through decidePushPrompt()
+    // only. A terminal check does not prove a person is present: it stops the
+    // piped route, not a determined caller.
+    const pushDecision = decidePushPrompt({ isTTY: process.stdin.isTTY, override: process.env[PIPED_TERMINAL_OVERRIDE_ENV] });
+    if (!pushDecision.prompt) {
+      console.log(`\n${YELLOW}${BOLD}${pushDecision.message}${RESET}`);
     } else {
-      console.log(`${DIM}Push skipped — remember to push this session's work${RESET}`);
+      if (pushDecision.overrideInEffect) console.log(pushDecision.message);
+      const rl2 = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const pushAnswer = await new Promise(resolve => rl2.question(`Run git push? [Y/n]: `, resolve));
+      rl2.close();
+
+      if (pushAnswer.trim().toLowerCase() !== 'n') {
+        console.log('');
+        const pushed = tryGitPush();
+        if (pushed) {
+          console.log(pushDecision.label ? `${GREEN}✓ Pushed${RESET} — answer was ${pushDecision.label}` : `${GREEN}✓ Pushed${RESET}`);
+          // T-689 (a): genuinely post-push here — the confirmed push above just ran.
+          console.log(CI_CHECK_POST_PUSH_LINE);
+        } else {
+          recordAdvisory('push failed or skipped — push manually if needed');
+          console.log(`${YELLOW}⚠ Push failed or skipped — push manually if needed${RESET}`);
+        }
+      } else {
+        console.log(`${DIM}Push skipped — remember to push this session's work${RESET}`);
+      }
     }
   }
 
@@ -3097,7 +3123,7 @@ const CLOSE_SESSION_USAGE = [
   '',
   'End-of-session ritual: sweeps terminal tasks, writes the session summary and makes the',
   'session commit. Never advances the wave (--close-wave is the only wave-advance path) and',
-  'never pushes on its own in non-interactive mode.',
+  'never pushes on its own in non-interactive mode, where --push is accepted and ignored.',
   'A task whose Evidence lacks the field the validator requires is not booked merged: --non-interactive',
   'refuses the whole --mark-merged run (nothing written, no commit), --interactive declines that one',
   'choice; supply the field with --set-status T-NNN merged --commit <hash>, then run --close-session again.',
@@ -3133,4 +3159,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { buildMergedEvidenceRefusalLine, NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory };
+module.exports = { NON_INTERACTIVE_PUSH_IGNORED_MESSAGE, decidePushPrompt, PIPED_TERMINAL_OVERRIDE_ENV, PIPED_PUSH_ANSWER_LABEL, PUSH_PROMPT_OVERRIDE_NOTICE, PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE, buildMergedEvidenceRefusalLine, NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory };

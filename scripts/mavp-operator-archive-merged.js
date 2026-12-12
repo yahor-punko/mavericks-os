@@ -26,8 +26,10 @@
  * Usage:
  *   ./scripts/mavp-operator --archive-merged
  *
- * The validator runs exactly once, at the end. Its exit code is forwarded as
- * this script's exit code (0 = healthy, 1 = drifting, 2 = repair required).
+ * The validator runs exactly once, at the end. Exit code after the write
+ * (T-976, exitCodeAfterWrite() in mavp-operator-lib.js): 0 when it reports
+ * healthy or drifting (the drifting report is still printed), 2 when it reports
+ * repair required; exit 1 is only a refusal, with nothing written.
  */
 
 'use strict';
@@ -42,7 +44,7 @@ const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
 const VALIDATOR = path.join(__dirname, 'mavp-validator.js');
 
-const { archiveMergedTasksFromActiveWave, printRepoIdentityHeader, guardMutatingRoot, pruneStaleActiveSlices, handleHelpFlag } = require('./mavp-operator-lib.js');
+const { archiveMergedTasksFromActiveWave, printRepoIdentityHeader, guardMutatingRoot, pruneStaleActiveSlices, handleHelpFlag, exitCodeAfterWrite } = require('./mavp-operator-lib.js');
 const { moveTaskToCompleted } = require('./mavp-operator-close-session.js');
 
 const RESET = '\x1b[0m';
@@ -156,7 +158,7 @@ function main() {
   }
 
   const validatorExitCode = runValidatorOnce();
-  process.exitCode = validatorExitCode;
+  process.exitCode = exitCodeAfterWrite(validatorExitCode);
 }
 
 main();

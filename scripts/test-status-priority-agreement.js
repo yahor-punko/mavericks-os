@@ -54,7 +54,7 @@ const priorEnvRoot = process.env.MAVERICKS_PROJECT_ROOT;
 process.env.MAVERICKS_PROJECT_ROOT = SCRATCH_ROOT;
 
 const { IN_FLIGHT_STATUSES } = require('./mavp-operator-lib.js');
-const { STATUS_PRIORITY, computeNextAction } = require('./mavp-operator-agent.js');
+const { STATUS_PRIORITY, NEXT_ACTOR_BY_STATUS, computeNextAction } = require('./mavp-operator-agent.js');
 
 // Restore the env var for cleanliness — mavp-operator-agent.js's ROOT
 // constant is already fixed to SCRATCH_ROOT from the require() above, so
@@ -130,4 +130,35 @@ else process.env.MAVERICKS_PROJECT_ROOT = priorEnvRoot;
   }
 }
 
-console.log('\nAll T-528 assertions passed.');
+// ---------------------------------------------------------------------------
+// Test 3 (T-977) — actor rule: every IN_FLIGHT_STATUSES member resolves through
+// an explicit NEXT_ACTOR_BY_STATUS entry or the owner fallback, and an
+// unrecognised in-flight status falls back to the owner.
+// ---------------------------------------------------------------------------
+{
+  const OWNER_FALLBACK = new Set(['in_progress', 'needs_fix', 'ux_needs_fix', 'security_needs_fix']);
+  const EXPLICIT = {
+    dev_done: 'main_agent', ux_passed: 'main_agent', security_passed: 'main_agent',
+    ready_for_qa: 'qa', qa_in_progress: 'qa', ux_review: 'ux', security_review: 'security-reviewer',
+  };
+  for (const status of IN_FLIGHT_STATUSES) {
+    const explicit = Object.prototype.hasOwnProperty.call(NEXT_ACTOR_BY_STATUS, status);
+    assert.ok(explicit || OWNER_FALLBACK.has(status),
+      `Test 3 FAIL: in-flight status ${status} has neither an actor rule nor a declared owner fallback`);
+    const expected = EXPLICIT[status] || 'architect';
+    const value = computeNextAction([{ id: 'T-940010', title: 'Parser', status, owner: 'architect' }], [], null);
+    assert.ok(value.startsWith(`T-940010 → ${expected} → `),
+      `Test 3 FAIL: ${status} expected actor ${expected}, got ${JSON.stringify(value)}`);
+  }
+  const SYNTHETIC_STATUS = 'synthetic_status_for_test_t977';
+  IN_FLIGHT_STATUSES.add(SYNTHETIC_STATUS);
+  try {
+    const value = computeNextAction([{ id: 'T-940011', title: 'Parser', status: SYNTHETIC_STATUS, owner: 'architect' }], [], null);
+    assert.strictEqual(value, 'T-940011 → architect → Parser', 'Test 3 FAIL: unrecognised in-flight status must fall back to the owner');
+  } finally {
+    IN_FLIGHT_STATUSES.delete(SYNTHETIC_STATUS);
+  }
+  console.log('Test 3 passed: every IN_FLIGHT_STATUSES member resolves through an actor rule or the owner fallback; unknown status uses the owner');
+}
+
+console.log('\nAll T-528 / T-977 assertions passed.');

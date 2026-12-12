@@ -16,6 +16,7 @@
     ".claude/agents/ux.md",
     ".claude/hooks/pre-commit",
     ".claude/hooks/pre-push",
+    ".claude/hooks/prepare-commit-msg",
     ".claude/mcp.json.example",
     ".claude/rules/backlog.md",
     ".claude/rules/docs.md",
@@ -148,6 +149,7 @@
     "scripts/test-check-sync-claude-duplicates.js",
     "scripts/test-check-sync-home-drift.js",
     "scripts/test-check-sync-hook-drift.js",
+    "scripts/test-ci-paths-ignore-guard.js",
     "scripts/test-close-session-changelog-ship-omission.js",
     "scripts/test-close-session-execution-log-omission.js",
     "scripts/test-close-session-feedback-advisory.js",
@@ -215,6 +217,7 @@
     "scripts/test-operator-integrate.js",
     "scripts/test-park-wave.js",
     "scripts/test-permission-mode.js",
+    "scripts/test-prepare-commit-msg-guard.js",
     "scripts/test-prepush-worktree-refusal.js",
     "scripts/test-private-names-guard.js",
     "scripts/test-publish-assemble-containment.js",
@@ -228,6 +231,7 @@
     "scripts/test-publish-scan.js",
     "scripts/test-publish-shared-parser.js",
     "scripts/test-publish-verify-provenance.js",
+    "scripts/test-push-journal.js",
     "scripts/test-quick-merge-xs-guard.js",
     "scripts/test-rechecks.js",
     "scripts/test-render-context-bar.js",
@@ -334,7 +338,8 @@
     "docs/audits/2026-08-unintegrated-worktrees.md": "per-incident audit record (T-655) — this repo's own worktree disposition history, not framework content shipped to adopters",
     "docs/audits/2026-11-subagent-turn-budget-hook-probe.md": "harness measurement record (T-933) — this repo's own probe of sub-agent hook reach, not framework content shipped to adopters",
     "docs/audits/2026-12-suite-receipt-release-rerun.md": "release-ritual cost analysis (T-955) — this repo's own measurement of the second full-suite run after the DR-008 ledger review, not framework content shipped to adopters",
-    "docs/rca/2026-08-operator-channel-state-artifacts.md": "per-incident RCA record (T-627), not framework content shipped to adopters"
+    "docs/rca/2026-08-operator-channel-state-artifacts.md": "per-incident RCA record (T-627), not framework content shipped to adopters",
+    "docs/rca/2026-12-raw-git-integration-boundary.md": "per-incident RCA record (T-968), not framework content shipped to adopters"
   },
   "preserve": {
     ".github/ISSUE_TEMPLATE/": "public-native (T-356) — issue templates live only in the mirror, never in private source; CI workflow (T-376) ships from source"

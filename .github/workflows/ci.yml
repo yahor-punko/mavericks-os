@@ -29,6 +29,23 @@ on:
     branches:
       - main
       - edge
+    # T-963: this list is the bypass set shared by CI and the pre-push
+    # suite-receipt gate (scripts/mavp-suite-receipt.js reads THIS push list
+    # only, so the pull_request list below must equal it). The gate ledger
+    # (docs/core/GATE_LEDGER.md) is listed so a ledger-only release commit
+    # triggers neither a CI run nor a second full local suite run. The
+    # invariant is an equivalence under today's conditions: the ledger is
+    # exclude-classified and never ships a byte, and no test verdict
+    # depended on its content when T-955 measured that on 2026-12-10, so a
+    # ledger-only push runs neither CI nor the local full suite.
+    # Pinned by scripts/test-ci-paths-ignore-guard.js. That guard cannot see a
+    # generic tree walker or a git-mediated reader (a git grep over HEAD, a
+    # git archive of HEAD): such a reader could touch the ledger's bytes with
+    # no guard assertion firing.
+    # Reopen when: a script or test reads the ledger content; a red run is
+    # caused by ledger content; a second non-state entry is proposed; the
+    # ledger is no longer exclude-classified; or required status checks are
+    # enabled (see REQUIRED-CHECK TRAP above).
     paths-ignore:
       - BACKLOG.md
       - TASK_STATUS.md
@@ -37,7 +54,9 @@ on:
       - EXECUTION_LOG.md
       - HANDOFF.md
       - SKILL_PROPOSALS/**
+      - docs/core/GATE_LEDGER.md
   pull_request:
+    # Must stay equal to the push list above (pinned by the same guard).
     paths-ignore:
       - BACKLOG.md
       - TASK_STATUS.md
@@ -46,6 +65,7 @@ on:
       - EXECUTION_LOG.md
       - HANDOFF.md
       - SKILL_PROPOSALS/**
+      - docs/core/GATE_LEDGER.md
   schedule:
     # Weekly macOS-only coverage — Monday 06:00 UTC. See `test-macos` below.
     - cron: '0 6 * * 1'

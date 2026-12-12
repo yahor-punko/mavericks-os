@@ -406,4 +406,129 @@ Tasks preserved for future waves.
   console.log('Test 7 passed: un-deferring a placeholder-Owner-role task creates a developer-owned entry matching buildTaskStatusEntry()\'s shape, including the Evidence line');
 }
 
+// ---------------------------------------------------------------------------
+// Tests 8-10 (T-974): the gap after a field key is horizontal whitespace only.
+// An empty inline value reads as null and a write over it rewrites only its
+// own line — it never borrows from, or swallows the line break before, the
+// text that follows (next field, sub-bullet, blank line, end of block).
+// ---------------------------------------------------------------------------
+
+// Test 8: extractBlockField() on an empty inline value, whatever follows it.
+{
+  const followers = {
+    'another top-level field': '- **Notes:** operator note\n',
+    'an indented sub-bullet': '  - sub-bullet text\n',
+    'a blank line then text': '\ntrailing text\n',
+    'the end of the block': '',
+  };
+  for (const [label, tail] of Object.entries(followers)) {
+    const block = `### T-800 — Empty field\n- **Status:** in_progress\n- **Evidence:**\n${tail}`;
+    assert.strictEqual(
+      extractBlockField(block, 'Evidence'),
+      null,
+      `Test 8 FAIL: empty inline value followed by ${label} must read as null`
+    );
+  }
+  // Trailing horizontal whitespace only is still empty.
+  assert.strictEqual(
+    extractBlockField('### T-800 — x\n- **Evidence:** \t \n- **Notes:** kept\n', 'Evidence'),
+    null,
+    'Test 8 FAIL: whitespace-only inline value must read as null'
+  );
+  // A non-empty inline value is unchanged, including a tab gap.
+  assert.strictEqual(extractBlockField('### T-800 — x\n- **Evidence:**\tcommit: abc1234\n', 'Evidence'), 'commit: abc1234', 'Test 8 FAIL: tab gap value must read through');
+  console.log('Test 8 passed: extractBlockField() reads an empty inline value as null whatever follows');
+}
+
+// Test 9: setBlockField() on an empty inline value rewrites only its own line.
+{
+  const tails = {
+    'next field': '- **Owner role:** developer\n- **Notes:** operator note\n',
+    'sub-bullets': '  - first sub-bullet\n  - second sub-bullet\n- **Notes:** n\n',
+    'blank lines at end': '\n\n',
+    'nothing (end of block)': '',
+  };
+  for (const [label, tail] of Object.entries(tails)) {
+    const head = '### T-801 — Empty field\n- **Status:** in_progress\n';
+    const before = `${head}- **Evidence:**\n${tail}`;
+    const after = setBlockField(before, 'Evidence', 'VALUE');
+    assert.strictEqual(
+      after,
+      `${head}- **Evidence:** VALUE\n${tail}`,
+      `Test 9 FAIL: write over an empty inline value (${label}) must touch only its own line, got:\n${JSON.stringify(after)}`
+    );
+  }
+  // Empty Status must not delete the Owner role line that follows it.
+  const statusBlock = '### T-801 — x\n- **Status:**\n- **Owner role:** developer\n';
+  assert.strictEqual(
+    setBlockField(statusBlock, 'Status', 'planned'),
+    '### T-801 — x\n- **Status:** planned\n- **Owner role:** developer\n',
+    'Test 9 FAIL: empty Status write must keep the Owner role line'
+  );
+  // Non-empty inline value: replaced in place, rest byte-identical.
+  assert.strictEqual(
+    setBlockField('### T-801 — x\n- **Evidence:** old text\n- **Notes:** n\n', 'Evidence', 'new'),
+    '### T-801 — x\n- **Evidence:** new\n- **Notes:** n\n',
+    'Test 9 FAIL: non-empty value replacement changed'
+  );
+  console.log('Test 9 passed: setBlockField() over an empty inline value rewrites only its own line');
+}
+
+// Test 10: end to end through the real --set-status command.
+{
+  const SET_STATUS_PATH = path.join(SCRIPTS_DIR, 'mavp-operator-set-status.js');
+  const runSetStatus = (root, args) =>
+    spawnSync(process.execPath, [SET_STATUS_PATH, ...args], {
+      cwd: root,
+      env: { ...process.env, MAVERICKS_PROJECT_ROOT: root },
+      encoding: 'utf8',
+    });
+  const backlogFor = (ids, statusOf = () => 'in_progress') =>
+    `# Backlog\n\n## Active Wave\n\n${ids
+      .map((id) => `### ${id} — Fixture task\n- **Status:** ${statusOf(id)}\n- **Owner role:** developer\n- **Repo:** fixture\n- **Verification type:** runtime\n`)
+      .join('\n')}`;
+  const HASH = 'd60ad3b';
+
+  // 10a: empty Evidence followed by a Notes line holding text.
+  {
+    const notesLine = '- **Notes:** operator note that must survive';
+    const taskStatus = `# Task Status\n\n## Active tasks\n\n### T-001 — Fixture task\n- **Status:** in_progress\n- **Owner role:** developer\n- **Verification type:** runtime\n- **Evidence:**\n${notesLine}\n\n## Recently completed tasks\n`;
+    const root = makeFixtureRoot('t974-empty-evidence-notes', { backlog: backlogFor(['T-001']), taskStatus });
+    const r = runSetStatus(root, ['T-001', 'merged', '--commit', HASH, '--branch', 'main']);
+    const out = readUtf8(path.join(root, 'TASK_STATUS.md'));
+    assert.ok(out.split('\n').includes(notesLine), `Test 10a FAIL: Notes line must stay byte-identical on its own line, got:\n${out}\n${r.stdout}${r.stderr}`);
+    assert.ok(
+      out.split('\n').includes(`- **Evidence:** commit: ${HASH} branch: main needs_fix_rounds: 0`),
+      `Test 10a FAIL: Evidence must hold exactly the commit/branch pair plus the needs_fix_rounds stamp, got:\n${out}`
+    );
+  }
+
+  // 10b: empty Evidence followed by two indented sub-bullets.
+  {
+    const subs = '  - first sub-bullet, keep as is\n  - second sub-bullet, keep as is';
+    const taskStatus = `# Task Status\n\n## Active tasks\n\n### T-002 — Fixture task\n- **Status:** in_progress\n- **Owner role:** developer\n- **Verification type:** runtime\n- **Evidence:**\n${subs}\n- **Notes:** —\n\n## Recently completed tasks\n`;
+    const root = makeFixtureRoot('t974-empty-evidence-subbullets', { backlog: backlogFor(['T-002']), taskStatus });
+    runSetStatus(root, ['T-002', 'merged', '--commit', HASH, '--branch', 'main']);
+    const out = readUtf8(path.join(root, 'TASK_STATUS.md'));
+    assert.ok(out.includes(`\n${subs}\n`), `Test 10b FAIL: both sub-bullets must stay byte-identical sub-bullets, got:\n${out}`);
+  }
+
+  // 10c: empty Evidence as the last line of a block, then blank line + next heading.
+  {
+    const taskStatus = `# Task Status\n\n## Active tasks\n\n### T-003 — Fixture task\n- **Status:** in_progress\n- **Owner role:** developer\n- **Verification type:** runtime\n- **Evidence:**\n\n### T-004 — Next task\n- **Status:** planned\n- **Owner role:** developer\n- **Verification type:** runtime\n- **Evidence:** —\n\n## Recently completed tasks\n`;
+    const root = makeFixtureRoot('t974-empty-evidence-lastline', { backlog: backlogFor(['T-003', 'T-004'], (id) => (id === 'T-004' ? 'planned' : 'in_progress')), taskStatus });
+    const r = runSetStatus(root, ['T-003', 'in_progress', '--needs-fix-rounds', '1']);
+    const out = readUtf8(path.join(root, 'TASK_STATUS.md'));
+    assert.ok(out.split('\n').includes('### T-004 — Next task'), `Test 10c FAIL: next heading must stay on its own line, got:\n${out}\n${r.stdout}${r.stderr}`);
+    assert.strictEqual((out.match(/^### T-\d+/gm) || []).length, 2, 'Test 10c FAIL: heading count must be unchanged');
+    const v = spawnSync(process.execPath, [path.join(SCRIPTS_DIR, 'mavp-validator.js')], {
+      cwd: root,
+      env: { ...process.env, MAVERICKS_PROJECT_ROOT: root },
+      encoding: 'utf8',
+    });
+    assert.notStrictEqual(v.status, 2, `Test 10c FAIL: validator must not be at exit 2, got:\n${v.stdout}${v.stderr}`);
+  }
+  console.log('Test 10 passed: --set-status end to end keeps Notes, sub-bullets and the next heading intact over an empty Evidence');
+}
+
 console.log('\nAll T-606 task-block-helpers tests passed.');

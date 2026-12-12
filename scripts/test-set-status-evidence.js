@@ -19,6 +19,10 @@
 //   8 (T-779) — explicit --commit/--needs-fix-rounds persist on a task already
 //      at the target status; --from-skipped tasks get no write; the implicit
 //      needs_fix_rounds: 0 auto-stamp requires a genuine transition.
+//   9 (T-975) — --commit replaces in place ONLY a hash-shaped commit
+//      declaration (the validator's grammar, one shared definition); prose,
+//      a non-hash word, a backticked hash or a placeholder after the key is
+//      kept and the pair appended with one kept line.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1099,6 +1103,200 @@ ${tsBlock('T-10', 'dev_done', ['commit: abc1234'], '—')}
   console.log('Test 13f passed: four mutants fail their assertions [red]; restored sources pass [green]');
 }
 
+// ---------------------------------------------------------------------------
+// Part 14 (T-975) — --commit replaces ONLY a hash-shaped commit declaration.
+//   Expected values come from the acceptance contract (the validator's
+//   grammar: the key, then 7-40 hex characters at a word boundary), not from
+//   a run of the code.
+//   (a) unit: prose / one non-hash word / backticked hash / placeholder with
+//       its own branch: text kept byte-identical as a prefix, pair appended,
+//       `kept` reported, never `replaced`.
+//   (b) unit: a real hash is replaced in place and punctuation after the old
+//       hash or old branch survives.
+//   (c) end-to-end: the four kept cases through --set-status ... merged:
+//       one kept line naming the task, no replaced line, needs_fix_rounds
+//       stamp after the pair; a second identical run is byte-identical and
+//       prints neither line.
+//   (d) end-to-end: a real hash is still replaced (replaced line printed,
+//       `; QA ok` survives).
+//   (e) the validator exits 0 on a kept-prose result in a git fixture where H
+//       is reachable and reports no commit_unreachable for a hash that sits
+//       inside the kept prose.
+//   (f) the grammar is shared: the validator's reader and the writer are built
+//       from the lib's one definition.
+// ---------------------------------------------------------------------------
+{
+  const env = { ...process.env, MAVERICKS_PROJECT_ROOT: REPO };
+  const stripAnsi = (t) => t.replace(/\x1b\[[0-9;]*m/g, '');
+  const linesMatching = (out, re) => stripAnsi(out).split('\n').filter((l) => re.test(l));
+  const replacedLines = (out) => linesMatching(out, /^Evidence commit replaced:/);
+  const keptLines = (out) => linesMatching(out, /^Evidence commit text kept:/);
+
+  gitQuiet(REPO, ['commit', '-q', '--allow-empty', '-m', 'fourth commit']);
+  const H = execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
+  const OLD_H = REAL_COMMIT_SHORT;
+  assert.notStrictEqual(H, OLD_H, 'Test 14 setup FAIL: need two distinct hashes');
+  const { mergeCommitEvidenceDetailed } = require('./mavp-operator-lib.js');
+
+  const PROSE = 'commit: merge of worktree-agent-x (aaaaaaa, bbbbbbb, ccccccc) into main; QA: 12/12 pass';
+  const WORD = 'commit: see-merge-log';
+  const TICKED = 'commit: `deadbee` verified by hand';
+  const PENDING = 'QA pass; commit: pending branch: feature-x; notes kept';
+
+  // (a) unit — kept cases.
+  // Every case is checked before any assertion fires, so a regression names
+  // all the cases it breaks at once, not only the first.
+  const keptFailures = [];
+  for (const [label, text] of [['prose', PROSE], ['word', WORD], ['backticked', TICKED], ['pending', PENDING]]) {
+    const m = mergeCommitEvidenceDetailed(text, 'fc733d0', 'main');
+    if (m.evidence !== `${text} commit: fc733d0 branch: main`) keptFailures.push(`${label}: text not kept byte-identical, got: ${m.evidence}`);
+    if (m.replaced !== null) keptFailures.push(`${label}: reported as replaced: ${JSON.stringify(m.replaced)}`);
+    if (!(m.kept && typeof m.kept.text === 'string')) keptFailures.push(`${label}: kept not reported`);
+  }
+  assert.deepStrictEqual(keptFailures, [], `Test 14a FAIL: kept cases broken:\n${keptFailures.join('\n')}`);
+  const noKey = mergeCommitEvidenceDetailed('QA ok.', 'fc733d0', 'main');
+  assert.strictEqual(noKey.kept, null, 'Test 14a FAIL: no key at all is a silent append, not a kept report');
+  assert.strictEqual(noKey.evidence, 'QA ok. commit: fc733d0 branch: main', 'Test 14a FAIL: pair appended after text without a key');
+  console.log('Test 14a passed: prose, one word, backticked hash and placeholder after the key are kept; pair appended');
+
+  // (b) unit — real hash replaced, punctuation survives.
+  const rB1 = mergeCommitEvidenceDetailed('commit: abc1234 branch: feature-x; QA ok', 'fc733d0', 'main');
+  assert.strictEqual(rB1.evidence, 'commit: fc733d0 branch: main; QA ok', `Test 14b FAIL: punctuation after old branch must survive, got: ${rB1.evidence}`);
+  assert.deepStrictEqual(rB1.replaced, { oldHash: 'abc1234', fragmentCount: 1 }, 'Test 14b FAIL: replacement must be reported');
+  const rB2 = mergeCommitEvidenceDetailed('QA ok. commit: abc1234; more', 'fc733d0', 'main');
+  assert.strictEqual(rB2.evidence, 'QA ok. commit: fc733d0 branch: main; more', `Test 14b FAIL: punctuation after old hash must survive, got: ${rB2.evidence}`);
+  const rB3 = mergeCommitEvidenceDetailed(`${WORD}. then commit: abc1234 branch: main.`, 'fc733d0', 'main');
+  assert.strictEqual(rB3.evidence, `${WORD}. then commit: fc733d0 branch: main.`, `Test 14b FAIL: a later real declaration is replaced, the earlier non-hash text kept; got: ${rB3.evidence}`);
+  console.log('Test 14b passed: a real hash is replaced in place, punctuation after old hash/branch survives');
+
+  // (c) end-to-end kept cases.
+  const keptCases = [
+    ['T-990', PROSE],
+    ['T-991', WORD],
+    ['T-992', TICKED],
+    ['T-993', PENDING],
+  ];
+  for (const [taskId, text] of keptCases) {
+    writeFixture(REPO, taskId, 'qa_passed', text);
+    const r1 = runSetStatus([taskId, 'merged', '--commit', H, '--branch', 'main'], REPO, env);
+    const ev1 = taskStatusEvidence(REPO, taskId);
+    assert.strictEqual(ev1, `${text} commit: ${H} branch: main needs_fix_rounds: 0`, `Test 14c (${taskId}) FAIL: expected prefix + pair + stamp, got: ${ev1}`);
+    assert.strictEqual(replacedLines(r1.output).length, 0, `Test 14c (${taskId}) FAIL: no replaced line expected, got:\n${r1.output}`);
+    const kl = keptLines(r1.output);
+    assert.strictEqual(kl.length, 1, `Test 14c (${taskId}) FAIL: exactly one kept line expected, got:\n${r1.output}`);
+    assert.ok(kl[0].includes(taskId) && /not a commit hash/.test(kl[0]) && /kept/.test(kl[0]) && /appended/.test(kl[0]), `Test 14c (${taskId}) FAIL: line must name the task and say not-a-hash, kept, appended; got: ${kl[0]}`);
+    // second identical run: byte-identical, no replaced line, no kept line.
+    const before = readUtf8(path.join(REPO, 'TASK_STATUS.md'));
+    const r2 = runSetStatus([taskId, 'merged', '--commit', H, '--branch', 'main'], REPO, env);
+    assert.strictEqual(readUtf8(path.join(REPO, 'TASK_STATUS.md')), before, `Test 14c (${taskId}) FAIL: second identical run must leave TASK_STATUS.md byte-identical`);
+    assert.strictEqual(replacedLines(r2.output).length, 0, `Test 14c (${taskId}) FAIL: second run printed a replaced line:\n${r2.output}`);
+    assert.strictEqual(keptLines(r2.output).length, 0, `Test 14c (${taskId}) FAIL: second run printed a kept line:\n${r2.output}`);
+  }
+  console.log('Test 14c passed: four kept cases end-to-end — prefix byte-identical, pair + stamp, one kept line, idempotent second run');
+
+  // (d) end-to-end real hash still replaced.
+  writeFixture(REPO, 'T-994', 'merged', `commit: ${OLD_H} branch: feature-x; QA ok`);
+  const rD = runSetStatus(['T-994', 'merged', '--commit', H, '--branch', 'main'], REPO, env);
+  assert.strictEqual(taskStatusEvidence(REPO, 'T-994'), `commit: ${H} branch: main; QA ok`, `Test 14d FAIL: got: ${taskStatusEvidence(REPO, 'T-994')}`);
+  const lD = replacedLines(rD.output);
+  assert.strictEqual(lD.length, 1, `Test 14d FAIL: one replaced line expected, got:\n${rD.output}`);
+  assert.ok(lD[0].includes('T-994') && lD[0].includes(OLD_H) && lD[0].includes(H), `Test 14d FAIL: line must name task, old and new hash, got: ${lD[0]}`);
+  assert.strictEqual(keptLines(rD.output).length, 0, `Test 14d FAIL: no kept line expected, got:\n${rD.output}`);
+  console.log(`Test 14d passed: a real hash is replaced in place — "${lD[0]}"`);
+
+  // (e) validator on the kept-prose result: exit 0, no commit_unreachable.
+  writeFixture(REPO, 'T-995', 'qa_passed', `commit: merge of worktree-agent-x (${OLD_H}, deadbee, ${H}) into main; QA: 12/12 pass`);
+  runSetStatus(['T-995', 'merged', '--commit', H, '--branch', 'main'], REPO, env);
+  assert.ok(taskStatusEvidence(REPO, 'T-995').startsWith('commit: merge of worktree-agent-x (') , 'Test 14e setup FAIL: prose must be kept');
+  const vres = spawnSync(NODE_BIN, [path.join(SCRIPTS_DIR, 'mavp-validator.js'), REPO], { encoding: 'utf8', env });
+  const vout = `${vres.stdout || ''}${vres.stderr || ''}`;
+  assert.strictEqual(vres.status, 0, `Test 14e FAIL: validator must exit 0, got ${vres.status}:\n${vout}`);
+  assert.ok(!/commit_unreachable|not reachable from any local ref/.test(vout), `Test 14e FAIL: no commit_unreachable expected for a hash inside kept prose, got:\n${vout}`);
+  console.log('Test 14e passed: validator exit 0, no commit_unreachable for hashes inside the kept prose');
+
+  // (f) the reader and the writer share one grammar definition.
+  const libMod = require('./mavp-operator-lib.js');
+  assert.strictEqual(typeof libMod.COMMIT_HASH_SOURCE, 'string', 'Test 14f FAIL: lib must export the shared hash source');
+  assert.ok(libMod.buildCommitEntryPattern('gi').source.includes(libMod.COMMIT_HASH_SOURCE), 'Test 14f FAIL: the entry pattern must be built from the shared source');
+  assert.ok(/buildCommitEntryPattern\(/.test(readUtf8(path.join(SCRIPTS_DIR, 'mavp-validator.js'))), 'Test 14f FAIL: the validator reader must build its pattern from the lib');
+  const validatorSrc = readUtf8(path.join(SCRIPTS_DIR, 'mavp-validator.js'));
+  assert.ok(!/\[0-9a-f\]\{7,40\}\)\\b\(\?:\\s\*\\\(/.test(validatorSrc), 'Test 14f FAIL: the validator must not hand-write its own entry pattern');
+  const { extractCommitEntriesFromEvidence } = require('./mavp-validator.js');
+  assert.deepStrictEqual(extractCommitEntriesFromEvidence('commit: merge of x (aaaaaaa) commit: abc1234 (repo-a)').map((e) => e.hash), ['abc1234'], 'Test 14f FAIL: the reader must skip the prose key and read the hash-shaped one');
+  console.log('Test 14f passed: reader and writer share the lib definition');
+}
+
+// T-976 — exit code after a successful write. Expected values come from the
+// contract: exit 0 when the validator reports healthy or drifting (the Updated
+// line and the drifting line still printed), 2 when it reports repair required,
+// 1 only for a refusal with nothing written.
+{
+  const mkRoot = (name, t2Evidence, activeSlices) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `t976-${name}-`));
+    writeUtf8(path.join(root, 'BACKLOG.md'), `# Backlog
+
+## Active Wave
+
+### T-001 — First task
+- **Status:** planned
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Repo:** fixture
+
+### T-002 — Second task
+- **Status:** merged
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Repo:** fixture
+`);
+    writeUtf8(path.join(root, 'TASK_STATUS.md'), `# Task Status
+
+## Active tasks
+
+### T-001 — First task
+- **Status:** planned
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Evidence:** none yet
+
+### T-002 — Second task
+- **Status:** merged
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Evidence:** ${t2Evidence}
+`);
+    writeUtf8(path.join(root, 'PROCESS_STATE.json'), JSON.stringify({
+      initiative: 'fixture', stage: 'execution', wave: 1, wave_status: 'execution', active_slices: activeSlices,
+      next_action: 'noop', blocker: null, stage_owner: 'main_agent', last_task_id: 2, last_updated: '2026-01-01',
+    }, null, 2) + '\n');
+    return root;
+  };
+  const envFor = (root) => ({ ...process.env, MAVERICKS_PROJECT_ROOT: root });
+
+  const drift = mkRoot('drift', 'artifact: done', ['T-099']);
+  const rDrift = runSetStatus(['T-001', 'in_progress'], drift, envFor(drift));
+  assert.strictEqual(rDrift.status, 0, `Test 15a FAIL: --set-status on a drifting fixture must exit 0, got ${rDrift.status}:\n${rDrift.output}`);
+  assert.ok(/Updated \(1\): T-001/.test(rDrift.output), `Test 15a FAIL: expected the Updated line, got:\n${rDrift.output}`);
+  assert.ok(/Validator: drifting \(exit 1\)/.test(rDrift.output), `Test 15a FAIL: the drifting line must still be printed, got:\n${rDrift.output}`);
+  console.log('Test 15a passed: --set-status on a drifting fixture exits 0 with the Updated line and the drifting line');
+
+  const repair = mkRoot('repair', 'none yet', []);
+  const rRepair = runSetStatus(['T-001', 'in_progress'], repair, envFor(repair));
+  assert.strictEqual(rRepair.status, 2, `Test 15b FAIL: a write that leaves the validator at repair required must exit 2, got ${rRepair.status}:\n${rRepair.output}`);
+  console.log('Test 15b passed: repair-required fixture exits 2');
+
+  const refuse = mkRoot('refuse', 'artifact: done', ['T-099']);
+  const beforeBacklog = readUtf8(path.join(refuse, 'BACKLOG.md'));
+  const beforeTaskStatus = readUtf8(path.join(refuse, 'TASK_STATUS.md'));
+  const rRefuse = runSetStatus(['T-001', 'merged'], refuse, envFor(refuse));
+  assert.strictEqual(rRefuse.status, 1, `Test 15c FAIL: the merged-evidence refusal must exit 1, got ${rRefuse.status}:\n${rRefuse.output}`);
+  assert.strictEqual(readUtf8(path.join(refuse, 'BACKLOG.md')), beforeBacklog, 'Test 15c FAIL: BACKLOG.md changed on a refusal');
+  assert.strictEqual(readUtf8(path.join(refuse, 'TASK_STATUS.md')), beforeTaskStatus, 'Test 15c FAIL: TASK_STATUS.md changed on a refusal');
+  console.log('Test 15c passed: merged-evidence refusal exits 1 with BACKLOG.md and TASK_STATUS.md byte-identical');
+
+  for (const r of [drift, repair, refuse]) fs.rmSync(r, { recursive: true, force: true });
+}
+
 fs.rmSync(REPO, { recursive: true, force: true });
 
-console.log('\nAll T-446 / T-608 / T-774 / T-779 / T-908 / T-923 assertions passed.');
+console.log('\nAll T-446 / T-608 / T-774 / T-779 / T-908 / T-923 / T-975 / T-976 assertions passed.');

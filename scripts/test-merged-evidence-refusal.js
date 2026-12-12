@@ -382,7 +382,8 @@ const refusalLines = (out) => out.split('\n').filter((l) => /cannot move to/.tes
 function runCloseSessionInteractive(root, steps, dir) {
   const d = dir || SCRIPTS_DIR;
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, MAVERICKS_PROJECT_ROOT: root, MAVERICKS_SCRIPTS: d };
+    // T-989: the push prompt is refused over a pipe without the test-only override; this run answers it.
+    const env = { ...process.env, MAVERICKS_PROJECT_ROOT: root, MAVERICKS_SCRIPTS: d, MAVERICKS_TEST_ALLOW_PIPED_TERMINAL: '1' };
     const child = spawn(NODE_BIN, [path.join(d, 'mavp-operator-close-session.js'), '--interactive'], { cwd: root, env });
     let output = '';
     let stepIndex = 0;

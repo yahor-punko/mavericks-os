@@ -859,3 +859,34 @@ A function that fails any one of these stays a project-owned role under the `pro
 **Standing warning:** do not reintroduce a project-local copy of a framework script, whatever its extension, and do not add a `scripts/package.json` to a project to make one run. The failure in E1 and the rejected alternatives in E5 and E6 are the reasons; a project-local copy is also a stale copy by construction.
 
 **Documented in:** `docs/core/DECISIONS.md` (this record); `CLAUDE.md` — "Direct-reference model" and "Bootstrap"; `docs/core/BOOTSTRAP_GUIDE.md` — "Step 1", "What gets installed" and "What `--update` patches and what it never touches"; `.claude/agents/architect.md` — Rules under "Task decomposition output format".
+
+## DR-026 — A raw pick in the primary checkout of work only a linked worktree holds is refused by an installer-managed `prepare-commit-msg` hook; the three bypasses are accepted residuals, and the other routes are rejected
+
+**Date:** 2026-12-12
+
+**Informed by:** `docs/rca/2026-12-raw-git-integration-boundary.md` (root causes RC-1 to RC-5, the rulings and the rejected alternatives recorded in its "Rulings" section); the security review of the first form of the guard (the narrowing below). The evidence tier is an incident record: five hand-typed raw picks in one window carried no origin record, and the instruction text that named the required command sits in an on-demand document the session never loaded.
+
+**Tasks:** T-968 (the RCA), T-969 (the three instruction sites name `--integrate`), T-970 (`--integrate` takes several specs and `--branch`, echoes its plan and refuses before any pick on the cases named in `### --integrate` of `docs/core/OPERATOR_COMMANDS.md`), T-971 (the hook), T-986 (the security-residual fix: the narrowed containment condition below), T-972 (the push journal), T-973 (this record and the doc corrections). Ships in 0.60.0.
+
+**Problem:** The boundary between the shared main checkout and the worktrees of sub-agents was held by prose alone. A raw `git cherry-pick` run in the primary checkout lands work with no origin record, so the commands that decide whether a worktree is integrated cannot tell that it was. Prose failed five of five picks in a session that never loaded it.
+
+**What was considered:**
+1. **A Claude Code tool-call interception hook** — rejected. Whether such a hook fires on the Main Agent session at settings level is unmeasured, it would cost every Bash call, and it matches the command text rather than the effect, so a differently spelled command passes.
+2. **An environment-marker guard** (the tool sets a marker and a hook refuses any pick without it) — rejected. It breaks the documented `git cherry-pick --continue` recovery, which runs outside the tool, and it blocks an adopter's own `-x` picks.
+3. **A detective-only advisory** — rejected. The record is already lost when it fires.
+
+**What was adopted:** `.claude/hooks/prepare-commit-msg`, a third installer-managed git hook written in plain shell. It refuses (prints `PICK REFUSED:`, leaves the pick in progress and names `git cherry-pick --abort` followed by `./scripts/mavp-operator --integrate`, or `git cherry-pick -x`) only when all of these hold: the checkout is the primary one, a pick is in progress, no rebase is in progress, the picked commit is contained in a linked worktree's HEAD and in no branch outside the linked worktrees, no remote-tracking branch and no tag, and the message carries no whole-line origin record. After its own check it runs an executable `.claude/hooks/prepare-commit-msg.local` with the same arguments and propagates a non-zero exit. Install and `--update` leave a same-named file that is not the framework's (no marker line, a symbolic link or other non-regular file, or an unreadable file) untouched and print one `kept` notice line.
+
+**The containment condition was narrowed after the security review.** The first form refused any pick of a commit contained in a linked worktree's HEAD, which counts every ancestor of that HEAD, so an ordinary backport of an old commit that a worktree's history happened to include was refused. The condition now also requires that no branch outside the linked worktrees, no remote-tracking branch and no tag contains the commit, so only work that nothing but a linked worktree holds is refused. T-986 carries the change.
+
+**The NUL-delimited worktree listing is deferred.** The hook reads the porcelain worktree list, which does not quote a path, so a worktree path holding a newline can add or hide an entry. A NUL-delimited listing would close it, and it is not adopted: the case is not reachable by anyone who does not already control the repository, and the form is a version-dependent parsing path whose failure would silently disable the guard. No git version number is stated for it, because none was prefetched for this record. Reopen trigger for this deferral: the guard being relied on against such an actor, or a mis-parse of the worktree list in ordinary work.
+
+**Accepted residuals and limits.** Three bypasses stay open: a hand-typed pick with the record flag (`-x`), a no-commit pick followed by a commit (no pick is in progress at commit time), and a raw `git merge`. Two limits are stated: a commit whose only other holders are branches checked out in linked worktrees is treated as linked-worktree work, and linked worktree paths are assumed to contain no newline.
+
+**Beside the hook:** `--integrate` echoes its plan and refuses before any pick (T-970), and the canonical pre-push gate appends every evaluation to an untracked `.mavp/push-journal.jsonl`, from which `--agent` names passed branch pushes whose range `EXECUTION_LOG.md` does not quote (T-972; `unlogged_pushes` under `### --agent` in `docs/core/OPERATOR_COMMANDS.md`).
+
+**Consequences:** A raw pick of worktree-only work stops with the recovery named, in every project that ran `--update`. An adopter's existing `prepare-commit-msg` file is never overwritten and is never chained unless it is the framework's own. The three residuals and two limits remain discipline-held and are carried by the gate ledger's raw-git integration boundary bullet.
+
+**Reopen trigger:** reopen this decision when a pick of linked-worktree work lands in the primary checkout without a record after the guard ships, when a hand-typed pick lands in the wrong checkout, or when a raw merge causes an incident.
+
+**Documented in:** `docs/core/DECISIONS.md` (this record); `CLAUDE.md` — "Worktree integration"; `docs/core/ORCHESTRATION_RULES.md` — "Worktree integration — Main Agent"; `docs/core/GATE_LEDGER.md` — the raw-git integration boundary bullet; `docs/core/BOOTSTRAP_GUIDE.md` — "Prepare-commit-msg hook" and "Project checks"; `docs/core/OPERATOR_COMMANDS.md` — `### --agent`; `.claude/rules/execution-log.md` — the gate-output quoting convention.

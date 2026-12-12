@@ -595,3 +595,286 @@ function extractIntegratedHashes(stdout) {
   runGit(['cherry-pick', '--abort'], PRIMARY);
   cleanupWorktree(PRIMARY, LINKED);
 }
+
+// ===========================================================================
+// T-970 — --integrate lands every commit it is given and refuses with a named
+// cause before any pick. Parts 11 to 20 below pin acceptance criteria (a) to
+// (j); Parts 1 to 10b above are unchanged. Every hash is produced at runtime.
+// ===========================================================================
+
+function commitFile(dir, name, content, message) {
+  writeUtf8(path.join(dir, name), content);
+  runGit(['add', name], dir);
+  runGit(['commit', '-q', '-m', message], dir);
+  return runGit(['rev-parse', 'HEAD'], dir);
+}
+
+function cleanupExtra(primary, linked) {
+  tryGit(['worktree', 'remove', '--force', linked], primary);
+  fs.rmSync(linked, { recursive: true, force: true });
+}
+
+const NO_CONFLICT_WORDING = /CONFLICT|abort|continue/i;
+
+// Part 11 (a) — two positional commits both land, in order, each with the
+// whole-line origin record, and two `integrated:` lines print.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-11');
+  const hashA = commitFile(LINKED, 'a.txt', 'a\n', 'pos commit A');
+  const hashB = commitFile(LINKED, 'b.txt', 'b\n', 'pos commit B');
+
+  const r = runIntegrate([hashA, hashB], PRIMARY, baseEnv(PRIMARY));
+  assert.strictEqual(r.status, 0, `Test 11 FAIL: expected exit 0, got ${r.status}. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.strictEqual(extractIntegratedHashes(r.stdout).length, 2, `Test 11 FAIL: two "integrated:" lines expected. stdout:\n${r.stdout}`);
+  assert.strictEqual(runGit(['rev-list', '--count', 'main'], PRIMARY), '3', 'Test 11 FAIL: PRIMARY main must hold init + A + B');
+  const msg = (rev) => runGit(['log', '-1', '--format=%B', rev], PRIMARY).split('\n');
+  assert.ok(msg('HEAD~1').includes(`(cherry picked from commit ${hashA})`), 'Test 11 FAIL: A must land first with its origin line');
+  assert.ok(msg('HEAD').includes(`(cherry picked from commit ${hashB})`), 'Test 11 FAIL: B must land second with its origin line');
+  console.log('Test 11 passed: two positional commits both land in order, each with the whole-line origin record');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 12 (b) — --branch lands HEAD..<name> oldest first; zero ahead exits 0
+// with the nothing-to-integrate wording; --branch plus a positional refuses.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-12');
+  const EMPTY = addLinkedWorktree(PRIMARY, 't970-branch-12-empty');
+  const hashA = commitFile(LINKED, 'a.txt', 'a\n', 'branch commit A');
+  const hashB = commitFile(LINKED, 'b.txt', 'b\n', 'branch commit B');
+  const hashC = commitFile(LINKED, 'c.txt', 'c\n', 'branch commit C');
+  const env = baseEnv(PRIMARY);
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+
+  const refused = runIntegrate(['--branch', 't970-branch-12', hashA], PRIMARY, env);
+  assert.notStrictEqual(refused.status, 0, 'Test 12 FAIL: --branch with a positional spec must be refused');
+  assert.ok(/--branch/.test(refused.stderr) && /positional/i.test(refused.stderr), `Test 12 FAIL: refusal must name the combination. stderr:\n${refused.stderr}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, 'Test 12 FAIL: a refused combination must land nothing');
+
+  const none = runIntegrate(['--branch', 't970-branch-12-empty'], PRIMARY, env);
+  assert.strictEqual(none.status, 0, `Test 12 FAIL: zero commits ahead must exit 0. stderr:\n${none.stderr}`);
+  assert.ok(/nothing to integrate/.test(none.stdout), `Test 12 FAIL: nothing-to-integrate wording expected. stdout:\n${none.stdout}`);
+
+  const r = runIntegrate(['--branch', 't970-branch-12'], PRIMARY, env);
+  assert.strictEqual(r.status, 0, `Test 12 FAIL: expected exit 0, got ${r.status}. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.strictEqual(extractIntegratedHashes(r.stdout).length, 3, `Test 12 FAIL: three "integrated:" lines expected. stdout:\n${r.stdout}`);
+  const origin = (rev) => runGit(['log', '-1', '--format=%B', rev], PRIMARY).split('\n');
+  assert.ok(origin('HEAD~2').includes(`(cherry picked from commit ${hashA})`), 'Test 12 FAIL: oldest commit must land first');
+  assert.ok(origin('HEAD~1').includes(`(cherry picked from commit ${hashB})`), 'Test 12 FAIL: middle commit second');
+  assert.ok(origin('HEAD').includes(`(cherry picked from commit ${hashC})`), 'Test 12 FAIL: tip lands last');
+  console.log('Test 12 passed: --branch lands every commit oldest first; zero ahead is a no-op; --branch plus a positional refuses');
+  cleanupExtra(PRIMARY, EMPTY);
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 13 (c) — a single positional naming a local branch more than one commit
+// ahead is refused before any pick, naming --branch; one commit ahead proceeds.
+{
+  const PRIMARY = initPrimary();
+  const TWO = addLinkedWorktree(PRIMARY, 't970-branch-13-two');
+  const ONE = addLinkedWorktree(PRIMARY, 't970-branch-13-one');
+  commitFile(TWO, 'a.txt', 'a\n', 'two ahead A');
+  commitFile(TWO, 'b.txt', 'b\n', 'two ahead B');
+  commitFile(ONE, 'c.txt', 'c\n', 'one ahead');
+  const env = baseEnv(PRIMARY);
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+
+  const refused = runIntegrate(['t970-branch-13-two'], PRIMARY, env);
+  assert.notStrictEqual(refused.status, 0, 'Test 13 FAIL: a branch two commits ahead named positionally must be refused');
+  assert.ok(refused.stderr.includes('--branch'), `Test 13 FAIL: refusal must name --branch. stderr:\n${refused.stderr}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, 'Test 13 FAIL: nothing may land before the refusal');
+
+  const ok = runIntegrate(['t970-branch-13-one'], PRIMARY, env);
+  assert.strictEqual(ok.status, 0, `Test 13 FAIL: a branch one commit ahead must proceed. stderr:\n${ok.stderr}`);
+  assert.strictEqual(extractIntegratedHashes(ok.stdout).length, 1, 'Test 13 FAIL: one "integrated:" line expected');
+  console.log('Test 13 passed: a branch more than one commit ahead is refused naming --branch; one commit ahead proceeds');
+  cleanupExtra(PRIMARY, ONE);
+  cleanupWorktree(PRIMARY, TWO);
+}
+
+// Part 14 (d) — a range whose left endpoint is neither an ancestor of HEAD nor
+// a recorded pick origin in HEAD's history is refused, naming first^..tip.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-14');
+  const hashA = commitFile(LINKED, 'a.txt', 'a\n', 'range commit A');
+  const hashB = commitFile(LINKED, 'b.txt', 'b\n', 'range commit B');
+  const env = baseEnv(PRIMARY);
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+
+  const refused = runIntegrate([`${hashA}..${hashB}`], PRIMARY, env);
+  assert.notStrictEqual(refused.status, 0, 'Test 14 FAIL: a range with a foreign left endpoint must be refused');
+  assert.ok(refused.stderr.includes('first^..tip'), `Test 14 FAIL: refusal must name the first^..tip form. stderr:\n${refused.stderr}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, 'Test 14 FAIL: nothing may land before the refusal');
+
+  const caret = runIntegrate([`${hashA}^..${hashB}`], PRIMARY, env);
+  assert.strictEqual(caret.status, 0, `Test 14 FAIL: the first^..tip form must work. stderr:\n${caret.stderr}`);
+  assert.strictEqual(extractIntegratedHashes(caret.stdout).length, 2, 'Test 14 FAIL: both commits must land for first^..tip');
+  cleanupWorktree(PRIMARY, LINKED);
+
+  // A left endpoint recorded as a pick origin in HEAD's history is accepted.
+  const P2 = initPrimary();
+  const L2 = addLinkedWorktree(P2, 't970-branch-14b');
+  const a2 = commitFile(L2, 'a.txt', 'a\n', 'range commit A');
+  const b2 = commitFile(L2, 'b.txt', 'b\n', 'range commit B');
+  commitFile(P2, 'sibling.txt', 's\n', 'sibling lands first');
+  const first = runIntegrate([a2], P2, baseEnv(P2));
+  assert.strictEqual(first.status, 0, `Test 14 FAIL: setup pick of A failed. stderr:\n${first.stderr}`);
+  const second = runIntegrate([`${a2}..${b2}`], P2, baseEnv(P2));
+  assert.strictEqual(second.status, 0, `Test 14 FAIL: a left endpoint recorded as a pick origin must be accepted. stderr:\n${second.stderr}`);
+  assert.strictEqual(extractIntegratedHashes(second.stdout).length, 1, 'Test 14 FAIL: only B lands for A..B');
+  console.log('Test 14 passed: a foreign left endpoint is refused naming first^..tip; an ancestor-free recorded origin is accepted');
+  cleanupWorktree(P2, L2);
+}
+
+// Part 15 (e) — an index differing from HEAD refuses before any pick with a
+// REFUSED line naming the staged paths; a stale index names `git reset -q`.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-15');
+  const hashA = commitFile(LINKED, 'a.txt', 'a\n', 'index fixture commit');
+  const env = baseEnv(PRIMARY);
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+  const check = (label, r) => {
+    assert.notStrictEqual(r.status, 0, `Test 15 FAIL (${label}): must exit non-zero. stdout:\n${r.stdout}`);
+    const out = r.stdout + r.stderr;
+    assert.ok(/^REFUSED:/m.test(r.stderr), `Test 15 FAIL (${label}): a line must begin with REFUSED:. stderr:\n${r.stderr}`);
+    assert.ok(out.includes('seed.txt'), `Test 15 FAIL (${label}): the staged path must be named. output:\n${out}`);
+    assert.ok(/no pick was started/.test(out), `Test 15 FAIL (${label}): must say no pick was started. output:\n${out}`);
+    assert.ok(!NO_CONFLICT_WORDING.test(out), `Test 15 FAIL (${label}): no conflict, abort or continue wording allowed. output:\n${out}`);
+    assert.ok(!fs.existsSync(path.join(PRIMARY, '.git', 'CHERRY_PICK_HEAD')), `Test 15 FAIL (${label}): no pick may be in progress`);
+    assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, `Test 15 FAIL (${label}): HEAD must not move`);
+  };
+
+  // Staged and the working tree carries the same edit: real work, not stale.
+  writeUtf8(path.join(PRIMARY, 'seed.txt'), 'edited\n');
+  runGit(['add', 'seed.txt'], PRIMARY);
+  const real = runIntegrate([hashA], PRIMARY, env);
+  check('real staged change', real);
+  assert.ok(!/reset -q/.test(real.stdout + real.stderr) && !/stale/.test(real.stdout + real.stderr), 'Test 15 FAIL: a real staged edit must not be called stale');
+
+  // Index differs, working tree equals HEAD for the path: the index alone is stale.
+  writeUtf8(path.join(PRIMARY, 'seed.txt'), 'seed\n');
+  const stale = runIntegrate([hashA], PRIMARY, env);
+  check('stale index', stale);
+  assert.ok(/index alone is stale/.test(stale.stderr) && /git reset -q/.test(stale.stderr), `Test 15 FAIL: stale index must say so and name git reset -q. stderr:\n${stale.stderr}`);
+  console.log('Test 15 passed: a differing index refuses before any pick with REFUSED, the staged paths, no conflict wording; a stale index names git reset -q');
+  runGit(['reset', '-q'], PRIMARY);
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 16 (f) — with --branch a dirty source worktree refuses naming the
+// worktree and the paths; the positional form does not inspect it.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-16');
+  const hashA = commitFile(LINKED, 'a.txt', 'a\n', 'dirty source commit');
+  writeUtf8(path.join(LINKED, 'untracked-notes.txt'), 'not committed\n');
+  const env = baseEnv(PRIMARY);
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+
+  const refused = runIntegrate(['--branch', 't970-branch-16'], PRIMARY, env);
+  assert.notStrictEqual(refused.status, 0, 'Test 16 FAIL: --branch with a dirty source worktree must be refused');
+  const out = refused.stdout + refused.stderr;
+  assert.ok(out.includes(path.basename(LINKED)), `Test 16 FAIL: the worktree must be named. output:\n${out}`);
+  assert.ok(out.includes('untracked-notes.txt'), `Test 16 FAIL: the paths must be named. output:\n${out}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, 'Test 16 FAIL: nothing may land');
+
+  const positional = runIntegrate([hashA], PRIMARY, env);
+  assert.strictEqual(positional.status, 0, `Test 16 FAIL: the positional form must not inspect the source worktree. stderr:\n${positional.stderr}`);
+  console.log('Test 16 passed: --branch refuses a dirty source worktree naming it and the paths; the positional form does not inspect it');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 17 (g) — a pick that fails with no pick in progress prints git's stderr
+// verbatim with no conflict wording (a merge commit picked without -m).
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-17');
+  const baseHash = runGit(['rev-parse', 'HEAD'], LINKED);
+  commitFile(LINKED, 'a.txt', 'a\n', 'merge fixture main side');
+  runGit(['checkout', '-q', '-b', 't970-side-17', baseHash], LINKED);
+  commitFile(LINKED, 'side.txt', 's\n', 'merge fixture side');
+  runGit(['checkout', '-q', 't970-branch-17'], LINKED);
+  runGit(['merge', '-q', '--no-ff', '-m', 'merge fixture', 't970-side-17'], LINKED);
+  const mergeHash = runGit(['rev-parse', 'HEAD'], LINKED);
+
+  const r = runIntegrate([mergeHash], PRIMARY, baseEnv(PRIMARY));
+  assert.notStrictEqual(r.status, 0, 'Test 17 FAIL: picking a merge commit without -m must fail');
+  assert.ok(!fs.existsSync(path.join(PRIMARY, '.git', 'CHERRY_PICK_HEAD')), 'Test 17 FAIL: fixture must leave no pick in progress');
+  assert.ok(/is a merge but no -m option was given/.test(r.stderr), `Test 17 FAIL: git's stderr must appear verbatim. stderr:\n${r.stderr}`);
+  assert.ok(!NO_CONFLICT_WORDING.test(r.stdout + r.stderr), `Test 17 FAIL: no conflict, abort or continue wording when no pick is in progress. output:\n${r.stdout}${r.stderr}`);
+  console.log('Test 17 passed: a failed pick with none in progress prints git stderr verbatim without the conflict wording');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 18 (h) — a spec or --branch value beginning with a dash is refused
+// before any git call (a fake git on PATH records every call it receives).
+{
+  const PRIMARY = initPrimary();
+  const SHIM = fs.mkdtempSync(path.join(os.tmpdir(), 't970-shim-'));
+  const LOG = path.join(SHIM, 'calls.log');
+  writeUtf8(path.join(SHIM, 'git'), `#!/bin/sh\necho "$@" >> "${LOG}"\nexit 1\n`);
+  fs.chmodSync(path.join(SHIM, 'git'), 0o755);
+  const env = { ...baseEnv(PRIMARY), PATH: `${SHIM}${path.delimiter}${process.env.PATH}` };
+
+  for (const args of [['--upload-pack=x'], ['--branch', '-x'], ['-n']]) {
+    const r = runIntegrate(args, PRIMARY, env);
+    assert.notStrictEqual(r.status, 0, `Test 18 FAIL: ${args.join(' ')} must be refused`);
+    assert.ok(/dash/i.test(r.stderr), `Test 18 FAIL: the refusal must name the leading dash. stderr:\n${r.stderr}`);
+    assert.ok(!fs.existsSync(LOG), `Test 18 FAIL: no git call may precede the refusal of ${args.join(' ')}; calls:\n${fs.existsSync(LOG) ? readUtf8(LOG) : ''}`);
+  }
+  console.log('Test 18 passed: a spec or --branch value beginning with a dash is refused before any git call');
+  fs.rmSync(SHIM, { recursive: true, force: true });
+  fs.rmSync(PRIMARY, { recursive: true, force: true });
+}
+
+// Part 19 (i) — the plan (count plus one short-hash and subject line per
+// commit) prints before picking; the `integrated:` lines stay byte-identical.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-19');
+  const hashA = commitFile(LINKED, 'a.txt', 'a\n', 'plan subject alpha');
+  const hashB = commitFile(LINKED, 'b.txt', 'b\n', 'plan subject beta');
+  const r = runIntegrate([hashA, hashB], PRIMARY, baseEnv(PRIMARY));
+  assert.strictEqual(r.status, 0, `Test 19 FAIL: expected exit 0. stderr:\n${r.stderr}`);
+  const lines = r.stdout.split('\n');
+  const countIdx = lines.findIndex((l) => /^Integrating 2 commit\(s\)/.test(l));
+  assert.ok(countIdx >= 0, `Test 19 FAIL: a line with the commit count must print. stdout:\n${r.stdout}`);
+  const shortA = runGit(['rev-parse', '--short', hashA], LINKED);
+  const shortB = runGit(['rev-parse', '--short', hashB], LINKED);
+  assert.strictEqual(lines[countIdx + 1], `  ${shortA} plan subject alpha`, `Test 19 FAIL: first plan line. stdout:\n${r.stdout}`);
+  assert.strictEqual(lines[countIdx + 2], `  ${shortB} plan subject beta`, `Test 19 FAIL: second plan line. stdout:\n${r.stdout}`);
+  const firstIntegrated = lines.findIndex((l) => /^integrated: /.test(l));
+  assert.ok(countIdx < firstIntegrated, 'Test 19 FAIL: the plan must print before the first pick');
+  const landed = [runGit(['rev-parse', '--short', 'HEAD~1'], PRIMARY), runGit(['rev-parse', '--short', 'HEAD'], PRIMARY)];
+  assert.deepStrictEqual(
+    lines.filter((l) => /^integrated: /.test(l)),
+    landed.map((h) => `integrated: ${h}`),
+    'Test 19 FAIL: the integrated lines must keep their exact form'
+  );
+  console.log('Test 19 passed: the plan prints the count and one short-hash and subject line per commit; integrated lines unchanged');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 20 (j) — the usage text, both wrappers' help and the command doc state
+// the new forms and refusals.
+{
+  const REPO = path.resolve(SCRIPTS_DIR, '..');
+  const help = spawnSync(NODE_BIN, [INTEGRATE_PATH, '--help'], { encoding: 'utf8' });
+  assert.ok(help.stdout.includes('--branch') && /REFUSED|refuses/.test(help.stdout), `Test 20 FAIL: script usage must state --branch and the refusals. stdout:\n${help.stdout}`);
+  const canonical = readUtf8(path.join(REPO, 'scripts', 'mavp-operator'));
+  const canonicalHelp = canonical.slice(canonical.indexOf('--integrate      Cherry-pick'), canonical.indexOf('--worktree-report'));
+  assert.ok(canonicalHelp.includes('--branch'), 'Test 20 FAIL: the canonical wrapper help must state --branch');
+  const installer = readUtf8(path.join(REPO, 'scripts', 'mavp-install.js'));
+  const installerHelp = installer.slice(installer.indexOf('--integrate      Cherry-pick'), installer.indexOf('--worktree-report', installer.indexOf('--integrate      Cherry-pick')));
+  assert.ok(installerHelp.includes('--branch'), 'Test 20 FAIL: the adopter wrapper help must state --branch');
+  const doc = readUtf8(path.join(REPO, 'docs', 'core', 'OPERATOR_COMMANDS.md'));
+  const start = doc.indexOf('### --integrate');
+  const section = doc.slice(start, doc.indexOf('\n### ', start + 5));
+  for (const needle of ['--branch', 'first^..tip', 'REFUSED', 'git reset -q', 'dash']) {
+    assert.ok(section.includes(needle), `Test 20 FAIL: the ### --integrate section must mention ${needle}`);
+  }
+  console.log('Test 20 passed: the usage text, both wrapper helps and the command doc state the new forms and refusals');
+}

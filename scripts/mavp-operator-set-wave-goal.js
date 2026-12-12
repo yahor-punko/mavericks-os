@@ -20,6 +20,7 @@ const {
   guardMutatingRoot,
   generateProcessStateMd,
   handleHelpFlag,
+  exitCodeAfterWrite,
 } = require('./mavp-operator-lib.js');
 
 // T-917: --help is the first statement, before any read or write; without it
@@ -86,4 +87,4 @@ try {
       : `Validator: repair required (exit ${validatorExitCode}) — fix artifacts before proceeding`
   );
 }
-process.exitCode = validatorExitCode;
+process.exitCode = exitCodeAfterWrite(validatorExitCode);

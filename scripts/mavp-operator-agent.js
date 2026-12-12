@@ -246,6 +246,36 @@ const STATUS_PRIORITY = {
 // unchanged.
 const IN_FLIGHT_FALLBACK_PRIORITY = 3;
 
+// T-977: status-to-actor rule for the middle segment of a computed next action. The
+// task's owner field names who authored the task, not who acts next: a dev_done task is
+// promoted by the Main Agent, a ready_for_qa task is picked up by qa. Statuses absent
+// here (planned, in_progress, needs_fix, ux_needs_fix, security_needs_fix, and any
+// unrecognised in-flight status) render the owner, byte-identical to the pre-T-977
+// string. `promote` marks the statuses whose last segment becomes a promote phrase.
+// Exported so scripts/test-status-priority-agreement.js can pin that every member of
+// IN_FLIGHT_STATUSES resolves through this rule or the owner fallback.
+const NEXT_ACTOR_BY_STATUS = {
+  dev_done: { actor: 'main_agent', promote: true },
+  ux_passed: { actor: 'main_agent', promote: true },
+  security_passed: { actor: 'main_agent', promote: true },
+  ready_for_qa: { actor: 'qa' },
+  qa_in_progress: { actor: 'qa' },
+  ux_review: { actor: 'ux' },
+  security_review: { actor: 'security-reviewer' },
+};
+
+/**
+ * Render a candidate task as `T-NNN → <actor> → <action>` (T-977). The actor follows
+ * NEXT_ACTOR_BY_STATUS, falling back to the task's owner; the action is the task title,
+ * or `promote from <status>: <title>` for the promote statuses.
+ */
+function renderComputedAction(task) {
+  const rule = NEXT_ACTOR_BY_STATUS[task.status];
+  const actor = rule ? rule.actor : task.owner;
+  const action = rule && rule.promote ? `promote from ${task.status}: ${task.title}` : task.title;
+  return `${task.id} → ${actor} → ${action}`;
+}
+
 /**
  * Compute next_action dynamically from active tasks + dependency graph in BACKLOG.
  *
@@ -267,6 +297,9 @@ const IN_FLIGHT_FALLBACK_PRIORITY = 3;
  * candidate wins, and the stored string is only returned when there are no
  * candidates at all. The T-350 terminal-status staleness rule lives in the
  * caller (it passes null for a stale stored directive) and is unchanged.
+ * T-977: a computed candidate renders as `T-NNN → <actor> → <action>` via renderComputedAction()
+ * (actor from NEXT_ACTOR_BY_STATUS, else the owner), and a stored directive displaced by unmet
+ * dependencies that are themselves candidates is resolved among those dependencies first.
  * resolveNextAction() additionally reports which of those three paths fired
  * ("stored" | "computed" | "fallback") for the --agent `next_action_source` field.
  *
@@ -380,8 +413,18 @@ function resolveNextAction(activeTasks, plannedTasks, staticFallback) {
     if (storedIdMatch && allCandidates.some(c => c.task.id === storedIdMatch[1])) {
       return { value: staticFallback, source: 'stored' };
     }
-    const { task } = allCandidates[0];
-    const result = { value: `${task.id} → ${task.owner} → ${task.title}`, source: 'computed' };
+    // T-977: a stored directive displaced by unmet dependencies that are themselves
+    // candidates is unblocked by those dependencies, so the winner is chosen among them
+    // first (allCandidates is already priority-sorted, ties keep list order); otherwise
+    // the top-ranked candidate wins as before.
+    const unmetDepIds = storedIdMatch && backlogStatusById[storedIdMatch[1]] === 'planned'
+      ? (backlogDeps[storedIdMatch[1]] || []).filter(dep => !mergedIds.has(dep) && !backlogDoneIds.has(dep))
+      : [];
+    const depWinner = unmetDepIds.length > 0
+      ? allCandidates.find(c => unmetDepIds.includes(c.task.id))
+      : null;
+    const { task } = depWinner || allCandidates[0];
+    const result = { value: renderComputedAction(task), source: 'computed' };
     // T-924: a stored directive with a leading task id lost to the computed candidate
     // because that task is not eligible — say so (additive; never changes which action wins).
     if (storedIdMatch) {
@@ -614,6 +657,64 @@ const USAGE_TEXT = [
   '--help/-h prints this text and exits before reading or writing any project state.',
   '',
 ].join('\n');
+
+// T-972: passed pushes the execution log does not quote. Read-only — it opens
+// .mavp/push-journal.jsonl and EXECUTION_LOG.md and writes nothing. Never throws.
+//
+// A passed branch-ref entry is "quoted" when EXECUTION_LOG.md contains an
+// `old..new` (or `old...new`) pair of hex tokens, at least seven characters
+// each, where the first is a prefix of the entry's full old hash and the second
+// a prefix of its full new hash. An all-zero old hash (a branch's first push)
+// has no range to quote and is never listed; neither is an all-zero new hash (a
+// deletion). Refused and skipped entries, and non-branch refs, are never listed.
+function computeUnloggedPushes(root) {
+  try {
+    let journalText;
+    try {
+      journalText = readUtf8(path.join(root, '.mavp', 'push-journal.jsonl'));
+    } catch {
+      return [];
+    }
+    let logText = '';
+    try {
+      logText = readUtf8(path.join(root, 'EXECUTION_LOG.md'));
+    } catch { /* no log: nothing is quoted */ }
+    const pairs = [];
+    const pairPattern = /\b([0-9a-f]{7,40})\.\.\.?([0-9a-f]{7,40})\b/gi;
+    let m;
+    while ((m = pairPattern.exec(logText)) !== null) pairs.push([m[1].toLowerCase(), m[2].toLowerCase()]);
+    const zero = /^0+$/;
+    const unlogged = [];
+    for (const line of journalText.split('\n')) {
+      if (!line.trim()) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (!e || typeof e !== 'object' || e.outcome !== 'passed') continue;
+      if (typeof e.ref !== 'string' || !e.ref.startsWith('refs/heads/')) continue;
+      if (typeof e.old !== 'string' || typeof e.new !== 'string') continue;
+      const oldSha = e.old.toLowerCase();
+      const newSha = e.new.toLowerCase();
+      if (!/^[0-9a-f]{40}$/.test(oldSha) || !/^[0-9a-f]{40}$/.test(newSha)) continue;
+      if (zero.test(oldSha) || zero.test(newSha)) continue;
+      if (pairs.some(([a, b]) => oldSha.startsWith(a) && newSha.startsWith(b))) continue;
+      unlogged.push({ time: e.time, ref: e.ref, old: e.old, new: e.new, gate_line: e.gate_line });
+    }
+    return unlogged;
+  } catch {
+    return [];
+  }
+}
+
+// Text form of the same list, appended to the --brief rendering (the shared
+// renderer in mavp-operator-lib.js is outside this change's perimeter).
+function renderUnloggedPushes(unlogged) {
+  const out = [`> [!NOTE] Unlogged pushes: ${unlogged.length} journalled passed push(es) EXECUTION_LOG.md does not quote — log each range with its gate line`];
+  for (const p of unlogged) {
+    out.push(`> - ${p.ref} ${p.old.slice(0, 8)}..${p.new.slice(0, 8)} (${p.time || 'time not recorded'})`);
+    out.push(`>   ${p.gate_line}`);
+  }
+  return `${out.join('\n')}\n`;
+}
 
 function main() {
   // T-847: a never-a-project root (placeholder tree, the machine-shared
@@ -896,6 +997,9 @@ function main() {
     skillProposalsUnreviewed = countUnreviewedSkillProposals(path.join(ROOT, 'SKILL_PROPOSALS'));
   } catch { /* skill-proposal counter is advisory */ }
 
+  // T-972: additive, read-only; omitted when every passed push is quoted.
+  const unloggedPushes = computeUnloggedPushes(ROOT);
+
   const output = {
     initiative,
     stage,
@@ -930,6 +1034,7 @@ function main() {
     ...(intakeUntriaged > 0 ? { intake_untriaged: intakeUntriaged } : {}),
     ...(feedbackAnswersUnacked > 0 ? { feedback_answers_unacked: feedbackAnswersUnacked } : {}),
     ...(skillProposalsUnreviewed > 0 ? { skill_proposals_unreviewed: skillProposalsUnreviewed } : {}),
+    ...(unloggedPushes.length > 0 ? { unlogged_pushes: unloggedPushes } : {}),
     // T-847: additive, present only when this run skipped its state writes in a never-a-project root.
     ...(writeGuard.skip
       ? { reporting_write_skipped: { discriminator: writeGuard.discriminator, resolved_root: writeGuard.resolvedRoot, reason: writeGuard.discriminatorText } }
@@ -941,6 +1046,7 @@ function main() {
     // firstRun = the project's onboarding file is still present (the session-start
     // skill deletes it only after this brief has been printed).
     process.stdout.write(renderSessionBrief(output, { firstRun: fs.existsSync(path.join(ROOT, 'ONBOARDING.md')) }));
+    if (unloggedPushes.length > 0) process.stdout.write(`\n${renderUnloggedPushes(unloggedPushes)}`);
     return;
   }
   process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
@@ -969,4 +1075,4 @@ if (require.main === module) {
 // Additive export (T-528) — the CLI JSON output schema (stdout of `node
 // mavp-operator-agent.js`) is unchanged; this only adds a module-require
 // surface for unit tests.
-module.exports = { STATUS_PRIORITY, computeNextAction, resolveNextAction, normalizeStaticNextAction };
+module.exports = { STATUS_PRIORITY, NEXT_ACTOR_BY_STATUS, renderComputedAction, computeNextAction, resolveNextAction, normalizeStaticNextAction };

@@ -759,4 +759,87 @@ ${NOTES_MARKER}
   console.log('Test 6e passed: validator exits 0 after the deprecation (no BACKLOG-into-Active-Wave defect, TASK_STATUS relocated as expected)');
 }
 
+// ---------------------------------------------------------------------------
+// T-976 — exit code after a successful write. Expected values come from the
+// contract: exit 0 when the validator reports healthy or drifting (the drifting
+// line still printed), exit 2 when it reports repair required, exit 1 only for
+// a refusal with nothing written.
+// ---------------------------------------------------------------------------
+{
+  const ART_BACKLOG = (t2Status) => `# Backlog
+
+## Active Wave
+
+### T-001 — First task
+- **Status:** planned
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Repo:** fixture
+
+### T-002 — Second task
+- **Status:** ${t2Status}
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Repo:** fixture
+`;
+  const ART_TASK_STATUS = (t2Evidence) => `# Task Status
+
+## Active tasks
+
+### T-001 — First task
+- **Status:** planned
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Evidence:** none yet
+
+### T-002 — Second task
+- **Status:** merged
+- **Owner role:** developer
+- **Verification type:** artifact
+- **Evidence:** ${t2Evidence}
+`;
+  const setActiveSlices = (root, slices) => {
+    const f = path.join(root, 'PROCESS_STATE.json');
+    const state = JSON.parse(readUtf8(f));
+    state.active_slices = slices;
+    writeUtf8(f, JSON.stringify(state, null, 2) + '\n');
+  };
+
+  // Drifting fixture: a pre-existing validator warning (active_slices names a
+  // task absent from BACKLOG.md), no failure.
+  const drift = makeFixtureRoot('t976-drift', { backlog: ART_BACKLOG('merged'), taskStatus: ART_TASK_STATUS('artifact: done') });
+  setActiveSlices(drift, ['T-099']);
+  assert.strictEqual(runValidator(drift).status, 1, 'Test 7 setup FAIL: the drift fixture must make the validator exit 1');
+  const rDrift = runRescopeTask(drift, ['T-001', '--status', 'deferred']);
+  assert.strictEqual(rDrift.status, 0, `Test 7a FAIL: --rescope-task --status deferred on a drifting fixture must exit 0, got ${rDrift.status}\n${rDrift.stdout}\n${rDrift.stderr}`);
+  assert.ok(/T-001 rescoped: status/.test(rDrift.stdout), `Test 7a FAIL: expected the rescoped line, got:\n${rDrift.stdout}`);
+  assert.ok(/Validator: drifting \(exit 1\)/.test(rDrift.stdout), `Test 7a FAIL: the drifting line must still be printed, got:\n${rDrift.stdout}`);
+  const driftBacklog = readUtf8(path.join(drift, 'BACKLOG.md'));
+  assert.ok(driftBacklog.indexOf('### T-001 —') > driftBacklog.indexOf('## Deferred Tasks'), `Test 7a FAIL: T-001 must have moved under "## Deferred Tasks":\n${driftBacklog}`);
+  console.log('Test 7a passed: --rescope-task --status deferred on a drifting fixture exits 0, task moved, drifting line printed');
+
+  // Repair-required fixture: a merged task whose Evidence lacks the field.
+  const repair = makeFixtureRoot('t976-repair', { backlog: ART_BACKLOG('merged'), taskStatus: ART_TASK_STATUS('none yet') });
+  assert.strictEqual(runValidator(repair).status, 2, 'Test 7 setup FAIL: the repair fixture must make the validator exit 2');
+  const rRepair = runRescopeTask(repair, ['T-001', '--status', 'deferred']);
+  assert.strictEqual(rRepair.status, 2, `Test 7b FAIL: a write that leaves the validator at repair required must exit 2, got ${rRepair.status}\n${rRepair.stdout}\n${rRepair.stderr}`);
+  console.log('Test 7b passed: repair-required fixture exits 2');
+
+  // Refusal: merged-evidence refusal stays exit 1 with both files byte-identical.
+  const refuse = makeFixtureRoot('t976-refuse', { backlog: ART_BACKLOG('merged'), taskStatus: ART_TASK_STATUS('artifact: done') });
+  setActiveSlices(refuse, ['T-099']);
+  const beforeBacklog = readUtf8(path.join(refuse, 'BACKLOG.md'));
+  const beforeTaskStatus = readUtf8(path.join(refuse, 'TASK_STATUS.md'));
+  const rRefuse = runRescopeTask(refuse, ['T-001', '--status', 'merged']);
+  assert.strictEqual(rRefuse.status, 1, `Test 7c FAIL: the merged-evidence refusal must exit 1, got ${rRefuse.status}\n${rRefuse.stdout}\n${rRefuse.stderr}`);
+  assert.strictEqual(readUtf8(path.join(refuse, 'BACKLOG.md')), beforeBacklog, 'Test 7c FAIL: BACKLOG.md changed on a refusal');
+  assert.strictEqual(readUtf8(path.join(refuse, 'TASK_STATUS.md')), beforeTaskStatus, 'Test 7c FAIL: TASK_STATUS.md changed on a refusal');
+  console.log('Test 7c passed: merged-evidence refusal exits 1 with BACKLOG.md and TASK_STATUS.md byte-identical');
+
+  // Helper unit contract (the shared mapping).
+  const { exitCodeAfterWrite } = require('./mavp-operator-lib.js');
+  assert.deepStrictEqual([0, 1, 2, 3, null, undefined].map(exitCodeAfterWrite), [0, 0, 2, 2, 2, 2], 'Test 7d FAIL: exitCodeAfterWrite must map 0,1 -> 0 and every other result -> 2');
+  console.log('Test 7d passed: exitCodeAfterWrite maps 0/1 to 0 and everything else to 2');
+}
+
 console.log('All test-rescope-task.js assertions passed.');

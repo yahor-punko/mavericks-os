@@ -49,8 +49,10 @@
  *     Supply the field with --set-status <T> <status> --commit <hash>.
  *
  * The validator runs exactly once, at the end, after both files are written.
- * Its exit code is forwarded as this script's exit code
- * (0 = healthy, 1 = drifting, 2 = repair required).
+ * Exit code (T-976, exitCodeAfterWrite() in mavp-operator-lib.js): after the
+ * write the command exits 0 when the validator reports healthy or drifting (the
+ * drifting report is still printed) and 2 when it reports repair required;
+ * exit 1 is only a refusal or usage error, with nothing written.
  */
 
 'use strict';
@@ -79,6 +81,7 @@ const {
   handleHelpFlag,
   findMergedEvidenceOffender,
   formatMergedEvidenceRefusal,
+  exitCodeAfterWrite,
 } = require('./mavp-operator-lib.js');
 
 const RESET = '\x1b[0m';
@@ -583,7 +586,7 @@ function main() {
   );
 
   const validatorExitCode = runValidatorOnce();
-  process.exitCode = validatorExitCode;
+  process.exitCode = exitCodeAfterWrite(validatorExitCode);
 }
 
 main();

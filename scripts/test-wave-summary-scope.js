@@ -682,7 +682,8 @@ function driveInteractive(dir, steps, timeoutMs = 10000) {
       [CLOSE_SESSION_PATH, '--interactive'],
       {
         cwd: dir,
-        env: { ...process.env, MAVERICKS_PROJECT_ROOT: dir, MAVERICKS_SCRIPTS: SCRIPTS_DIR },
+        // T-989: the push prompt is refused over a pipe without the test-only override; this run answers it.
+        env: { ...process.env, MAVERICKS_PROJECT_ROOT: dir, MAVERICKS_SCRIPTS: SCRIPTS_DIR, MAVERICKS_TEST_ALLOW_PIPED_TERMINAL: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
       }
     );

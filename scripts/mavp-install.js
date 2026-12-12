@@ -523,8 +523,9 @@ if [[ "\${1-}" == "--help" || "$WANT_HELP" == "1" ]]; then
   echo "  --handoff        Write HANDOFF.md context file for cross-session continuity"
   echo "  --close-session  Run end-of-session ritual (sweep merged tasks, commit; never advances the wave)"
   echo "  --close-wave     Advance the wave (the ONLY wave-advance path): terminal = type the wave number; agent = --operator-confirmed \\"<operator's statement>\\""
-  echo "                       Usage: --close-wave [--interactive] [--operator-confirmed \\"statement\\"] [--next-goal \\"text\\"]"
+  echo "                       Usage: --close-wave [--interactive] [--operator-confirmed \\"statement\\"] [--carry-over [\\"statement\\"]] [--next-goal \\"text\\"]"
   echo "                       Run --close-session first: it sweeps merged tasks out of Active tasks; --close-wave refuses while any remain"
+  echo "                       --carry-over (opt-in) moves unfinished entries (planned, qa_passed, in-flight) into the next wave intact; agent path: --carry-over \\"<operator's statement>\\" required"
   echo "  --set-strategy-note  Set wave strategy context note (persists until --close-session)"
   echo "  --set-wave-goal  Set the wave goal (PROCESS_STATE.json wave_goal) non-interactively"
   echo "                       Usage: --set-wave-goal \\"text\\" (empty string clears; missing argument exits 1)"
@@ -566,6 +567,11 @@ if [[ "\${1-}" == "--help" || "$WANT_HELP" == "1" ]]; then
   echo "                   and auto-ack any --until recheck armed for that wave"
   echo "  --integrate      Cherry-pick a commit or range into the resolved project root,"
   echo "                   pinned to that root regardless of the caller's cwd; writes no state"
+  echo "                   Usage: --integrate <commit|base..tip>... | --branch <name> [--task T-NNN]"
+  echo "                   Several specs land in order; --branch lands every commit in HEAD..<name>;"
+  echo "                   base..tip excludes base (use first^..tip); refuses before any pick on a"
+  echo "                   leading dash, a branch >1 ahead given positionally, a foreign range left"
+  echo "                   endpoint, a differing index, or (with --branch) a dirty source worktree"
   echo "  --arm-recheck    Register a time-based recheck entry in PROCESS_STATE.json"
   echo "  --ack-recheck    Acknowledge (or --rearm, optionally --due YYYY-MM-DD) a recheck entry"
   echo "  --worktree-report  Classify agent git worktrees (dirty/unintegrated/clean-and-integrated);"
@@ -1311,10 +1317,43 @@ function emitDeployCiFragment(targetDir) {
 // escape hatch (for a bare-primary layout where every checkout is linked).
 // HOOK_NAMES is required from the lib above (T-799).
 
+// T-971: hooks whose destination is never overwritten when it holds a file that is
+// not the framework's. A framework hook is recognised by this marker line, which the
+// shipped file carries on its second line.
+const FOREIGN_SAFE_HOOKS = Object.freeze(['prepare-commit-msg']);
+const MANAGED_HOOK_MARKER_PREFIX = '# mavp-managed-hook: ';
+
+/**
+ * True when hookDst exists and is not a framework-managed hook file: a symlink,
+ * a non-regular file, a regular file without its managed-hook marker line, or a
+ * regular file that cannot be read. An absent destination is not foreign.
+ */
+function isForeignHookFile(hookDst) {
+  let st;
+  try {
+    st = fs.lstatSync(hookDst);
+  } catch {
+    return false;
+  }
+  if (!st.isFile()) return true;
+  const marker = MANAGED_HOOK_MARKER_PREFIX + path.basename(hookDst);
+  // T-986: a file this process cannot read cannot be shown to carry the marker, so it is foreign.
+  try {
+    return !fs.readFileSync(hookDst, 'utf8').split('\n', 10).some((l) => l.trim() === marker);
+  } catch {
+    return true;
+  }
+}
+
+/** The one-line notice printed when install or --update leaves a foreign hook file alone. */
+function foreignHookNotice(hookName) {
+  return `.claude/hooks/${hookName} exists and is not the framework's — left untouched; put your check in .claude/hooks/${hookName}.local, which the framework hook runs`;
+}
+
 /**
  * Copy each of HOOK_NAMES into .claude/hooks/ and configure git
  * core.hooksPath once. Returns a map of hookName -> 'installed' | 'updated'
- * | 'skipped' (skipped when that hook's source is not found in this
+ * | 'foreign' (T-971, a non-framework file of that name left untouched) | 'skipped' (skipped when that hook's source is not found in this
  * framework checkout — degrades per-hook, not all-or-nothing, so an older
  * framework source missing pre-push still installs pre-commit).
  *
@@ -1341,6 +1380,13 @@ function installHook(targetDir) {
     if (!fs.existsSync(hooksDir)) fs.mkdirSync(hooksDir, { recursive: true });
 
     const hookDst = path.join(hooksDir, hookName);
+    // T-971: a hook the framework added later (prepare-commit-msg) may meet an
+    // adopter's own file of that name; leave any file that is not the framework's
+    // byte-identical. pre-commit and pre-push keep their overwrite behaviour.
+    if (FOREIGN_SAFE_HOOKS.includes(hookName) && isForeignHookFile(hookDst)) {
+      results[hookName] = 'foreign';
+      continue;
+    }
     const existed = fs.existsSync(hookDst);
     fs.copyFileSync(hookSource, hookDst);
     fs.chmodSync(hookDst, 0o755);
@@ -1843,7 +1889,7 @@ async function main() {
       }
     }
 
-    // Re-sync .claude/hooks/ (pre-commit + pre-push, T-753)
+    // Re-sync .claude/hooks/ (pre-commit + pre-push, T-753; prepare-commit-msg, T-971)
     const hookResults = installHook(targetDir);
     for (const hookName of HOOK_NAMES) {
       const status = hookResults[hookName];
@@ -1853,6 +1899,8 @@ async function main() {
       } else if (status === 'installed') {
         console.log(`  ${GREEN}new${RESET}     .claude/hooks/${hookName}`);
         updatedCount++;
+      } else if (status === 'foreign') {
+        console.log(`  ${YELLOW}kept${RESET}    ${foreignHookNotice(hookName)}`);
       }
     }
 
@@ -2498,14 +2546,18 @@ async function main() {
     copyDirRecursive(srcDir, dstDir, '');
   }
 
-  // Install pre-commit + pre-push hooks into .claude/hooks/ and configure git (T-753)
+  // Install the hooks in HOOK_NAMES into .claude/hooks/ and configure git (T-753, T-971)
   const hookResults = installHook(targetDir);
   let anyHookInstalled = false;
   for (const hookName of HOOK_NAMES) {
     if (hookResults[hookName] === 'installed') {
-      const label = hookName === 'pre-push' ? 'pre-push hook — refuses pushes from a linked worktree' : 'pre-commit hook';
+      const label = hookName === 'pre-push' ? 'pre-push hook — refuses pushes from a linked worktree'
+        : hookName === 'prepare-commit-msg' ? 'prepare-commit-msg hook — refuses a raw pick of linked-worktree work'
+        : 'pre-commit hook';
       console.log(`  ${GREEN}✓${RESET} .claude/hooks/${hookName} ${DIM}(${label})${RESET}`);
       anyHookInstalled = true;
+    } else if (hookResults[hookName] === 'foreign') {
+      console.log(`  ${YELLOW}kept${RESET}    ${foreignHookNotice(hookName)}`);
     }
   }
   if (anyHookInstalled) {

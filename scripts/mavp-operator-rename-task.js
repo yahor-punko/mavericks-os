@@ -12,9 +12,10 @@
  * Example:
  *   ./scripts/mavp-operator --rename-task T-167 "Add --rename-task operator command for atomic title sync"
  *
- * Exits non-zero when T-NNN is not found in either artifact or the
- * validator finds failures.  The validator exit code is forwarded as
- * the process exit code (0 = healthy, 1 = drifting, 2 = repair required).
+ * Exits 1 (nothing written) when T-NNN is not found in either artifact.
+ * Exit code after the write (T-976, exitCodeAfterWrite() in
+ * mavp-operator-lib.js): 0 when the validator reports healthy or drifting (the
+ * drifting report is still printed), 2 when it reports repair required.
  */
 
 'use strict';
@@ -27,7 +28,7 @@ const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
 const VALIDATOR = path.join(__dirname, 'mavp-validator.js');
 
-const { renameTask, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag } = require('./mavp-operator-lib.js');
+const { renameTask, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag, exitCodeAfterWrite } = require('./mavp-operator-lib.js');
 
 const RESET = '\x1b[0m';
 const BOLD = '\x1b[1m';
@@ -129,7 +130,7 @@ function main() {
     }
   }
 
-  process.exitCode = validatorExitCode;
+  process.exitCode = exitCodeAfterWrite(validatorExitCode);
 }
 
 main();

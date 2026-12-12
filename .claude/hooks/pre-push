@@ -58,8 +58,22 @@
 # Escape hatch: MAVP_SKIP_SUITE_RECEIPT=1 skips this gate — for a push that
 # genuinely cannot wait for a suite run (e.g. pushing a CI fix while the
 # suite is red for an unrelated reason). Set it deliberately, per push.
+#
+# Push journal (T-972): in the canonical repository only, the checker appends
+# one JSON line per pushed ref to .mavp/push-journal.jsonl (untracked) carrying
+# the outcome (passed | refused | skipped) and the gate line this hook printed,
+# so the verdict survives the terminal. Git's ref lines on this hook's stdin
+# are read once up front and handed to the checker. Journalling is best-effort:
+# a failed write never changes this hook's output or exit code.
 
 set -euo pipefail
+
+# Git's `<local ref> <local sha> <remote ref> <remote sha>` lines (T-972). Never
+# read from a terminal: a hand-run hook must not block waiting on the keyboard.
+PUSH_REFS=""
+if [[ ! -t 0 ]]; then
+  PUSH_REFS="$(cat || true)"
+fi
 
 worktree_refusal() {
   if [[ -n "${MAVP_ALLOW_WORKTREE_PUSH:-}" ]]; then
@@ -97,9 +111,24 @@ worktree_refusal() {
   return 0
 }
 
+# Records the escape-hatch outcome (T-972). Silent and best-effort: no output,
+# never a non-zero return. The checker itself decides canonical-or-not.
+journal_skipped() {
+  local top checker
+  top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ -n "$top" ]] || return 0
+  checker="$top/scripts/mavp-suite-receipt.js"
+  [[ -f "$checker" ]] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  node "$checker" --journal-skipped "$1" <<<"$PUSH_REFS" >/dev/null 2>&1 || true
+  return 0
+}
+
 suite_receipt_gate() {
   if [[ -n "${MAVP_SKIP_SUITE_RECEIPT:-}" ]]; then
-    echo "pre-push: suite-receipt gate skipped (MAVP_SKIP_SUITE_RECEIPT is set)." >&2
+    local skip_line="pre-push: suite-receipt gate skipped (MAVP_SKIP_SUITE_RECEIPT is set)."
+    echo "$skip_line" >&2
+    journal_skipped "$skip_line"
     return 0
   fi
 
@@ -117,7 +146,7 @@ suite_receipt_gate() {
     return 0
   fi
 
-  if ! node "$checker" --if-canonical; then
+  if ! node "$checker" --if-canonical --journal <<<"$PUSH_REFS"; then
     echo "" >&2
     echo "PUSH REFUSED: no current full-suite receipt for HEAD (see the line above)." >&2
     echo "Set MAVP_SKIP_SUITE_RECEIPT=1 to override for this push." >&2

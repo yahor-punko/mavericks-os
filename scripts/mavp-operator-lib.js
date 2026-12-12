@@ -1784,13 +1784,28 @@ function generateProcessStateMd(jsonPath, mdPath) {
  * stderr listing the line numbers and returns without modifying the file —
  * the caller should inspect and repair manually.
  *
+ * T-979: with `options.carryIds` (a non-empty array of task ids) the named
+ * task blocks are first lifted out of the Active Wave section and re-inserted,
+ * byte-for-byte and in their original document order, under the fresh
+ * `## Active Wave` heading; the rest of the section (every other block and any
+ * non-task sub-heading) stays with the archived heading. A block runs from its
+ * `### T-NNN` heading to the next `###` or `##` heading, the same boundary
+ * moveTaskBlockToSection() uses. When a carried id has no block in the section,
+ * or has two, nothing is written and `ok` is false. Without `carryIds` the
+ * function behaves exactly as before.
+ *
  * @param {string} backlogPath - Absolute path to BACKLOG.md
  * @param {number|string} waveNumber - The wave number that is being closed (e.g. 9)
- * @returns {{ ok: boolean, archived: boolean, warning: string|null }}
+ * @param {{ carryIds?: string[] }} [options]
+ * @returns {{ ok: boolean, archived: boolean, warning: string|null, carried?: string[] }}
  */
-function archiveActiveWaveInBacklog(backlogPath, waveNumber) {
+function archiveActiveWaveInBacklog(backlogPath, waveNumber, options) {
+  const carryIds = options && Array.isArray(options.carryIds) ? options.carryIds : [];
   const content = fs.readFileSync(backlogPath, 'utf8');
-  const lines = content.split(/\r?\n/);
+  const sourceLines = content.split(/\r?\n/);
+  let lines = sourceLines;
+  let carriedLines = [];
+  let carriedOrder = [];
 
   // Find all lines matching ## Active Wave (case-insensitive)
   const activeWaveLineNumbers = [];
@@ -1801,6 +1816,9 @@ function archiveActiveWaveInBacklog(backlogPath, waveNumber) {
   }
 
   if (activeWaveLineNumbers.length === 0) {
+    if (carryIds.length > 0) {
+      return { ok: false, archived: false, warning: 'No ## Active Wave heading found in BACKLOG.md — there is nothing to carry the unfinished tasks out of.' };
+    }
     return { ok: true, archived: false, warning: 'No ## Active Wave heading found in BACKLOG.md — nothing to archive.' };
   }
 
@@ -1810,6 +1828,15 @@ function archiveActiveWaveInBacklog(backlogPath, waveNumber) {
       'Repair required: manually archive older Active Wave sections before closing the current wave.\n' +
       'Rename each stale heading from `## Active Wave — Wave N` to `## Wave N — Archived`.';
     return { ok: false, archived: false, warning };
+  }
+
+  // T-979: lift the carried blocks out first; everything below then runs on the remainder.
+  if (carryIds.length > 0) {
+    const lifted = liftCarriedBlocks(sourceLines, activeWaveLineNumbers[0] - 1, carryIds);
+    if (!lifted.ok) return { ok: false, archived: false, warning: lifted.warning };
+    lines = lifted.remaining;
+    carriedLines = lifted.carriedLines;
+    carriedOrder = lifted.order;
   }
 
   // Exactly one Active Wave heading — rename it
@@ -1848,11 +1875,72 @@ function archiveActiveWaveInBacklog(backlogPath, waveNumber) {
     while (insertAt > 0 && updated[insertAt - 1].trim() === '') {
       insertAt--;
     }
-    updated.splice(insertAt, 0, '## Active Wave', '');
+    const fresh = ['## Active Wave', ''];
+    if (carriedLines.length > 0) {
+      fresh.push(...carriedLines);
+      // Keep the next heading off the last carried line when that line is text.
+      if (carriedLines[carriedLines.length - 1].trim() !== '') fresh.push('');
+      // The archived heading must not sit flush against whatever stayed below it.
+      if (archivedIdx + 1 < updated.length && updated[archivedIdx + 1].trim() !== '') {
+        updated.splice(archivedIdx + 1, 0, '');
+      }
+    }
+    updated.splice(insertAt, 0, ...fresh);
   }
 
   fs.writeFileSync(backlogPath, updated.join('\n'), 'utf8');
-  return { ok: true, archived: true, warning: null };
+  return carriedOrder.length > 0
+    ? { ok: true, archived: true, warning: null, carried: carriedOrder }
+    : { ok: true, archived: true, warning: null };
+}
+
+/**
+ * T-979: take the `### T-NNN` blocks named by `carryIds` out of the Active Wave
+ * section that starts at `activeIdx`. Pure — writes nothing. Returns the lines
+ * without those blocks, the lifted lines in document order, and the ids in that
+ * same order; or { ok: false, warning } when an id has no block (or two) in the
+ * section.
+ */
+function liftCarriedBlocks(lines, activeIdx, carryIds) {
+  let sectionEnd = lines.length;
+  for (let i = activeIdx + 1; i < lines.length; i++) {
+    if (/^##\s+/.test(lines[i])) { sectionEnd = i; break; }
+  }
+  const wanted = new Set(carryIds);
+  const ranges = [];
+  const seen = new Map();
+  for (let i = activeIdx + 1; i < sectionEnd; i++) {
+    const id = headingLeadingTaskId(lines[i]);
+    if (!id || !wanted.has(id)) continue;
+    let end = sectionEnd;
+    for (let j = i + 1; j < sectionEnd; j++) {
+      if (/^###\s+/.test(lines[j])) { end = j; break; }
+    }
+    seen.set(id, (seen.get(id) || 0) + 1);
+    ranges.push({ id, start: i, end });
+    i = end - 1;
+  }
+  for (const id of carryIds) {
+    const n = seen.get(id) || 0;
+    if (n !== 1) {
+      return {
+        ok: false,
+        warning: n === 0
+          ? `${id} has no block in BACKLOG.md's Active Wave section, so it cannot be carried over.`
+          : `${id} has ${n} blocks in BACKLOG.md's Active Wave section; repair the duplicate before carrying it over.`,
+      };
+    }
+  }
+  const remaining = [];
+  const carriedLines = [];
+  let cursor = 0;
+  for (const r of ranges) {
+    remaining.push(...lines.slice(cursor, r.start));
+    carriedLines.push(...lines.slice(r.start, r.end));
+    cursor = r.end;
+  }
+  remaining.push(...lines.slice(cursor));
+  return { ok: true, remaining, carriedLines, order: ranges.map((r) => r.id) };
 }
 
 // Terminal statuses considered "archivable" — same set used by
@@ -4426,6 +4514,9 @@ function findTaskBlockById(markdown, taskId) {
  * Read a single-line `- **Field:** value` bullet from a raw task block.
  * Returns null when the block is absent or the field is not present.
  * Placeholder values ("—" / "-") are also treated as absent.
+ * The gap after the key is horizontal whitespace only (T-974): an empty inline
+ * value reads as null whatever follows it (next field, sub-bullet, blank line,
+ * end of block) and never borrows text from a following line.
  *
  * @param {string|null} block
  * @param {string} fieldName
@@ -4434,7 +4525,7 @@ function findTaskBlockById(markdown, taskId) {
 function extractBlockField(block, fieldName) {
   if (!block) return null;
   const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const m = block.match(new RegExp(`^- \\*\\*${escaped}:\\*\\*\\s*(.+)$`, 'm'));
+  const m = block.match(new RegExp(`^- \\*\\*${escaped}:\\*\\*[ \\t]*(.+)$`, 'm'));
   if (!m) return null;
   const value = m[1].trim();
   if (!value || value === '—' || value === '-') return null;
@@ -4448,6 +4539,8 @@ function extractBlockField(block, fieldName) {
  * Inserts right after the heading line when the field does not yet exist.
  * Deliberately does NOT normalize placeholder values on write — a write over
  * `- **Evidence:** —` replaces the placeholder line, it does not skip it.
+ * The gap after the key is horizontal whitespace only (T-974): a write over an
+ * empty inline value rewrites only that field's own line.
  *
  * @param {string} block - Raw task block starting with `### T-NNN`
  * @param {string} fieldName - e.g. "Status", "Owner role"
@@ -4460,7 +4553,7 @@ function extractBlockField(block, fieldName) {
  */
 function setBlockField(block, fieldName, value, options) {
   const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const fieldRe = new RegExp(`^(- \\*\\*${escaped}:\\*\\*)\\s*.*$`, 'm');
+  const fieldRe = new RegExp(`^(- \\*\\*${escaped}:\\*\\*)[ \\t]*.*$`, 'm');
   if (fieldRe.test(block)) {
     // Function replacer: a value carrying `$&`, `$1` or `$'` must land verbatim.
     return block.replace(fieldRe, (_match, key) => `${key} ${value}`);
@@ -5264,7 +5357,7 @@ const MUST_READ_EXCLUDED_PREFIXES = Object.freeze([
  * `--update` removes them (installer-side guards apply), and they stay
  * installer-managed paths so a leftover copy is still classed as framework text.
  */
-const HOOK_NAMES = Object.freeze(['pre-commit', 'pre-push']);
+const HOOK_NAMES = Object.freeze(['pre-commit', 'pre-push', 'prepare-commit-msg']);
 const CLAUDE_DIRS = Object.freeze(['agents', 'skills', 'rules']);
 const LEGACY_PROJECT_SCRIPTS = Object.freeze([
   'mavp-operator-agent.js',
@@ -5840,45 +5933,94 @@ function resolveCommitHash(root, rawHash, branchName) {
 }
 
 /**
+ * T-975 — the ONE definition of what counts as a commit hash after the
+ * Evidence commit key: 7 to 40 lowercase hex characters (the match itself is
+ * case-insensitive, like the validator's), ending at a word boundary.
+ * `buildCommitEntryPattern()` assembles the validator's commit-entry reader
+ * from it (`extractCommitEntriesFromEvidence()` in mavp-validator.js imports
+ * it) and `mergeCommitEvidenceDetailed()` below builds its replace pattern
+ * from the same source string, so the writer can never disagree with the
+ * reader about which text is a declaration.
+ */
+const COMMIT_HASH_SOURCE = '[0-9a-f]{7,40}';
+
+/**
+ * Pattern for one commit declaration: the key, whitespace, a hash-shaped
+ * token (capture group 1) at a word boundary, then an optional parenthesized
+ * cross-repo annotation (capture group 2, T-489). Returns a fresh RegExp per
+ * call so a caller's `g` flag never shares lastIndex state with another.
+ *
+ * @param {string} [flags] - RegExp flags (the validator passes 'gi').
+ * @returns {RegExp}
+ */
+function buildCommitEntryPattern(flags) {
+  return new RegExp(`commit:\\s*(${COMMIT_HASH_SOURCE})\\b(?:\\s*\\(([^)]*)\\))?`, flags);
+}
+
+/**
  * T-446 — merge a resolved "commit: <hash> branch: <branch>" pair into an
  * existing Evidence field string without deleting prior text (e.g. QA notes).
- * If the evidence already contains a `commit: ... [branch: ...]` token, the
- * FIRST such token is replaced in place (no duplication); any later fragment
- * is left untouched. Otherwise the new pair is appended to the end of the
- * existing text, verbatim-preserving it.
  *
- * T-908 — the replacement is now reported: this returns the merged string
- * plus, when an existing fragment was rewritten to a DIFFERENT commit, the
- * replaced hash and the number of commit fragments the field held. A hash
- * that merely matches the new one in a longer or shorter form (one is a
- * prefix of the other, case-insensitive) is not a replacement and reports
- * `replaced: null`; so does the append path. `mergeCommitEvidence()` below
- * keeps its string-only contract for existing callers.
+ * T-975 — only a hash-shaped declaration (the key followed by a token that
+ * matches COMMIT_HASH_SOURCE, the grammar the validator's commit-entry reader
+ * uses) is replaced in place: the FIRST such declaration, plus the optional
+ * `branch:` token right after it, is rewritten and any later declaration is
+ * left untouched. The old branch token stops before trailing punctuation, and
+ * a hash's own trailing punctuation is outside the match, so `; QA ok` after
+ * either survives. When the text holds the key but no hash-shaped declaration
+ * (prose after the key, one non-hash word, a backticked hash, a placeholder
+ * such as `pending`) the existing text is kept verbatim, the new pair is
+ * appended, and `kept` reports it; an evidence field with no key at all is
+ * appended to silently.
+ *
+ * KNOWN BOUNDARY, NOT FIXED HERE: a prose word that is itself 7 to 40 hex
+ * characters directly after the key (for example `defaced1`) is still read as
+ * a hash and replaced — exactly as the validator reads it. The two stay in
+ * agreement; telling such a word from a hash is not possible from the text
+ * alone.
+ *
+ * T-908 — the replacement is reported: when an existing declaration was
+ * rewritten to a DIFFERENT commit, `replaced` carries the old hash and the
+ * number of hash-shaped declarations the field held. A hash that merely
+ * matches the new one in a longer or shorter form (one is a prefix of the
+ * other, case-insensitive) is not a replacement and reports `replaced: null`;
+ * so does the append path. `mergeCommitEvidence()` below keeps its
+ * string-only contract for existing callers.
  *
  * @param {string} existingEvidence - Current Evidence field text (may be empty or "—").
  * @param {string} hash - Resolved commit hash to write.
  * @param {string} branch - Branch name to write.
- * @returns {{evidence: string, replaced: ({oldHash: string, fragmentCount: number}|null)}}
+ * @returns {{evidence: string, replaced: ({oldHash: string, fragmentCount: number}|null), kept: ({text: string}|null)}}
  */
 function mergeCommitEvidenceDetailed(existingEvidence, hash, branch) {
   const replacement = `commit: ${hash} branch: ${branch}`;
   const trimmed = (existingEvidence || '').trim();
   const placeholder = trimmed === '—' || trimmed === '-' ? '' : trimmed;
-  const commitBranchRe = /commit:\s*(\S+)(?:\s+branch:\s*\S+)?/;
-  const first = commitBranchRe.exec(placeholder);
+  // Old branch token: everything up to the first space, minus trailing
+  // punctuation, so `branch: feature-x;` keeps its `;`.
+  const branchSource = '\\S*[^\\s.,;:!?)\\]\'"`]';
+  const declSource = `commit:\\s*(${COMMIT_HASH_SOURCE})\\b(?:\\s+branch:\\s*${branchSource})?`;
+  const declRe = new RegExp(declSource, 'i');
+  const first = declRe.exec(placeholder);
   if (first) {
     const oldToken = first[1];
-    const fragmentCount = (placeholder.match(/commit:\s*\S+(?:\s+branch:\s*\S+)?/g) || []).length;
+    const fragmentCount = (placeholder.match(new RegExp(declSource, 'gi')) || []).length;
     const oldLower = oldToken.toLowerCase();
     const newLower = String(hash).toLowerCase();
     const sameCommit = oldLower.startsWith(newLower) || newLower.startsWith(oldLower);
     return {
-      evidence: placeholder.replace(commitBranchRe, replacement),
+      evidence: placeholder.replace(declRe, () => replacement),
       replaced: sameCommit ? null : { oldHash: oldToken, fragmentCount },
+      kept: null,
     };
   }
-  if (!placeholder) return { evidence: replacement, replaced: null };
-  return { evidence: `${placeholder} ${replacement}`, replaced: null };
+  if (!placeholder) return { evidence: replacement, replaced: null, kept: null };
+  const keyedText = /\bcommit:\s*(\S+)/i.exec(placeholder);
+  return {
+    evidence: `${placeholder} ${replacement}`,
+    replaced: null,
+    kept: keyedText ? { text: keyedText[1] } : null,
+  };
 }
 
 function mergeCommitEvidence(existingEvidence, hash, branch) {
@@ -8049,9 +8191,27 @@ function renderSessionBrief(agentJson, opts) {
   return `${out.join('\n')}\n`;
 }
 
+/**
+ * T-976 — the one mapping from the post-write validator result to a mutating
+ * command's own process exit code. A command that has already written its
+ * artifacts exits 0 when the validator exits 0 (healthy) or 1 (drifting; the
+ * drifting report is still printed by the caller) and exits 2 when the
+ * validator exits 2 (repair required) or reports anything else (a crashed or
+ * signalled validator has no status and counts as repair required). Exit 1 is
+ * never produced here: it stays reserved for a refusal or usage error where
+ * nothing was written.
+ *
+ * @param {number|null|undefined} validatorExitCode - the validator's exit status
+ * @returns {0|2}
+ */
+function exitCodeAfterWrite(validatorExitCode) {
+  return validatorExitCode === 0 || validatorExitCode === 1 ? 0 : 2;
+}
+
 module.exports = {
   ROOT,
   handleHelpFlag,
+  exitCodeAfterWrite,
   renderSessionBrief,
   computeShipsIn,
   countIntakeUntriaged,
@@ -8206,6 +8366,8 @@ module.exports = {
   lookupTaskTitle,
   mergeCommitEvidence,
   mergeCommitEvidenceDetailed,
+  COMMIT_HASH_SOURCE,
+  buildCommitEntryPattern,
   MODULE_META_HEADINGS,
   moveActiveBlocksToParkedSection,
   moveParkedBlocksToActiveSection,

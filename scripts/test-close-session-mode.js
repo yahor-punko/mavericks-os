@@ -12,7 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync, spawn: spawnChildProcess } = require('node:child_process');
 
-const { resolveMode, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, formatVersionBumpPathsLine, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, CI_CHECK_COMMAND, CI_CHECK_REMINDER_SUFFIX } = require('./mavp-operator-close-session.js');
+const { resolveMode, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, formatVersionBumpPathsLine, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, CI_CHECK_COMMAND, CI_CHECK_REMINDER_SUFFIX, decidePushPrompt, PIPED_TERMINAL_OVERRIDE_ENV, PIPED_PUSH_ANSWER_LABEL, PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE, NON_INTERACTIVE_PUSH_IGNORED_MESSAGE } = require('./mavp-operator-close-session.js');
 
 // 1. --interactive flag always wins → 'interactive'
 assert.strictEqual(
@@ -192,9 +192,13 @@ function suiteReceiptLines(stdout) {
  */
 function runCloseSessionCliSequential(repoDir, fakeScriptsDir, argv, steps) {
   return new Promise((resolve, reject) => {
+    // T-989: these cases answer the push prompt over a pipe, which the guard
+    // refuses without the test-only override; the override is set here so they
+    // keep exercising what they were written for (the guard itself is pinned by
+    // the T-989 block at the end of main()).
     const child = spawnChildProcess(process.execPath, [CLOSE_SESSION_SCRIPT, ...argv], {
       cwd: repoDir,
-      env: { ...process.env, MAVERICKS_PROJECT_ROOT: repoDir, MAVERICKS_SCRIPTS: fakeScriptsDir },
+      env: { ...process.env, MAVERICKS_PROJECT_ROOT: repoDir, MAVERICKS_SCRIPTS: fakeScriptsDir, [PIPED_TERMINAL_OVERRIDE_ENV]: '1' },
     });
     let stdout = '';
     let stderr = '';
@@ -210,6 +214,60 @@ function runCloseSessionCliSequential(repoDir, fakeScriptsDir, argv, steps) {
       }
     }
     child.stdout.on('data', (d) => { stdout += d.toString(); maybeAdvance(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('exit', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    child.on('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+}
+
+// T-989: fixture with every task merged (no Active tasks) and a local bare
+// remote, the session's HEAD already pushed. Returns { dir, bareDir }.
+function makePushGuardFixture() {
+  const dir = makeFixtureRepo();
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mavp-t989-bare-'));
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main'], { cwd: bareDir });
+  execFileSync('git', ['remote', 'add', 'origin', bareDir], { cwd: dir });
+  execFileSync('git', ['push', '-q', '-u', 'origin', 'main'], { cwd: dir });
+  return { dir, bareDir };
+}
+
+function refOf(gitDir, ref) {
+  return execFileSync('git', ['--git-dir', gitDir, 'rev-parse', ref], { encoding: 'utf8' }).trim();
+}
+
+function stripAnsi(text) {
+  return text.replace(/\u001b\[[0-9;]*m/g, '');
+}
+
+/**
+ * T-989: spawn --close-session --interactive with stdin as a pipe (not a
+ * terminal) and write answers with real delays, the way a piped caller does.
+ * The first answer goes in once "Next action [" shows; each later one goes in
+ * `gapMs` after the previous write, whether or not another prompt has appeared
+ * — a push prompt that is never shown must not be what stops the answer from
+ * arriving. `extraEnv` carries the override; it is absent for the guard cases.
+ */
+function runCloseSessionPiped(repoDir, fakeScriptsDir, answers, extraEnv, gapMs = 1200) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, MAVERICKS_PROJECT_ROOT: repoDir, MAVERICKS_SCRIPTS: fakeScriptsDir };
+    delete env[PIPED_TERMINAL_OVERRIDE_ENV];
+    Object.assign(env, extraEnv || {});
+    const child = spawnChildProcess(process.execPath, [CLOSE_SESSION_SCRIPT, '--interactive'], { cwd: repoDir, env });
+    let stdout = '';
+    let stderr = '';
+    let next = 0;
+    let started = false;
+    const writeNext = () => {
+      if (next >= answers.length || child.stdin.destroyed) return;
+      child.stdin.write(answers[next++] + '\n');
+      if (next < answers.length) setTimeout(writeNext, gapMs);
+    };
+    child.stdin.on('error', () => { /* the child may already have exited */ });
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`runCloseSessionPiped timed out. stdout so far:\n${stdout}`)); }, 20000);
+    child.stdout.on('data', (d) => {
+      stdout += d.toString();
+      if (!started && stdout.includes('Next action [')) { started = true; setTimeout(writeNext, 300); }
+    });
     child.stderr.on('data', (d) => { stderr += d.toString(); });
     child.on('exit', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
     child.on('error', (err) => { clearTimeout(timer); reject(err); });
@@ -2182,6 +2240,184 @@ function writeFixtureReceiptAtHead(dir) {
 }
 
 console.log('All T-763 assertions passed.');
+
+// ---------------------------------------------------------------------------
+// T-989 — the --close-session push prompt needs a real terminal.
+// ---------------------------------------------------------------------------
+
+// (1) The decision is one pure function, pinned by direct cases. The terminal
+// case cannot be produced here (the suite has no pseudo-terminal), so it is
+// pinned only through this function.
+{
+  const term = decidePushPrompt({ isTTY: true });
+  assert.deepStrictEqual(term, { prompt: true, label: null, overrideInEffect: false, message: null },
+    'T-989 case 1a FAIL: a terminal gives the unlabelled prompt');
+  const termWithOverride = decidePushPrompt({ isTTY: true, override: '1' });
+  assert.strictEqual(termWithOverride.prompt, true, 'T-989 case 1a FAIL: terminal + override still prompts');
+  assert.strictEqual(termWithOverride.label, null, 'T-989 case 1a FAIL: a terminal answer is never labelled piped');
+  assert.strictEqual(termWithOverride.overrideInEffect, false, 'T-989 case 1a FAIL: override is not "in effect" at a terminal');
+
+  for (const isTTY of [false, undefined]) {
+    for (const override of [undefined, '', '0', 'true', 'yes', ' 1']) {
+      const d = decidePushPrompt({ isTTY, override });
+      assert.strictEqual(d.prompt, false, `T-989 case 1b FAIL: isTTY=${isTTY} override=${JSON.stringify(override)} must not prompt`);
+      assert.strictEqual(d.label, null, 'T-989 case 1b FAIL: no label without a prompt');
+      assert.strictEqual(d.message, PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE, 'T-989 case 1b FAIL: the review-then-push-yourself message');
+    }
+  }
+  assert.ok(PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE.includes('review the results above, then run `git push` yourself.'),
+    'T-989 case 1b FAIL: the message must carry the same review-then-push-yourself sentence the non-interactive path prints');
+  assert.deepStrictEqual(decidePushPrompt(), { prompt: false, label: null, overrideInEffect: false, message: PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE },
+    'T-989 case 1b FAIL: no argument at all is "not a terminal, no override"');
+
+  const piped = decidePushPrompt({ isTTY: false, override: '1' });
+  assert.strictEqual(piped.prompt, true, 'T-989 case 1c FAIL: override gives the prompt');
+  assert.strictEqual(piped.label, PIPED_PUSH_ANSWER_LABEL, 'T-989 case 1c FAIL: the answer is labelled');
+  assert.strictEqual(piped.overrideInEffect, true, 'T-989 case 1c FAIL: override in effect');
+  assert.ok(/piped input under test override/.test(piped.label), 'T-989 case 1c FAIL: label wording');
+  console.log('T-989 case 1 passed: decidePushPrompt() — terminal prompts; piped without override does not; piped with override prompts with a labelled outcome');
+}
+
+// (2) Guard: piped stdin, no override, a delayed "y" -> no prompt, message,
+// remote's main unchanged, session commit still made.
+{
+  const { dir, bareDir } = makePushGuardFixture();
+  const fake = makeFakeValidatorDir(0);
+  const remoteBefore = refOf(bareDir, 'main');
+  const commitsBefore = headCommitCount(dir);
+  const result = await runCloseSessionPiped(dir, fake, ['', 'y', ''], {});
+  const remoteAfter = refOf(bareDir, 'main');
+  const out = stripAnsi(result.stdout);
+
+  assert.ok(!out.includes('Run git push?'), `T-989 case 2 FAIL: no push prompt may be printed, got:\n${out}`);
+  assert.ok(out.includes('review the results above, then run `git push` yourself.'), `T-989 case 2 FAIL: expected the review-then-push-yourself message, got:\n${out}`);
+  assert.ok(!/✓ Pushed/.test(out), `T-989 case 2 FAIL: nothing may be pushed, got:\n${out}`);
+  assert.strictEqual(remoteAfter, remoteBefore, `T-989 case 2 FAIL: remote main moved ${remoteBefore} -> ${remoteAfter}`);
+  assert.strictEqual(headCommitCount(dir), commitsBefore + 1, 'T-989 case 2 FAIL: the session commit must still be made');
+  assert.notStrictEqual(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), remoteAfter, 'T-989 case 2 FAIL: the session commit must be local only');
+  console.log(`T-989 case 2 passed: piped stdin, no override — no prompt, message printed, remote main before=${remoteBefore} after=${remoteAfter}, session commit made`);
+  cleanup(dir, bareDir, fake);
+}
+
+// (4a) Override + delayed "y": prompt shown, push happens, success line is
+// labelled, no plain Pushed line, one override notice.
+{
+  const { dir, bareDir } = makePushGuardFixture();
+  const fake = makeFakeValidatorDir(0);
+  const remoteBefore = refOf(bareDir, 'main');
+  const result = await runCloseSessionPiped(dir, fake, ['', 'y'], { [PIPED_TERMINAL_OVERRIDE_ENV]: '1' });
+  const remoteAfter = refOf(bareDir, 'main');
+  const lines = stripAnsi(result.stdout).split('\n');
+
+  assert.ok(lines.some((l) => l.includes('Run git push? [Y/n]:')), `T-989 case 4a FAIL: expected the prompt, got:\n${result.stdout}`);
+  assert.notStrictEqual(remoteAfter, remoteBefore, 'T-989 case 4a FAIL: a delayed y must push under the override');
+  assert.strictEqual(remoteAfter, execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), 'T-989 case 4a FAIL: remote main must equal the session commit');
+  const success = lines.filter((l) => l.includes('Pushed'));
+  assert.strictEqual(success.length, 1, `T-989 case 4a FAIL: expected exactly one success line, got ${JSON.stringify(success)}`);
+  assert.ok(success[0].includes('answer was piped input under test override'), `T-989 case 4a FAIL: success line must say the answer was piped input under the test override, got: ${success[0]}`);
+  assert.ok(!lines.some((l) => l.trim() === '✓ Pushed'), 'T-989 case 4a FAIL: a plain Pushed line must not appear');
+  const notices = lines.filter((l) => l.includes(PIPED_TERMINAL_OVERRIDE_ENV));
+  assert.strictEqual(notices.length, 1, `T-989 case 4a FAIL: exactly one line must say the override is in effect, got ${notices.length}`);
+  console.log(`T-989 case 4a passed: override + y — prompt shown, remote main ${remoteBefore} -> ${remoteAfter}, success line "${success[0].trim()}"`);
+  cleanup(dir, bareDir, fake);
+}
+
+// (4b) Override + delayed "n": prompt shown, nothing pushed.
+{
+  const { dir, bareDir } = makePushGuardFixture();
+  const fake = makeFakeValidatorDir(0);
+  const remoteBefore = refOf(bareDir, 'main');
+  const result = await runCloseSessionPiped(dir, fake, ['', 'n'], { [PIPED_TERMINAL_OVERRIDE_ENV]: '1' });
+  const remoteAfter = refOf(bareDir, 'main');
+  const out = stripAnsi(result.stdout);
+  assert.ok(out.includes('Run git push? [Y/n]:'), `T-989 case 4b FAIL: expected the prompt, got:\n${out}`);
+  assert.strictEqual(remoteAfter, remoteBefore, `T-989 case 4b FAIL: n must not push (${remoteBefore} -> ${remoteAfter})`);
+  assert.ok(out.includes('Push skipped'), `T-989 case 4b FAIL: expected the skip line, got:\n${out}`);
+  assert.ok(!/✓ Pushed/.test(out), 'T-989 case 4b FAIL: no Pushed line on n');
+  console.log(`T-989 case 4b passed: override + n — remote main unchanged (${remoteAfter})`);
+  cleanup(dir, bareDir, fake);
+}
+
+console.log('All T-989 assertions passed.');
+
+// ---------------------------------------------------------------------------
+// T-990 — the non-interactive path never pushes: --push stays accepted, is
+// ignored with one message, under every declared permission mode and with none.
+// ---------------------------------------------------------------------------
+
+function writeFixtureMode(dir, mode) {
+  if (mode === undefined) return;
+  fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), JSON.stringify({ permissions: { defaultMode: mode } }));
+}
+
+// (1) Each declared mode and none: remote main before == after, the message
+// prints, the session commit is still made, the exit code equals the same run
+// without the flag.
+{
+  for (const mode of [undefined, 'default', 'acceptEdits', 'dontAsk', 'bypassPermissions']) {
+    const label = `T-990 case 1 (${mode === undefined ? 'no mode declared' : mode})`;
+    const fake = makeFakeValidatorDir(0);
+
+    const flagged = makePushGuardFixture();
+    writeFixtureMode(flagged.dir, mode);
+    const before = refOf(flagged.bareDir, 'main');
+    const commitsBefore = headCommitCount(flagged.dir);
+    const withFlag = runCloseSessionCli(flagged.dir, fake, ['--non-interactive', '--push']);
+    const after = refOf(flagged.bareDir, 'main');
+    const out = stripAnsi(withFlag.stdout);
+
+    const plain = makePushGuardFixture();
+    writeFixtureMode(plain.dir, mode);
+    const withoutFlag = runCloseSessionCli(plain.dir, fake, ['--non-interactive']);
+
+    assert.strictEqual(after, before, `${label} FAIL: remote main moved ${before} -> ${after}`);
+    assert.ok(out.includes(NON_INTERACTIVE_PUSH_IGNORED_MESSAGE), `${label} FAIL: expected the ignored-flag message, got:\n${out}`);
+    assert.ok(out.includes('--push is ignored') && out.includes('run `git push` yourself') && out.includes('results table'),
+      `${label} FAIL: the message must say the flag is ignored and that the operator runs git push after reviewing the results table`);
+    assert.ok(!/bypassPermissions|acceptEdits|dontAsk|permission mode/i.test(NON_INTERACTIVE_PUSH_IGNORED_MESSAGE), `${label} FAIL: the message must not name a permission mode`);
+    assert.ok(!/Pushed/.test(out) && !out.includes('push suppressed under'), `${label} FAIL: no Pushed line and no per-mode suppression line, got:\n${out}`);
+    assert.strictEqual(headCommitCount(flagged.dir), commitsBefore + 1, `${label} FAIL: the session commit must still be made`);
+    assert.notStrictEqual(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: flagged.dir, encoding: 'utf8' }).trim(), after, `${label} FAIL: the session commit must be local only`);
+    assert.strictEqual(withFlag.status, withoutFlag.status, `${label} FAIL: exit ${withFlag.status} with the flag vs ${withoutFlag.status} without`);
+    console.log(`${label} passed: remote main before=${before} after=${after}, message printed, session commit made, exit ${withFlag.status} == ${withoutFlag.status} without the flag`);
+    cleanup(flagged.dir, flagged.bareDir, plain.dir, plain.bareDir, fake);
+  }
+}
+
+// (2) Without --push the existing reminder prints, unchanged, and the
+// ignored-flag message does not.
+{
+  const { dir, bareDir } = makePushGuardFixture();
+  const fake = makeFakeValidatorDir(0);
+  const before = refOf(bareDir, 'main');
+  const result = runCloseSessionCli(dir, fake, ['--non-interactive']);
+  const out = stripAnsi(result.stdout);
+  assert.ok(out.includes('All tasks merged — run `git push` to publish this session'), `T-990 case 2 FAIL: expected the existing reminder, got:\n${out}`);
+  assert.ok(!out.includes('--push is ignored'), 'T-990 case 2 FAIL: without the flag there is nothing to ignore');
+  assert.ok(!/✓ Pushed/.test(out), 'T-990 case 2 FAIL: no Pushed line');
+  assert.strictEqual(refOf(bareDir, 'main'), before, 'T-990 case 2 FAIL: remote main must not move');
+  console.log('T-990 case 2 passed: the non-interactive run without --push prints its existing reminder unchanged');
+  cleanup(dir, bareDir, fake);
+}
+
+// (3) Structural: the non-interactive function can reach neither the push
+// call, the Pushed line, nor a permission-mode lookup.
+{
+  const src = fs.readFileSync(CLOSE_SESSION_SCRIPT, 'utf8');
+  const startIdx = src.indexOf('async function runNonInteractive(');
+  const endIdx = src.indexOf('async function runInteractive(');
+  assert.ok(startIdx !== -1 && endIdx > startIdx, 'T-990 case 3 FAIL: could not locate runNonInteractive()..runInteractive()');
+  const body = src.slice(startIdx, endIdx);
+  for (const needle of ['tryGitPush', 'Pushed', 'resolvePermissionMode', 'readPermissionMode', 'readPersistedPermissionMode', 'bypassPermissions', "'push'"]) {
+    assert.ok(!body.includes(needle), `T-990 case 3 FAIL: the non-interactive path must not contain "${needle}"`);
+  }
+  assert.ok(!/exec(File)?(Sync)?\([^)]*push/.test(body), 'T-990 case 3 FAIL: no exec call naming push may appear on the non-interactive path');
+  assert.ok(body.includes('NON_INTERACTIVE_PUSH_IGNORED_MESSAGE'), 'T-990 case 3 FAIL: the ignored-flag message must be printed from this path');
+  console.log('T-990 case 3 passed: runNonInteractive() holds no push call, no Pushed line and no permission-mode lookup');
+}
+
+console.log('All T-990 assertions passed.');
 
 }
 

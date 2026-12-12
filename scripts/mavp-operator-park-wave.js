@@ -39,9 +39,11 @@
  * N defaults to the current wave (PROCESS_STATE.json's `wave` field) when
  * omitted from --park-wave. --unpark-wave always requires an explicit N.
  *
- * The validator runs exactly once, at the end of each command. Its exit
- * code is forwarded as this script's exit code (0 = healthy, 1 = drifting,
- * 2 = repair required).
+ * The validator runs exactly once, at the end of each command. Exit code
+ * after the write (T-976, exitCodeAfterWrite() in mavp-operator-lib.js): 0
+ * when it reports healthy or drifting (the drifting report is still printed),
+ * 2 when it reports repair required; exit 1 is only a refusal or usage error,
+ * with nothing written.
  */
 
 'use strict';
@@ -62,6 +64,7 @@ const {
   todayIso,
   validateUntil,
   handleHelpFlag,
+  exitCodeAfterWrite,
 } = require('./mavp-operator-lib.js');
 
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
@@ -368,7 +371,7 @@ function main() {
       console.log(`${DIM}rechecks: armed ${result.recheck.id} for Wave ${resolvedWave} (due ${result.recheck.entry.due}) — --unpark-wave ${resolvedWave} auto-acks it${RESET}`);
     }
 
-    process.exitCode = runValidatorOnce();
+    process.exitCode = exitCodeAfterWrite(runValidatorOnce());
     return;
   }
 
@@ -398,7 +401,7 @@ function main() {
       console.log(`acked ${rcId} (parked-wave reminder)`);
     }
 
-    process.exitCode = runValidatorOnce();
+    process.exitCode = exitCodeAfterWrite(runValidatorOnce());
     return;
   }
 

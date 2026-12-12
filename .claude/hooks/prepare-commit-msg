@@ -1,0 +1,155 @@
+#!/bin/sh
+# mavp-managed-hook: prepare-commit-msg
+#
+# Mavericks prepare-commit-msg hook — refuses a raw `git cherry-pick` of work
+# that lives in a linked worktree, when the pick carries no origin record.
+#
+# The rule is declared in CLAUDE.md, convention "Worktree integration":
+# developer work from a harness worktree is integrated by the agent's commit
+# through `./scripts/mavp-operator --integrate`, which always picks with -x so
+# the landed commit names its source. A raw pick without -x lands the work with
+# no trace of where it came from.
+#
+# The hook refuses ONLY when every one of these holds:
+#   1. this is the primary checkout (git-dir and common-dir are the same place);
+#   2. a pick is in progress (the pick-head file exists);
+#   3. no rebase is in progress (a rebase replay also sets the pick-head file);
+#   4. the commit being picked is contained in the HEAD of a linked worktree,
+#      and no branch outside the linked worktrees, no remote-tracking branch
+#      and no tag contains it (a commit also held by an ordinary ref is not
+#      work that lives only in a worktree);
+#   5. the message has no whole-line origin record ("(cherry picked from commit
+#      <hash>)", which `git cherry-pick -x` appends).
+# Anything else — a plain commit, a revert, a merge, a rebase, a pick of a
+# commit no linked worktree holds, a pick made inside a linked worktree — exits
+# 0 untouched. With no pick in progress the hook runs only shell and git
+# plumbing, and the ref enumeration of (4) runs only after a linked worktree
+# that contains the commit has been found.
+#
+# External git behaviours this hook relies on, OBSERVED (git 2.54.0), not
+# guaranteed by git's documentation, so re-check them on a git upgrade:
+#   - the prepare-commit-msg hook runs for the commits a sequencer pick makes,
+#     single and multi-commit, clean or after a conflict is resolved;
+#   - at that moment the pick-head file exists and names the commit being
+#     picked;
+#   - a rebase replay sets the pick-head file too, alongside its own state
+#     directory (rebase-merge or rebase-apply), which is how this hook tells
+#     the two apart and stands down for a rebase;
+#   - a no-commit pick (`git cherry-pick -n`) followed by `git commit` carries
+#     no pick-head file, so that sequence is not seen. This is a stated residual
+#     gap, not a covered case;
+#   - linked worktree paths are ASSUMED to contain no newline: the list form
+#     `git worktree list --porcelain` prints a path raw and does not quote it,
+#     so a crafted path holding a newline can add or hide an entry in what this
+#     hook reads. This is a stated assumption; the hook does not parse around it.
+#
+# A refusal exits non-zero: git stops the pick with HEAD unmoved and the pick
+# left in progress. `git cherry-pick --abort` clears it; re-picking with -x
+# passes.
+#
+# Adopter extension point: an executable .claude/hooks/prepare-commit-msg.local
+# next to this file is run with the same arguments after this check passes, and
+# its non-zero exit is this hook's exit. Install and --update never write it.
+# This file is framework-managed: the installer overwrites it on --update only
+# while it still carries the managed-hook marker on its second line, and leaves
+# any other file of this name untouched.
+
+# Resolve a path to its physical form so two spellings of one directory compare equal.
+physical() {
+  (cd "$1" 2>/dev/null && pwd -P)
+}
+
+run_local() {
+  hook_dir=$(dirname "$0")
+  if [ -f "$hook_dir/prepare-commit-msg.local" ]; then
+    if [ -x "$hook_dir/prepare-commit-msg.local" ]; then
+      "$hook_dir/prepare-commit-msg.local" "$@"
+      exit $?
+    fi
+    echo "WARNING: $hook_dir/prepare-commit-msg.local exists but is not executable — skipped. Run: chmod +x $hook_dir/prepare-commit-msg.local" >&2
+  fi
+  exit 0
+}
+
+# (2) No pick in progress: nothing to check.
+pick_head_file=$(git rev-parse --git-path CHERRY_PICK_HEAD 2>/dev/null) || run_local "$@"
+[ -f "$pick_head_file" ] || run_local "$@"
+
+# (3) A rebase replay sets the pick-head file too: stand down.
+for state in rebase-merge rebase-apply; do
+  state_path=$(git rev-parse --git-path "$state" 2>/dev/null) || continue
+  [ -d "$state_path" ] && run_local "$@"
+done
+
+# (1) Primary checkout only: a pick made inside a linked worktree is fine.
+git_dir=$(physical "$(git rev-parse --git-dir 2>/dev/null)")
+common_dir=$(physical "$(git rev-parse --git-common-dir 2>/dev/null)")
+if [ -z "$git_dir" ] || [ "$git_dir" != "$common_dir" ]; then
+  run_local "$@"
+fi
+
+# (5) An origin record already present (a -x pick): pass.
+if [ -n "$1" ] && grep -Eq '^\(cherry picked from commit [0-9a-f]{40,}\)$' "$1" 2>/dev/null; then
+  run_local "$@"
+fi
+
+# (4) Is the commit being picked contained in the HEAD of a linked worktree?
+picked=$(git rev-parse -q --verify CHERRY_PICK_HEAD 2>/dev/null) || run_local "$@"
+nl='
+'
+candidate=0
+first_block=1
+skip_block=0
+wt_head=""
+linked_branches="$nl"
+check_block() {
+  if [ "$skip_block" -eq 0 ] && [ -n "$wt_head" ]; then
+    if git merge-base --is-ancestor "$picked" "$wt_head" 2>/dev/null; then
+      candidate=1
+    fi
+  fi
+}
+while IFS= read -r line; do
+  case "$line" in
+    worktree\ *)
+      check_block
+      wt_head=""
+      skip_block=0
+      if [ "$first_block" -eq 1 ]; then
+        skip_block=1   # the first entry is the primary checkout itself
+        first_block=0
+      fi
+      ;;
+    HEAD\ *) wt_head=${line#HEAD } ;;
+    branch\ *)
+      # a branch checked out in a linked worktree is not an ordinary ref
+      [ "$skip_block" -eq 0 ] && linked_branches="$linked_branches${line#branch }$nl"
+      ;;
+    bare) skip_block=1 ;;
+  esac
+done <<EOF
+$(git worktree list --porcelain 2>/dev/null)
+EOF
+check_block
+
+# Only a commit some linked worktree holds needs the ref check. It is held ONLY
+# by linked worktrees when every branch, remote-tracking branch and tag that
+# contains it is a branch checked out in a linked worktree. An enumeration error
+# stands down like every other plumbing error above.
+if [ "$candidate" -eq 1 ]; then
+  refs=$(git for-each-ref --contains "$picked" --format='%(refname)' refs/heads refs/remotes refs/tags 2>/dev/null) || run_local "$@"
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    case "$linked_branches" in
+      *"$nl$ref$nl"*) ;;
+      *) run_local "$@" ;;   # an ordinary ref holds the commit too
+    esac
+  done <<EOF
+$refs
+EOF
+  echo "PICK REFUSED: commit $picked is held only by a linked worktree (no branch outside the linked worktrees, no remote-tracking branch and no tag contains it) and this pick has no origin record. Run: git cherry-pick --abort, then integrate with: ./scripts/mavp-operator --integrate <commit> (it picks with -x), or re-pick with git cherry-pick -x." >&2
+  echo "Why: a raw pick lands linked-worktree work with no record of its source. See CLAUDE.md, convention \"Worktree integration\"." >&2
+  exit 1
+fi
+
+run_local "$@"

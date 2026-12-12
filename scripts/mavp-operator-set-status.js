@@ -19,14 +19,22 @@
  *   ./scripts/mavp-operator --set-status T-098 merged --commit abc1234 --branch develop
  *
  * Task IDs not found in either artifact produce a warning but do not cause
- * failure.  The validator exit code is returned as the process exit code
- * (0 = healthy, 1 = drifting, 2 = repair required).
+ * failure.
+ *
+ * Exit code (T-976, exitCodeAfterWrite() in mavp-operator-lib.js): once the
+ * write has happened the command exits 0 when the validator reports healthy or
+ * drifting (the drifting report is still printed) and exits 2 when the
+ * validator reports repair required. Exit 1 is only a refusal or usage error,
+ * with nothing written.
  *
  * --commit <hash>   When present, merges "commit: <hash> branch: <branch>" into
  *                   the Evidence field of each updated task in TASK_STATUS.md —
  *                   other evidence text (e.g. QA notes) is preserved. The FIRST
- *                   existing commit fragment is replaced in place (a later one
- *                   is left alone); with none present the pair is appended.
+ *                   hash-shaped commit declaration (T-975: the key followed by
+ *                   7-40 hex characters, the validator's own grammar) is
+ *                   replaced in place (a later one is left alone); with none
+ *                   present the pair is appended, and when the key is followed
+ *                   by other text that text is kept and one line says so.
  *                   A replacement to a different commit prints one line naming
  *                   the task, the old and the new hash (and, when the field
  *                   holds several fragments, that only the first was rewritten).
@@ -115,6 +123,7 @@ const {
   findOpenTasksCitingId,
   findMergedEvidenceOffender,
   formatMergedEvidenceRefusal,
+  exitCodeAfterWrite,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
@@ -535,6 +544,7 @@ function main() {
   // T-908: one entry per task whose existing commit fragment was rewritten to a
   // different commit — surfaced in the summary below so the swap is never silent.
   const replacedCommits = [];
+  const keptCommitTexts = [];
 
   for (const taskId of normalisedIds) {
     const inBacklog = taskExistsInFile(backlog, taskId);
@@ -613,6 +623,11 @@ function main() {
         taskStatus = updateTaskEvidence(taskStatus, taskId, merge.evidence);
         if (merge.replaced) {
           replacedCommits.push({ taskId, ...merge.replaced });
+        }
+        // T-975: the key was followed by text that is not a hash-shaped token,
+        // so it was kept verbatim and the new pair appended — say so once.
+        if (merge.kept) {
+          keptCommitTexts.push(taskId);
         }
       }
       // --needs-fix-rounds (T-774): when supplied, write the EXPLICIT value
@@ -718,6 +733,11 @@ function main() {
         `${YELLOW}Evidence commit replaced: ${r.taskId} ${r.oldHash} replaced by ${commitHash}${multi}${RESET}`
       );
     }
+    for (const keptId of keptCommitTexts) {
+      console.log(
+        `${YELLOW}Evidence commit text kept: ${keptId} the existing commit text is not a commit hash, so it was kept and the new commit/branch pair was appended${RESET}`
+      );
+    }
     if (commitWarning) {
       console.warn(`${YELLOW}Warning: ${commitWarning}${RESET}`);
     }
@@ -773,7 +793,7 @@ function main() {
     }
   }
 
-  process.exitCode = validatorExitCode;
+  process.exitCode = exitCodeAfterWrite(validatorExitCode);
 }
 
 main();

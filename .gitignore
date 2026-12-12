@@ -50,6 +50,13 @@ HANDOFF.md
 # two reasons as the assembled-suite receipt above.
 .mavp/suite-receipt.json
 
+# Pre-push gate journal (T-972) — one JSON line per pushed ref recording the
+# gate's verdict line, written by scripts/mavp-suite-receipt.js from the
+# canonical repository's pre-push hook, read (never written) by --agent to name
+# pushes EXECUTION_LOG.md does not quote. Machine-local, append-only evidence:
+# untracked AND ignored so `git status --porcelain` stays clean.
+.mavp/push-journal.jsonl
+
 # Session-transcript archive (opt-in, --transcript-archive) — privacy-sensitive
 # full session content, local-disk only, never git-tracked
 .mavp/transcripts/

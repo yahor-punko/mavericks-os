@@ -53,7 +53,7 @@ try {
   const opts = { frameworkRoot: fw };
 
   test('the installer write-set constants are exported from the lib', () => {
-    assert.deepStrictEqual([...HOOK_NAMES], ['pre-commit', 'pre-push']);
+    assert.deepStrictEqual([...HOOK_NAMES], ['pre-commit', 'pre-push', 'prepare-commit-msg']);
     assert.deepStrictEqual([...CLAUDE_DIRS], ['agents', 'skills', 'rules']);
     // T-956: the two scripts are legacy project-local copies that --update removes,
     // no longer a sync set; the old names must not linger as exports.
@@ -103,9 +103,10 @@ try {
     assert.deepStrictEqual(r.kept, ['.claude/project-agent-tools.json']);
   });
 
-  test('the two hooks, the wrapper and the two legacy project-local script paths are managed', () => {
+  test('the three hooks, the wrapper and the two legacy project-local script paths are managed', () => {
     assert.strictEqual(isInstallerManagedPath('.claude/hooks/pre-commit', opts), true);
     assert.strictEqual(isInstallerManagedPath('.claude/hooks/pre-push', opts), true);
+    assert.strictEqual(isInstallerManagedPath('.claude/hooks/prepare-commit-msg', opts), true);
     assert.strictEqual(isInstallerManagedPath('scripts/mavp-operator', opts), true);
     assert.strictEqual(isInstallerManagedPath('scripts/mavp-operator-agent.js', opts), true);
     assert.strictEqual(isInstallerManagedPath('scripts/mavp-operator-close-session.js', opts), true);
@@ -114,6 +115,7 @@ try {
   test('everything else is not managed', () => {
     for (const p of [
       '.claude/hooks/pre-commit.local',
+      '.claude/hooks/prepare-commit-msg.local',
       '.claude/settings.json',
       '.claude/settings.local.json',
       '.claude/project-agent-tools.json',

@@ -25,14 +25,37 @@
  * wherever the caller's shell happened to be.
  *
  * Usage:
- *   ./scripts/mavp-operator --integrate <commit>                 # single commit
+ *   ./scripts/mavp-operator --integrate <commit> [<commit>...]   # each spec lands, in the
+ *                                                                   order given
  *   ./scripts/mavp-operator --integrate <base>..<tip>             # range — one
  *                                                                   line per commit,
  *                                                                   oldest first
+ *   ./scripts/mavp-operator --integrate --branch <name>           # every commit in
+ *                                                                   HEAD..<name>, oldest
+ *                                                                   first
  *   ./scripts/mavp-operator --integrate <commit> --task T-NNN     # also print a
  *                                                                   ready-to-run
  *                                                                   --set-status
  *                                                                   suggestion
+ *
+ * A range `A..B` EXCLUDES A (git's own meaning); use `first^..tip` to include
+ * the first commit. A single positional that names a local branch lands only
+ * its tip, so a branch more than one commit ahead of HEAD is refused naming
+ * --branch (T-970).
+ *
+ * Refusals, all before any pick (T-970): a spec or --branch value beginning
+ * with a dash (before any git call); --branch together with a positional spec;
+ * a branch more than one commit ahead given positionally; a range whose left
+ * endpoint is neither an ancestor of HEAD nor a recorded pick origin in HEAD's
+ * history; an index that differs from HEAD (a REFUSED line naming the staged
+ * paths, saying no pick was started and, when the working tree equals HEAD for
+ * them, that the index alone is stale and `git reset -q` clears it); and, with
+ * --branch only, a source branch checked out in a linked worktree that has
+ * uncommitted or untracked files.
+ *
+ * Before the first pick the command prints the number of commits and one line
+ * per commit (short hash and subject). The `integrated: <short-hash>` lines
+ * are unchanged.
  *
  * `--task` is OPTIONAL — integrating a commit unrelated to any tracked task
  * never requires inventing a task id.
@@ -61,11 +84,13 @@
  * resolved root (CHERRY_PICK_HEAD / MERGE_HEAD present) rather than silently
  * stacking a second pick on top of one still awaiting resolution.
  *
- * On conflict, exits non-zero and names the two recovery commands
+ * On conflict (a pick left in progress), exits non-zero and names the two recovery commands
  * (`git cherry-pick --abort` / `git cherry-pick --continue`) against the
  * resolved root — it never auto-aborts, leaving the conflicted state for a
  * human to resolve. It also says the origin record is already in the pending
- * message and survives `--continue`; abort-and-reapply-by-hand loses it.
+ * message and survives `--continue`; abort-and-reapply-by-hand loses it. A pick
+ * that fails with NO pick left in progress prints git's stderr verbatim and
+ * none of that conflict wording (T-970).
  */
 
 'use strict';
@@ -92,10 +117,11 @@ const CYAN = '\x1b[36m';
 
 function printUsage() {
   console.error(
-    `${BOLD}Usage:${RESET} ./scripts/mavp-operator --integrate <commit|base..tip> [--task T-NNN]`
+    `${BOLD}Usage:${RESET} ./scripts/mavp-operator --integrate <commit|base..tip>... | --branch <name> [--task T-NNN]`
   );
-  console.error(`${DIM}  <commit>        a single commit hash/ref to cherry-pick into the resolved root${RESET}`);
-  console.error(`${DIM}  <base..tip>     a range — one commit cherry-picked per line, oldest first${RESET}`);
+  console.error(`${DIM}  <commit>        a commit hash/ref to cherry-pick into the resolved root; several may be given, landed in order${RESET}`);
+  console.error(`${DIM}  <base..tip>     a range — one commit per line, oldest first; base itself is excluded (use first^..tip to include it)${RESET}`);
+  console.error(`${DIM}  --branch <name> every commit in HEAD..<name>, oldest first; cannot be combined with a positional spec${RESET}`);
   console.error(`${DIM}  --task T-NNN    optional — prints a ready-to-run --set-status suggestion afterwards${RESET}`);
 }
 
@@ -127,16 +153,140 @@ function gitHeadPathExists(root, name) {
 }
 
 const INTEGRATE_USAGE = [
-  'Usage: ./scripts/mavp-operator --integrate <commit|base..tip> [--task T-NNN]',
+  'Usage: ./scripts/mavp-operator --integrate <commit|base..tip>... | --branch <name> [--task T-NNN]',
   '',
-  'Cherry-picks a commit or a range into the resolved project root, pinned to that root. Refuses on a',
-  'never-a-project root, a linked worktree or an in-progress pick; writes no state artifacts.',
+  'Cherry-picks commits into the resolved project root, pinned to that root. Several specs land in the order',
+  'given; --branch <name> lands every commit in HEAD..<name>, oldest first; base..tip excludes base (use',
+  'first^..tip to include the first commit). The plan (count, short hash and subject per commit) prints before',
+  'the first pick.',
+  'Refuses before any pick (no pick is started): a spec or --branch value beginning with a dash; --branch with',
+  'a positional spec; a branch more than one commit ahead given positionally (use --branch); a range whose left',
+  'endpoint is neither an ancestor of HEAD nor a recorded pick origin (use first^..tip); an index that differs',
+  'from HEAD (REFUSED line naming the staged paths; git reset -q when the index alone is stale); with --branch,',
+  'a source worktree holding uncommitted or untracked files. Also refuses on a never-a-project root, a linked',
+  'worktree or an in-progress pick; writes no state artifacts.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
+
+/**
+ * Parse argv into { taskId, branch, positional, error }. Pure — no git call. A
+ * spec or --branch value beginning with a dash is an error (T-970 (h)): git
+ * would read it as an option.
+ */
+function parseArgs(argv) {
+  let taskId = null;
+  let branch = null;
+  const positional = [];
+  let error = null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--task' && i + 1 < argv.length) {
+      taskId = argv[++i];
+    } else if (argv[i] === '--branch') {
+      if (i + 1 >= argv.length) {
+        error = '--branch requires a branch name.';
+        break;
+      }
+      branch = argv[++i];
+      if (branch.startsWith('-')) {
+        error = `--branch value "${branch}" begins with a dash — refused before any git call.`;
+        break;
+      }
+    } else {
+      if (argv[i].startsWith('-')) {
+        error = `argument "${argv[i]}" begins with a dash — refused before any git call (git would read it as an option).`;
+        break;
+      }
+      positional.push(argv[i]);
+    }
+  }
+  return { taskId, branch, positional, error };
+}
+
+/** NUL-separated git output to a list of non-empty entries. */
+function splitNul(out) {
+  return out.split('\0').filter(Boolean);
+}
+
+function listPaths(paths, max = 20) {
+  const shown = paths.slice(0, max).join(', ');
+  return paths.length > max ? `${shown}, and ${paths.length - max} more` : shown;
+}
+
+function refuse(lines) {
+  // Plain first line: the line must literally begin with REFUSED: (no colour escape).
+  console.error(`REFUSED: ${lines[0]}`);
+  for (const l of lines.slice(1)) console.error(`${DIM}  ${l}${RESET}`);
+  process.exitCode = 1;
+}
+
+/**
+ * The linked-worktree path that has refs/heads/<name> checked out, other than
+ * ROOT itself, or null. Parsed from `git worktree list --porcelain`.
+ */
+function sourceWorktreeFor(name) {
+  let out;
+  try {
+    out = runGit(['worktree', 'list', '--porcelain'], ROOT);
+  } catch {
+    return null;
+  }
+  const rootReal = fs.realpathSync(ROOT);
+  for (const block of out.split('\n\n')) {
+    let wt = null;
+    let br = null;
+    for (const line of block.split('\n')) {
+      if (line.startsWith('worktree ')) wt = line.slice('worktree '.length);
+      else if (line.startsWith('branch ')) br = line.slice('branch '.length);
+    }
+    if (wt && br === `refs/heads/${name}`) {
+      let real = wt;
+      try { real = fs.realpathSync(wt); } catch { /* keep as reported */ }
+      if (real !== rootReal) return wt;
+    }
+  }
+  return null;
+}
+
+/** True when refs/heads/<name> exists. */
+function isLocalBranch(name) {
+  try {
+    runGit(['rev-parse', '--verify', '--quiet', `refs/heads/${name}^{commit}`], ROOT);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when the range left endpoint is an ancestor of HEAD, or HEAD's history
+ * carries a whole-line pick-origin record naming it.
+ */
+function leftEndpointAccepted(left) {
+  const full = runGit(['rev-parse', '--verify', `${left}^{commit}`], ROOT).trim();
+  try {
+    runGit(['merge-base', '--is-ancestor', full, 'HEAD'], ROOT);
+    return true;
+  } catch { /* not an ancestor — fall through to the origin record */ }
+  const hit = runGit(
+    ['log', '-n1', '--format=%H', '--fixed-strings', `--grep=(cherry picked from commit ${full})`, 'HEAD'],
+    ROOT
+  ).trim();
+  return hit !== '';
+}
 
 function main() {
   // T-917: help first, before the identity header's read of PROCESS_STATE.json.
   if (handleHelpFlag(INTEGRATE_USAGE)) return;
+
+  // T-970 (h): a spec or --branch value beginning with a dash is refused before
+  // any git call, so before the identity header and the root guard as well.
+  const parsed = parseArgs(process.argv.slice(2));
+  if (parsed.error) {
+    console.error(`REFUSED: ${parsed.error}`);
+    printUsage();
+    process.exitCode = 1;
+    return;
+  }
 
   printRepoIdentityHeader(ROOT, { mutating: true });
 
@@ -160,19 +310,16 @@ function main() {
     return;
   }
 
-  const argv = process.argv.slice(2);
-  let taskId = null;
-  const positional = [];
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--task' && i + 1 < argv.length) {
-      taskId = argv[++i];
-    } else {
-      positional.push(argv[i]);
-    }
-  }
+  const { taskId, branch, positional } = parsed;
 
-  const spec = positional[0];
-  if (!spec) {
+  if (branch !== null && positional.length > 0) {
+    refuse([
+      '--branch cannot be combined with a positional spec.',
+      'Use --branch <name> alone, or list the commits positionally — no pick was started.',
+    ]);
+    return;
+  }
+  if (branch === null && positional.length === 0) {
     console.error(`${RED}Error: a commit or range is required.${RESET}`);
     printUsage();
     process.exitCode = 1;
@@ -202,30 +349,109 @@ function main() {
     return;
   }
 
-  // Resolve the commit list up front. A range (containing "..") is expanded
-  // via `git rev-list --reverse`, oldest first, so multiple commits land
-  // (and print) in their original order; a single ref is resolved to its
-  // full hash so a bad ref is caught here, before any cherry-pick runs.
-  let commits;
+  // Resolve the full commit list up front, every refusal included, so nothing
+  // is picked until the whole plan is known good. A range (containing "..") is
+  // expanded via `git rev-list --reverse`, oldest first; a single ref is
+  // resolved to its full hash so a bad ref is caught before any cherry-pick.
+  const specs = branch !== null ? [`HEAD..${branch}`] : positional;
+  const commits = [];
+  let currentSpec = specs[0];
   try {
-    if (spec.includes('..')) {
-      const out = runGit(['rev-list', '--reverse', spec], ROOT);
-      commits = out.split('\n').map((l) => l.trim()).filter(Boolean);
-      if (commits.length === 0) {
-        console.log(`${YELLOW}No commits in range "${spec}" — nothing to integrate.${RESET}`);
-        process.exitCode = 0;
-        return;
+    if (branch !== null && !isLocalBranch(branch)) {
+      console.error(`${RED}Error: "${branch}" is not a local branch in ${ROOT}.${RESET}`);
+      process.exitCode = 1;
+      return;
+    }
+    for (const spec of specs) {
+      currentSpec = spec;
+      const range = /^(.*?)\.\.(\.?)(.*)$/.exec(spec);
+      if (range) {
+        if (range[1] !== '' && range[2] === '' && !leftEndpointAccepted(range[1])) {
+          refuse([
+            `range "${spec}" excludes its left endpoint, which is neither an ancestor of HEAD nor recorded as a pick origin in HEAD's history.`,
+            `If you meant to include it, use the first^..tip form (here ${range[1]}^..${range[3]}) — no pick was started.`,
+          ]);
+          return;
+        }
+        const out = runGit(['rev-list', '--reverse', spec], ROOT);
+        for (const l of out.split('\n')) if (l.trim()) commits.push(l.trim());
+      } else {
+        if (isLocalBranch(spec)) {
+          const ahead = parseInt(runGit(['rev-list', '--count', `HEAD..refs/heads/${spec}`], ROOT).trim(), 10);
+          if (ahead > 1) {
+            refuse([
+              `"${spec}" is a local branch ${ahead} commits ahead of HEAD; naming it positionally would land only its tip.`,
+              `Use --branch ${spec} to land every commit in HEAD..${spec} — no pick was started.`,
+            ]);
+            return;
+          }
+        }
+        commits.push(runGit(['rev-parse', '--verify', `${spec}^{commit}`], ROOT).trim());
       }
-    } else {
-      const full = runGit(['rev-parse', spec], ROOT).trim();
-      commits = [full];
     }
   } catch (err) {
-    console.error(`${RED}Error: could not resolve "${spec}" in ${ROOT}.${RESET}`);
+    console.error(`${RED}Error: could not resolve "${currentSpec}" in ${ROOT}.${RESET}`);
     const stderr = (err.stderr || '').toString().trim();
     if (stderr) console.error(DIM + stderr + RESET);
     process.exitCode = 1;
     return;
+  }
+
+  if (commits.length === 0) {
+    console.log(`${YELLOW}No commits in range "${specs.join(' ')}" — nothing to integrate.${RESET}`);
+    process.exitCode = 0;
+    return;
+  }
+
+  // An index that differs from HEAD is refused before any pick: git would mix
+  // those staged paths into the pick or stop it, and no pick would be
+  // in progress to explain either (T-970 (e)).
+  let staged = [];
+  try {
+    staged = splitNul(runGit(['diff', '--cached', '--name-only', '-z'], ROOT));
+  } catch { /* unborn HEAD or unreadable index: nothing to compare */ }
+  if (staged.length > 0) {
+    let treeDiffers = [];
+    try {
+      treeDiffers = splitNul(runGit(['diff', 'HEAD', '--name-only', '-z'], ROOT));
+    } catch { /* treat as differing */ treeDiffers = staged; }
+    const stale = !staged.some((p) => treeDiffers.includes(p));
+    const lines = [
+      `the index differs from HEAD at ${ROOT} for ${staged.length} path(s): ${listPaths(staged)} — no pick was started.`,
+    ];
+    if (stale) {
+      lines.push('The working tree equals HEAD for those paths, so the index alone is stale.');
+      lines.push(`Clear it with \`git reset -q\` run in ${ROOT}, then run --integrate again.`);
+    } else {
+      lines.push('Commit those changes or set them aside first, then run --integrate again.');
+    }
+    refuse(lines);
+    return;
+  }
+
+  // --branch only: a source branch checked out in a linked worktree that holds
+  // uncommitted or untracked files is refused, since those files are not in the
+  // commits about to be picked. The positional form never inspects it.
+  if (branch !== null) {
+    const wt = sourceWorktreeFor(branch);
+    if (wt) {
+      let dirty = [];
+      try {
+        dirty = splitNul(runGit(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], wt)).map((e) => e.slice(3));
+      } catch { /* an unreadable worktree is not inspected further */ }
+      if (dirty.length > 0) {
+        refuse([
+          `branch "${branch}" is checked out in the linked worktree ${wt}, which has uncommitted or untracked files: ${listPaths(dirty)}.`,
+          'They are not in the commits to be picked — commit or remove them first; no pick was started.',
+        ]);
+        return;
+      }
+    }
+  }
+
+  console.log(`Integrating ${commits.length} commit(s) into ${ROOT}:`);
+  for (const commit of commits) {
+    console.log(`  ${runGit(['show', '-s', '--format=%h %s', commit], ROOT).trim()}`);
   }
 
   const landed = [];
@@ -242,21 +468,32 @@ function main() {
       // re-applying by hand loses it.
       runGit(['cherry-pick', '-x', commit], ROOT);
     } catch (err) {
-      const stderr = (err.stderr || '').toString().trim();
-      const stdout = (err.stdout || '').toString().trim();
+      const stderr = (err.stderr || '').toString();
+      const stdout = (err.stdout || '').toString();
       console.error('');
-      console.error(`${RED}CONFLICT: cherry-pick of ${commit.slice(0, 7)} stopped at ${ROOT} — no auto-abort.${RESET}`);
-      if (stdout) console.error(DIM + stdout + RESET);
-      if (stderr) console.error(DIM + stderr + RESET);
-      console.error(`${YELLOW}Resolve the conflict, then run one of:${RESET}`);
-      console.error(`  git -C "${ROOT}" cherry-pick --abort      # discard this pick`);
-      console.error(`  git -C "${ROOT}" cherry-pick --continue   # after fixing conflicts and staging the result`);
-      console.error(
-        `${DIM}The origin record is already in the pending message and survives \`cherry-pick --continue\`; abort-and-reapply-by-hand loses it.${RESET}`
-      );
+      if (gitHeadPathExists(ROOT, 'CHERRY_PICK_HEAD')) {
+        const stderrT = stderr.trim();
+        const stdoutT = stdout.trim();
+        console.error(`${RED}CONFLICT: cherry-pick of ${commit.slice(0, 7)} stopped at ${ROOT} — no auto-abort.${RESET}`);
+        if (stdoutT) console.error(DIM + stdoutT + RESET);
+        if (stderrT) console.error(DIM + stderrT + RESET);
+        console.error(`${YELLOW}Resolve the conflict, then run one of:${RESET}`);
+        console.error(`  git -C "${ROOT}" cherry-pick --abort      # discard this pick`);
+        console.error(`  git -C "${ROOT}" cherry-pick --continue   # after fixing conflicts and staging the result`);
+        console.error(
+          `${DIM}The origin record is already in the pending message and survives \`cherry-pick --continue\`; abort-and-reapply-by-hand loses it.${RESET}`
+        );
+      } else {
+        // No pick is in progress, so there is nothing to resolve: print git's
+        // own output verbatim and none of the conflict wording (T-970 (g)).
+        console.error(`${RED}FAILED: cherry-pick of ${commit.slice(0, 7)} did not land at ${ROOT}; no pick is in progress.${RESET}`);
+        if (stdout) process.stderr.write(stdout);
+        if (stderr) process.stderr.write(stderr);
+      }
       if (landed.length > 0) {
         console.log('');
-        console.log(`${GREEN}Landed before the conflict:${RESET}`);
+        const stopped = gitHeadPathExists(ROOT, 'CHERRY_PICK_HEAD') ? 'conflict' : 'failure';
+        console.log(`${GREEN}Landed before the ${stopped}:${RESET}`);
         for (const h of landed) console.log(`integrated: ${h}`);
       }
       process.exitCode = 1;

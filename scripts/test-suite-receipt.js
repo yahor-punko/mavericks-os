@@ -274,6 +274,45 @@ try {
     assert.ok(msg.includes(REMEDY_COMMAND), `must name the exact remedy command:\n${msg}`);
     console.log('PASS: criterion 2 — a scripts/ follow-up commit exits 1 naming receipt commit, HEAD, first offending path and remedy');
   }
+  // T-963 — the gate ledger rides CI's paths-ignore list, so the checker and
+  // the writer (both read the copied real ci.yml) treat it as a state path.
+  // Fixture-only: these cases write a ledger file inside the scratch clone and
+  // never touch the real repo's copy.
+  {
+    const LEDGER = 'docs/core/GATE_LEDGER.md';
+    const earned = runRunner(work);
+    assert.ok(receiptLines(earned.stdout)[0].startsWith('Suite receipt: written'), `expected to earn a receipt at the current HEAD:\n${earned.stdout}`);
+    const ledgerReceipt = head(work);
+
+    // (a) a follow-up commit changing only the ledger keeps the receipt current.
+    write(work, LEDGER, 'ledger row one\n');
+    const ledgerHead = commitAll(work, 'chore: gate ledger row');
+    const a = runChecker(work);
+    assert.strictEqual(a.status, 0, `a ledger-only follow-up commit must keep the receipt current (ci.yml paths-ignore must carry ${LEDGER}):\n${a.stdout}${a.stderr}`);
+    assert.ok(a.stdout.includes(ledgerReceipt) && a.stdout.includes(ledgerHead), `expected both commits named, got:\n${a.stdout}`);
+    assert.ok(/only in .*\.github\/workflows\/ci\.yml paths-ignore paths \(1 changed\)/.test(a.stdout), `expected the paths-ignore explanation naming ci.yml (1 changed), got:\n${a.stdout}`);
+    console.log('PASS: T-963 case (a) — a ledger-only follow-up commit exits 0 and the current line names the receipt commit, HEAD and ci.yml paths-ignore (1 changed)');
+
+    // (b) a further commit changing only a non-state doc invalidates it.
+    write(work, 'docs/core/DECISIONS.md', 'a decision\n');
+    commitAll(work, 'docs: a decision');
+    const b = runChecker(work);
+    assert.strictEqual(b.status, 1, `a DECISIONS.md follow-up commit must exit 1:\n${b.stdout}${b.stderr}`);
+    assert.ok(b.stderr.includes('first offending path: docs/core/DECISIONS.md'), `must name docs/core/DECISIONS.md as the first offending path:\n${b.stderr}`);
+    console.log('PASS: T-963 case (b) — a further DECISIONS.md-only commit exits 1 naming docs/core/DECISIONS.md as the first offending path');
+
+    // (c) the writer: an uncommitted ledger modification does not block the receipt.
+    removeReceipt(work);
+    fs.appendFileSync(path.join(work, LEDGER), 'uncommitted row\n');
+    const c = runRunner(work);
+    git(work, ['checkout', 'HEAD', '--', LEDGER]);
+    const cLines = receiptLines(c.stdout);
+    assert.strictEqual(cLines.length, 1, `expected exactly one receipt line, got:\n${c.stdout}`);
+    assert.ok(cLines[0].startsWith('Suite receipt: written'), `a modified, uncommitted ledger must not block the receipt, got: ${cLines[0]}`);
+    removeReceipt(work);
+    console.log('PASS: T-963 case (c) — an unfiltered run with the ledger modified and uncommitted prints the Suite receipt: written line');
+  }
+
   {
     removeReceipt(work);
     const r = runChecker(work);
