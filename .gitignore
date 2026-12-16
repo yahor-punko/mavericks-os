@@ -61,6 +61,12 @@ HANDOFF.md
 # full session content, local-disk only, never git-tracked
 .mavp/transcripts/
 
+# Turn-budget notice log (opt-in, --turn-notice) — one line per run's first
+# notice, written by scripts/mavp-turn-notice-hook.js. Machine-local evidence,
+# never git-tracked; mavp-install.js adds the same line to a project's
+# .gitignore when the hook is installed.
+.mavp/turn-notices.log
+
 # Commit-time private-name backstop names source (T-600) — canonical-repo-
 # local only, single line, comma-separated. Can NEVER be git-tracked: a
 # tracked file would ship the very private names it exists to detect. Its

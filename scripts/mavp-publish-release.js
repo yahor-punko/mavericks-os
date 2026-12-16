@@ -159,6 +159,18 @@ const normalizeRemoteForCompare =
 // fail-closed on anything undecidable, NEVER a wall-clock auto-steal).
 const { acquireLock } = require('./mavp-publish-lock.js');
 
+// T-1012 — the command-line helpers the three publish command lines share (what
+// counts as dash-led, how an offending token is shown without echoing a names
+// list, the repeated-flag wording, and the lock-record argv builder). The scanner
+// module runs nothing on require.
+const {
+  isDashLed,
+  describeOffendingToken,
+  describeSurplusArgument,
+  describeRepeatedFlag,
+  buildLockArgv,
+} = require('./mavp-publish-scan.js');
+
 function log(message) {
   console.log(message);
 }
@@ -208,7 +220,9 @@ function abort(message) {
     console.error(
       `ABORT: the mirror's 'main' branch HAS ALREADY been pushed (now at ${mainPushedSha || 'unknown sha'}) — ` +
         'this is a PARTIAL promotion, not a clean no-op. Do not assume nothing happened: inspect the mirror ' +
-        '(e.g. `git ls-remote`, `git log`) before taking any recovery action.'
+        '(e.g. `git ls-remote`, `git log`) before taking any recovery action. ' +
+        'To finish a promotion stopped at the tag push, remove the cause of the rejection and run the same ' +
+        'command again: it re-checks every gate and pushes what is missing.'
     );
   } else {
     console.error('ABORT: no push has occurred.');
@@ -270,37 +284,70 @@ function refExists(cloneDir, ref) {
 // A flag value that is itself flag-shaped (e.g. `--body-out --target`) is
 // rejected rather than silently consumed: accepting it would write a file
 // literally named `--target` into the CWD (security review round 2, LOW
-// finding). Any token starting with `-` is treated as "not a value" —
-// legitimate paths do not start with `-`, and a user who genuinely needs one
-// can always prefix it (`./-weird/path`).
+// finding). Any token whose first non-blank character is a dash (the ASCII
+// hyphen, an en or em dash, any other Unicode dash — T-1012) is treated as "not
+// a value" — legitimate paths do not start with one, and a user who genuinely
+// needs one can always prefix it (`./-weird/path`).
 function looksLikeFlag(value) {
-  return value === undefined || value.startsWith('-');
+  return value === undefined || isDashLed(value);
 }
 
 function parseArgs(argv) {
   const positional = [];
   let bodyOutPath = null;
   let bodyOutError = null;
+  let bodyOutSeen = false;
+  // T-1001: first unrecognised token or surplus positional. This command has
+  // no dry-run mode, so an appended dry-run flag used to be swallowed as a
+  // positional and the promotion ran for real; main() now refuses on it
+  // before the clone preflight. T-1012: also the first repeated --body-out (the
+  // last value used to win, silently), and every token is shown through
+  // describeOffendingToken(), never whole, so a names list pasted into the
+  // wrong command is not echoed.
+  let argError = null;
+
+  function noteError(message) {
+    if (argError === null) argError = message;
+  }
+
+  function noteBodyOut() {
+    if (bodyOutSeen) noteError(describeRepeatedFlag('--body-out'));
+    bodyOutSeen = true;
+  }
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--body-out') {
+      noteBodyOut();
       const next = argv[i + 1];
       if (looksLikeFlag(next)) {
-        bodyOutError = `--body-out requires a path value; got ${next === undefined ? 'nothing' : JSON.stringify(next)}, which looks like a flag — refusing to treat a flag as a --body-out value.`;
+        bodyOutError = `--body-out requires a path value; got ${next === undefined ? 'nothing' : describeOffendingToken(next)}, which looks like a flag — refusing to treat a flag as a --body-out value.`;
       } else {
         bodyOutPath = next;
         i++;
       }
     } else if (arg.startsWith('--body-out=')) {
+      noteBodyOut();
       const value = arg.slice('--body-out='.length);
       if (looksLikeFlag(value) || value === '') {
-        bodyOutError = `--body-out requires a path value; got ${JSON.stringify(value)}, which looks like a flag (or is empty) — refusing.`;
+        bodyOutError = `--body-out requires a path value; got ${value === '' ? '""' : describeOffendingToken(value)}, which looks like a flag (or is empty) — refusing.`;
       } else {
         bodyOutPath = value;
       }
+    } else if (isDashLed(arg)) {
+      noteError(`unrecognised argument ${describeOffendingToken(arg)} — this command defines no such flag.`);
     } else {
       positional.push(arg);
+      if (positional.length > 2) {
+        noteError(
+          describeSurplusArgument(
+            argv,
+            arg,
+            positional.length,
+            'exactly two positional arguments (<mirror-remote> <clone-dir>)'
+          )
+        );
+      }
     }
   }
 
@@ -309,6 +356,7 @@ function parseArgs(argv) {
     cloneDir: positional[1],
     bodyOutPath: bodyOutPath || null,
     bodyOutError,
+    argError,
   };
 }
 
@@ -381,7 +429,10 @@ function stepAcquireLock(cloneDir) {
   let lock;
   try {
     lock = acquireLock(cloneDir, {
-      argv: process.argv.slice(2),
+      // T-1012: same builder as the working-build script; this command takes no
+      // names flag (an unknown one is refused before this point), so for a run
+      // that reaches here it returns the argv unchanged.
+      argv: buildLockArgv(process.argv.slice(2)),
       onStaleTakeover: ({ lockPath, holder }) => {
         log(
           `Stale lock detected at ${lockPath} (holder pid ${holder.pid}, started ${holder.start}) is no ` +
@@ -1259,11 +1310,11 @@ function pushTag(cloneDir, tagName) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  const { mirrorRemote, cloneDir, bodyOutPath, bodyOutError } = parseArgs(process.argv.slice(2));
+  const { mirrorRemote, cloneDir, bodyOutPath, bodyOutError, argError } = parseArgs(process.argv.slice(2));
 
-  if (bodyOutError) {
+  if (bodyOutError || argError) {
     printUsage();
-    console.error(`\nERROR: ${bodyOutError}`);
+    console.error(`\nERROR: ${bodyOutError || argError}`);
     process.exit(1);
   }
   if (!mirrorRemote || !cloneDir) {

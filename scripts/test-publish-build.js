@@ -618,6 +618,40 @@ console.log('\nAll T-513 assertions passed.');
   );
 }
 
+// T-1012 helpers for the marker-refusal cases (Tests 9 to 9f).
+// The refusal must name exactly one base ref for the reset and must carry the
+// status instruction and the clone-removal route, with no git-clean command.
+function assertMarkerRefusalAdvice(label, stderr, expectedBase, otherBase) {
+  assert.ok(stderr.includes(`git reset --hard ${expectedBase}`), `${label} FAIL: the refusal must name the base ref ${expectedBase} in its reset, got: ${stderr}`);
+  assert.ok(!stderr.includes(otherBase), `${label} FAIL: the refusal must never name ${otherBase}, got: ${stderr}`);
+  assert.ok(stderr.includes('git status --porcelain') && /must print nothing/.test(stderr), `${label} FAIL: the refusal must ask for the porcelain status to print nothing, got: ${stderr}`);
+  assert.ok(/remove each path it lists/.test(stderr), `${label} FAIL: the refusal must ask for each listed path to be removed, got: ${stderr}`);
+  assert.ok(/remove the clone directory/.test(stderr) && /same <clone-dir> argument/.test(stderr), `${label} FAIL: the refusal must offer the clone-directory route, got: ${stderr}`);
+  assert.ok(!/git clean/.test(stderr), `${label} FAIL: the refusal must not contain a git clean command, got: ${stderr}`);
+  assert.ok(/cannot clear this/.test(stderr), `${label} FAIL: the refusal must say a re-run alone cannot clear it`);
+}
+
+// Removes exactly the paths a `git status --porcelain` listing names (the
+// untracked entries; a trailing slash marks a directory).
+function removeListedPaths(repoDir, porcelain) {
+  for (const line of porcelain.split('\n').filter(Boolean)) {
+    assert.ok(line.startsWith('?? '), `fixture FAIL: expected only untracked entries after the reset, got: ${line}`);
+    fs.rmSync(path.join(repoDir, line.slice(3).replace(/\/$/, '')), { recursive: true, force: true });
+  }
+}
+
+function assertEdgeTipMarkerBoundToOwnTree(label, bareMirror) {
+  const message = execFileSync('git', ['--git-dir', bareMirror, 'log', '-1', '--format=%B', 'refs/heads/edge'], { encoding: 'utf8' });
+  const tree = execFileSync('git', ['--git-dir', bareMirror, 'rev-parse', 'refs/heads/edge^{tree}'], { encoding: 'utf8' }).trim();
+  const { parseProvenanceTreeSha } = require(BUILD_SCRIPT);
+  assert.strictEqual(parseProvenanceTreeSha(message), tree, `${label} FAIL: the mirror's edge tip must carry a marker bound to its own tree (${tree}), got message: ${message}`);
+}
+
+function assertNotAncestor(label, bareMirror, candidateSha, tipSha) {
+  const result = spawnSync('git', ['--git-dir', bareMirror, 'merge-base', '--is-ancestor', candidateSha, tipSha], { encoding: 'utf8' });
+  assert.ok(result.status !== 0 && result.status !== null, `${label} FAIL: the hand commit ${candidateSha} must not be an ancestor of the mirror edge (merge-base --is-ancestor exit ${result.status})`);
+}
+
 // ---------------------------------------------------------------------------
 // T-514 — Test 9: a local `edge` commit of UNKNOWN PROVENANCE (constructed
 // without ever going through mavp-publish-build.js's own commit step, so it
@@ -691,10 +725,132 @@ console.log('\nAll T-513 assertions passed.');
     'Test 9 FAIL: no edge ref should ever appear on the mirror when provenance is unverifiable'
   );
 
+  // T-1012 (criterion 8a) — the refusal's advice is exercised, not read. This
+  // fixture's mirror has no edge, so the range was computed on origin/main.
+  // The advice no longer offers a re-run that adds a commit on top (that cannot
+  // clear the refusal, because every commit in the range is checked).
+  assert.ok(
+    !/fresh scanned commit on top/.test(result.stderr),
+    `Test 9b FAIL: the refusal must no longer advise adding a fresh scanned commit on top, got: ${result.stderr}`
+  );
+  assertMarkerRefusalAdvice('Test 9b', result.stderr, 'origin/main', 'origin/edge');
+
+  // 9c: a second run with the clone untouched is refused the same way, mirror unchanged.
+  const secondResult = runBuildCli(cloneRepoDir, [bareMirror, cloneDirTarget, '--private-names', `${nameA},${nameB}`]);
+  assert.strictEqual(secondResult.status, 1, `Test 9c FAIL: a second run with the clone untouched must exit 1, got ${secondResult.status}:\n${secondResult.stderr}`);
+  assert.ok(
+    /scan-provenance marker/.test(secondResult.stderr),
+    `Test 9c FAIL: the second run must hit the same marker refusal, got: ${secondResult.stderr}`
+  );
+  assertMarkerRefusalAdvice('Test 9c', secondResult.stderr, 'origin/main', 'origin/edge');
+  assert.strictEqual(gitShowRefOrEmpty(bareMirror), refsBefore, 'Test 9c FAIL: the mirror refs must be unchanged after the second refused run');
+
+  // 9d: route one of the advice — reset to the named base, then read the status.
+  // The hand commit carried the shipped ignore file and the clone holds a file
+  // that ignore file hid, so the status after the reset is NOT empty; removing
+  // exactly the listed paths empties it, and the next run pushes.
+  git(cloneDirTarget, ['reset', '-q', '--hard', 'origin/main']);
+  const listedAfterReset = git(cloneDirTarget, ['status', '--porcelain']);
+  assert.notStrictEqual(listedAfterReset.trim(), '', 'Test 9d FAIL: fixture expectation — the status after the reset lists the leftover ignored path(s)');
+  removeListedPaths(cloneDirTarget, listedAfterReset);
+  assert.strictEqual(git(cloneDirTarget, ['status', '--porcelain']).trim(), '', 'Test 9d FAIL: after removing exactly the listed paths the status must print nothing');
+  const thirdResult = runBuildCli(cloneRepoDir, [bareMirror, cloneDirTarget, '--private-names', `${nameA},${nameB}`]);
+  assert.strictEqual(thirdResult.status, 0, `Test 9d FAIL: a run after the reset must exit 0, got ${thirdResult.status}:\n${thirdResult.stderr}`);
+  const refsReset = gitShowRefOrEmpty(bareMirror);
+  assert.ok(/refs\/heads\/edge/.test(refsReset), `Test 9d FAIL: the run after the reset must push an edge ref to the mirror, got:\n${refsReset}`);
+  assertEdgeTipMarkerBoundToOwnTree('Test 9d', bareMirror);
+
   console.log(
     'Test 9 passed: a local edge commit of unknown provenance (hand-committed, no scan-provenance ' +
-      'trailer) is never pushed — loud WARNING instead of a bare Done, mirror refs unchanged'
+      'trailer) is never pushed — loud WARNING instead of a bare Done, mirror refs unchanged; ' +
+      'a second run is refused the same way naming origin/main, the reset leaves a non-empty status, and ' +
+      "after exactly the listed paths are removed the run exits 0 and the mirror's edge tip carries a valid marker (T-1012, 8a)"
   );
+}
+
+// ---------------------------------------------------------------------------
+// T-1012 (criteria 8b and 8c) — the marker refusal's advice on a mirror that
+// ALREADY has an edge (the range is computed on origin/edge) and its second
+// route, removing the clone directory.
+//   8b: after one successful publish, a change to a shipped file is committed
+//       in the fixture's source and a hand commit is made in the clone. The run
+//       is refused naming origin/edge (not origin/main); after the reset the
+//       status prints nothing; the next run exits 0 and the mirror's edge has
+//       advanced by exactly one marked commit carrying the source change, whose
+//       parent is the previous edge tip, with the hand commit not an ancestor.
+//   8c: from a refused state, the clone directory is removed and the identical
+//       command run again: exit 0, a clone at the same path with the mirror as
+//       its origin, hand commit not an ancestor of the mirror's edge.
+// runBuildCli() writes the receipt for the fixture's CURRENT HEAD before each
+// run, which is what satisfies the receipt gate after the source commit.
+// ---------------------------------------------------------------------------
+{
+  const cloneRepoDir = cloneRepoFixture('mavp-build-t1012-8b-clone-');
+  const bareMirror = initBareMirrorWithMain('mavp-build-t1012-8b-');
+  const cloneDirTarget = path.join(mkTempDir('mavp-build-t1012-8b-parent-'), 'clone-dir-target');
+  const nameA = 'zzT1012' + 'Marker' + 'AlphaNeverMatches';
+  const nameB = nameA + 'Beta';
+  const args = [bareMirror, cloneDirTarget, '--private-names', `${nameA},${nameB}`];
+  const mirrorGit = (gitArgs) => execFileSync('git', ['--git-dir', bareMirror, ...gitArgs], { encoding: 'utf8' }).trim();
+
+  const first = runBuildCli(cloneRepoDir, args);
+  assert.strictEqual(first.status, 0, `Test 9e FAIL: the first publish must succeed, got ${first.status}:\n${first.stderr}`);
+  const edgeTip0 = mirrorGit(['rev-parse', 'refs/heads/edge']);
+
+  // a change to a shipped file, committed in the fixture's source
+  const SOURCE_CHANGE_LINE = 'T-1012 8b source change line, neutral fixture text';
+  fs.appendFileSync(path.join(cloneRepoDir, 'README.md'), `\n${SOURCE_CHANGE_LINE}\n`);
+  git(cloneRepoDir, ['add', '-A']);
+  git(cloneRepoDir, ['commit', '-q', '-m', 'fixture: a shipped-file change in the source for T-1012 8b']);
+
+  // a hand commit in the publish clone
+  git(cloneDirTarget, ['config', 'user.email', 'hand-committer@example.invalid']);
+  git(cloneDirTarget, ['config', 'user.name', 'Hand Committer']);
+  fs.writeFileSync(path.join(cloneDirTarget, 'hand-made.txt'), 'hand made\n');
+  git(cloneDirTarget, ['add', '-A']);
+  git(cloneDirTarget, ['commit', '-q', '-m', 'hand commit in the publish clone']);
+  const handSha = git(cloneDirTarget, ['rev-parse', 'HEAD']).trim();
+
+  const refused = runBuildCli(cloneRepoDir, args);
+  assert.strictEqual(refused.status, 1, `Test 9e FAIL: the hand commit must refuse the run, got ${refused.status}:\n${refused.stderr}`);
+  assert.ok(/scan-provenance marker/.test(refused.stderr), `Test 9e FAIL: expected the marker refusal, got: ${refused.stderr}`);
+  assertMarkerRefusalAdvice('Test 9e', refused.stderr, 'origin/edge', 'origin/main');
+  assert.strictEqual(mirrorGit(['rev-parse', 'refs/heads/edge']), edgeTip0, 'Test 9e FAIL: the mirror edge must not move on a refused run');
+
+  git(cloneDirTarget, ['reset', '-q', '--hard', 'origin/edge']);
+  assert.strictEqual(git(cloneDirTarget, ['status', '--porcelain']).trim(), '', 'Test 9e FAIL: after the reset to origin/edge the status must print nothing');
+  const second = runBuildCli(cloneRepoDir, args);
+  assert.strictEqual(second.status, 0, `Test 9e FAIL: the run after the reset must exit 0, got ${second.status}:\n${second.stderr}`);
+  const edgeTip1 = mirrorGit(['rev-parse', 'refs/heads/edge']);
+  assert.notStrictEqual(edgeTip1, edgeTip0, 'Test 9e FAIL: the mirror edge must have advanced');
+  assert.strictEqual(mirrorGit(['rev-list', '--count', `${edgeTip0}..${edgeTip1}`]), '1', 'Test 9e FAIL: the edge must advance by exactly one commit');
+  assert.strictEqual(mirrorGit(['rev-parse', `${edgeTip1}^`]), edgeTip0, 'Test 9e FAIL: the new commit must have the previous edge tip as its parent');
+  assertEdgeTipMarkerBoundToOwnTree('Test 9e', bareMirror);
+  assert.ok(mirrorGit(['show', `${edgeTip1}:README.md`]).includes(SOURCE_CHANGE_LINE), 'Test 9e FAIL: the new commit must carry the source change');
+  assertNotAncestor('Test 9e', bareMirror, handSha, edgeTip1);
+  console.log('Test 9e passed (T-1012, 8b): on a mirror with an edge the refusal names origin/edge, the reset leaves an empty status, and the next run advances the edge by exactly one marked commit with the source change and without the hand commit');
+
+  // 8c — the second route: remove the clone directory, run the identical command.
+  git(cloneDirTarget, ['config', 'user.email', 'hand-committer@example.invalid']);
+  git(cloneDirTarget, ['config', 'user.name', 'Hand Committer']);
+  fs.writeFileSync(path.join(cloneDirTarget, 'hand-made-two.txt'), 'hand made again\n');
+  git(cloneDirTarget, ['add', '-A']);
+  git(cloneDirTarget, ['commit', '-q', '-m', 'second hand commit in the publish clone']);
+  const handSha2 = git(cloneDirTarget, ['rev-parse', 'HEAD']).trim();
+  const refused2 = runBuildCli(cloneRepoDir, args);
+  assert.strictEqual(refused2.status, 1, `Test 9f FAIL: the second hand commit must refuse the run, got ${refused2.status}:\n${refused2.stderr}`);
+  assert.ok(/scan-provenance marker/.test(refused2.stderr), `Test 9f FAIL: expected the marker refusal, got: ${refused2.stderr}`);
+  fs.rmSync(cloneDirTarget, { recursive: true, force: true });
+  const third = runBuildCli(cloneRepoDir, args);
+  assert.strictEqual(third.status, 0, `Test 9f FAIL: the run after removing the clone directory must exit 0, got ${third.status}:\n${third.stderr}`);
+  assert.ok(fs.existsSync(path.join(cloneDirTarget, '.git')), 'Test 9f FAIL: a clone must exist again at the same path');
+  assert.strictEqual(
+    git(cloneDirTarget, ['config', '--get', 'remote.origin.url']).trim(),
+    bareMirror,
+    'Test 9f FAIL: the fresh clone must have the mirror as its origin'
+  );
+  assertNotAncestor('Test 9f', bareMirror, handSha2, mirrorGit(['rev-parse', 'refs/heads/edge']));
+  console.log('Test 9f passed (T-1012, 8c): after removing the clone directory the identical command exits 0, a fresh clone of the mirror exists at the same path, and the hand commit is not an ancestor of the mirror edge');
 }
 
 // ---------------------------------------------------------------------------
@@ -4692,3 +4848,363 @@ console.log('\nAll T-506 (build.js lock wiring) assertions passed.');
 }
 
 console.log('\nAll T-534 (content-provenance gate) assertions passed.');
+
+// ---------------------------------------------------------------------------
+// Test 42 (T-1001) — an argument the command does not define, or a value flag
+// whose next token begins with a hyphen, refuses the run before any step.
+//   42a: end to end — a mistyped dry-run switch, in three spellings, must exit
+//        non-zero naming the token, create no clone directory and leave the
+//        bare mirror's refs unchanged (GROUND TRUTH, not stdout text).
+//   42b: end to end — the private-names flag immediately followed by the
+//        dry-run flag exits non-zero naming the missing value, same two
+//        observations (before the fix the dry-run flag was swallowed as the
+//        names list and the run pushed for real).
+//   42c: end to end — the refusal precedes the dirty-tree and receipt gates.
+//   42d: parseArgs() unit cases (unknown long/short flag, third positional,
+//        each value flag followed by a hyphen-led token), and the known-good
+//        forms that must stay accepted.
+// ---------------------------------------------------------------------------
+{
+  const cloneRepoDir = cloneRepoFixture('mavp-build-t42-clone-');
+  const NAMES = 'zzT1001NameA,zzT1001NameB';
+
+  function assertRefusedUntouched(label, args, expectedStderr) {
+    const bareMirror = initBareMirror(`mavp-build-t42-${label}-mirror-`);
+    const cloneDirTarget = path.join(mkTempDir(`mavp-build-t42-${label}-parent-`), 'clone-dir-target');
+    const result = runBuildCli(cloneRepoDir, [bareMirror, cloneDirTarget, ...args]);
+    // Mirror and clone-dir state first (ground truth), then the exit status and the message.
+    assert.strictEqual(
+      fs.existsSync(cloneDirTarget),
+      false,
+      `Test 42 (${label}) FAIL: no clone directory may be created for ${JSON.stringify(args)}`
+    );
+    assert.strictEqual(
+      gitShowRefOrEmpty(bareMirror),
+      '',
+      `Test 42 (${label}) FAIL: the mirror's refs must be unchanged (zero refs) for ${JSON.stringify(args)}, got: ${gitShowRefOrEmpty(bareMirror)}`
+    );
+    assert.notStrictEqual(
+      result.status,
+      0,
+      `Test 42 (${label}) FAIL: expected a non-zero exit for ${JSON.stringify(args)}, got ${result.status}:\n${result.stdout}\n${result.stderr}`
+    );
+    for (const fragment of expectedStderr) {
+      assert.ok(
+        result.stderr.includes(fragment),
+        `Test 42 (${label}) FAIL: expected stderr to contain ${JSON.stringify(fragment)}, got: ${result.stderr}`
+      );
+    }
+  }
+
+  // 42a — three spellings of a mistyped dry-run switch.
+  assertRefusedUntouched('dryrun', ['--private-names', NAMES, '--dryrun'], ['unrecognised argument', '"--dryrun"']);
+  assertRefusedUntouched(
+    'dryrun-eq',
+    ['--private-names', NAMES, '--dry-run=true'],
+    ['unrecognised argument', '"--dry-run=true"']
+  );
+  assertRefusedUntouched('short-n', ['--private-names', NAMES, '-n'], ['unrecognised argument', '"-n"']);
+  console.log('Test 42a passed (T-1001): --dryrun, --dry-run=true and -n each exit non-zero naming the token, with no clone directory and zero mirror refs');
+
+  // 42b — private-names directly followed by the dry-run flag.
+  assertRefusedUntouched('names-then-dry-run', ['--private-names', '--dry-run'], ['--private-names requires a value', '"--dry-run"']);
+  assertRefusedUntouched('dry-run-then-names', ['--dry-run', '--private-names', '--dry-run'], ['--private-names requires a value']);
+  console.log('Test 42b passed (T-1001): --private-names followed by --dry-run exits non-zero naming the missing value, with no clone directory and zero mirror refs');
+
+  // 42c — the argument refusal is the first act: a dirty tree and a missing
+  // receipt would otherwise each refuse first with a different message.
+  {
+    const bareMirror = initBareMirror('mavp-build-t42c-mirror-');
+    const cloneDirTarget = path.join(mkTempDir('mavp-build-t42c-parent-'), 'clone-dir-target');
+    const strayFile = path.join(cloneRepoDir, 'untracked-t42c.txt');
+    fs.writeFileSync(strayFile, 'dirty\n');
+    try {
+      const result = runBuildCli(
+        cloneRepoDir,
+        [bareMirror, cloneDirTarget, '--private-names', NAMES, '--dryrun'],
+        undefined,
+        { skipReceipt: true }
+      );
+      assert.notStrictEqual(result.status, 0, 'Test 42c FAIL: expected a non-zero exit');
+      assert.ok(
+        result.stderr.includes('unrecognised argument') && result.stderr.includes('"--dryrun"'),
+        `Test 42c FAIL: expected the argument refusal to name the token, got: ${result.stderr}`
+      );
+      assert.ok(
+        !/working tree|receipt/i.test(result.stderr.split('ERROR:').pop()),
+        `Test 42c FAIL: the argument refusal must come before the dirty-tree and receipt gates, got: ${result.stderr}`
+      );
+    } finally {
+      fs.rmSync(strayFile, { force: true });
+    }
+    console.log('Test 42c passed (T-1001): the argument refusal precedes the dirty-tree and receipt gates');
+  }
+
+  // 42d — parseArgs() unit cases.
+  const { parseArgs } = require('./mavp-publish-build.js');
+  const base = ['remote-a', 'clone-b'];
+
+  assert.ok(parseArgs([...base, '--bogus']).argError, 'Test 42d FAIL: an unknown long flag must set argError');
+  assert.ok(/"--bogus"/.test(parseArgs([...base, '--bogus']).argError), 'Test 42d FAIL: argError must name the unknown long flag');
+  assert.ok(parseArgs([...base, '-x']).argError, 'Test 42d FAIL: an unknown short flag must set argError');
+  assert.ok(/"-x"/.test(parseArgs([...base, '-x']).argError), 'Test 42d FAIL: argError must name the unknown short flag');
+  assert.ok(parseArgs([...base, '--dry-run=true']).argError, 'Test 42d FAIL: an equals-form boolean flag is not defined and must set argError');
+  assert.ok(parseArgs([...base, 'third']).argError, 'Test 42d FAIL: a third positional must set argError');
+  assert.ok(/"third"/.test(parseArgs([...base, 'third']).argError), 'Test 42d FAIL: argError must name the third positional');
+  assert.strictEqual(parseArgs(base).argError, null, 'Test 42d FAIL: a clean command line must leave argError null');
+  assert.strictEqual(parseArgs([...base, '--dry-run', '--allow-mass-delete']).argError, null, 'Test 42d FAIL: boolean flags must stay accepted');
+  // a flag placed BEFORE the positionals is caught by the unknown-flag branch itself
+  assert.ok(/"--bogus"/.test(parseArgs(['--bogus', ...base]).argError || ''), 'Test 42d FAIL: an unknown flag ahead of the positionals must be named by argError');
+  // first error wins
+  assert.ok(/"--first"/.test(parseArgs([...base, '--first', '--second']).argError), 'Test 42d FAIL: argError must hold the FIRST problem');
+
+  // The value flags the parser defines (the real set, counted by the test).
+  const VALUE_FLAGS = [
+    '--private-names',
+    '--summary',
+    '--author-name',
+    '--author-email',
+    '--max-delete-ratio',
+    '--max-dir-delete-ratio',
+    '--max-move-credit-ratio',
+  ];
+  for (const flag of VALUE_FLAGS) {
+    const refused = parseArgs([...base, flag, '--dry-run']);
+    assert.ok(refused.argError, `Test 42d FAIL: ${flag} followed by a hyphen-led token must set argError`);
+    assert.ok(refused.argError.includes(flag) && refused.argError.includes('"--dry-run"'), `Test 42d FAIL: argError for ${flag} must name the flag and the offending token, got: ${refused.argError}`);
+    assert.strictEqual(parseArgs([...base, flag, '-1']).argError === null, false, `Test 42d FAIL: ${flag} followed by "-1" must set argError (hyphen-led)`);
+    // equals form carries a hyphen-led value, accepted
+    assert.strictEqual(parseArgs([...base, `${flag}=-x`]).argError, null, `Test 42d FAIL: ${flag}=-x (equals form) must be accepted`);
+    // ordinary space-form value stays accepted
+    assert.strictEqual(parseArgs([...base, flag, 'value']).argError, null, `Test 42d FAIL: ${flag} with an ordinary value must be accepted`);
+  }
+  assert.strictEqual(VALUE_FLAGS.length, 7, 'Test 42d FAIL: expected the parser to define exactly seven value flags');
+  const eqSummary = parseArgs([...base, '--summary=-dash-led summary']);
+  assert.strictEqual(eqSummary.argError, null, 'Test 42d FAIL: --summary= with a hyphen-led value must be accepted');
+  assert.strictEqual(eqSummary.summary, '-dash-led summary', 'Test 42d FAIL: --summary= must carry the hyphen-led value through unchanged');
+  const privateThenDry = parseArgs([...base, '--private-names', '--dry-run']);
+  assert.strictEqual(privateThenDry.dryRun, false, 'Test 42d FAIL: the swallowed-flag shape reports dryRun false, which is exactly why argError must be set');
+  assert.ok(privateThenDry.argError, 'Test 42d FAIL: private-names then dry-run must set argError');
+
+  console.log(`Test 42d passed (T-1001): parseArgs() reports argError for unknown long/short flags, a third positional and each of the ${VALUE_FLAGS.length} value flags followed by a hyphen-led token, and keeps every known-good form`);
+}
+
+console.log('\nAll T-1001 (build-script argument refusal) assertions passed.');
+
+// ---------------------------------------------------------------------------
+// Test 43 (T-1012) — the residual argument and secret-echo gaps in the
+// working-build command line. Every case below is built from neutral synthetic
+// placeholder names; the point of each "no echo" assertion is that NONE of the
+// placeholders appears anywhere in what the script prints.
+//   43a: end to end — a repeated names flag (four spellings) exits non-zero
+//        before any step, names the flag as repeated, prints neither list.
+//   43b: parseArgs() — each of the seven value flags given twice is refused
+//        (space, equals and mixed forms), a repeated boolean flag is accepted.
+//   43c: dash-led tokens (en dash, em dash) are refused wherever they sit.
+//   43d: names entries that do not begin with a letter, digit or underscore
+//        are refused naming only their position; no equals-form hint for the
+//        names flag; the summary flag keeps its hint and its equals form.
+//   43e: no echo — a misspelt names flag, an empty equals-form names value
+//        followed by a list, and an over-long token.
+//   43f: the argv handed to acquireLock() carries a placeholder, never the
+//        names (unit, and end to end through the lock metadata file).
+// ---------------------------------------------------------------------------
+{
+  const cloneRepoDir = cloneRepoFixture('mavp-build-t43-clone-');
+  // Built by concatenation: this test file is ship-classified and the assembled
+  // tree is scanned with these very names, so no contiguous literal may sit here.
+  const PLACEHOLDERS = ['zzT1012' + 'AlphaOne', 'zzT1012' + 'AlphaTwo', 'zzT1012' + 'BetaOne', 'zzT1012' + 'BetaTwo'];
+  const LIST_A = `${PLACEHOLDERS[0]},${PLACEHOLDERS[1]}`;
+  const LIST_B = `${PLACEHOLDERS[2]},${PLACEHOLDERS[3]}`;
+  const EN = '–';
+  const EM = '—';
+
+  const { parseArgs, buildLockArgv } = require('./mavp-publish-build.js');
+  const base = ['remote-a', 'clone-b'];
+  const VALUE_FLAGS = [
+    '--private-names',
+    '--summary',
+    '--author-name',
+    '--author-email',
+    '--max-delete-ratio',
+    '--max-dir-delete-ratio',
+    '--max-move-credit-ratio',
+  ];
+
+  function assertNoPlaceholder(label, text) {
+    for (const p of PLACEHOLDERS) {
+      assert.ok(!text.includes(p), `Test 43 (${label}) FAIL: output must not contain the placeholder name ${p}, got: ${text}`);
+    }
+  }
+
+  function assertRefusedUntouched(label, args, expectedStderr) {
+    const bareMirror = initBareMirror(`mavp-build-t43-${label}-mirror-`);
+    const cloneDirTarget = path.join(mkTempDir(`mavp-build-t43-${label}-parent-`), 'clone-dir-target');
+    const result = runBuildCli(cloneRepoDir, [bareMirror, cloneDirTarget, ...args]);
+    assert.strictEqual(fs.existsSync(cloneDirTarget), false, `Test 43 (${label}) FAIL: no clone directory may be created`);
+    assert.strictEqual(gitShowRefOrEmpty(bareMirror), '', `Test 43 (${label}) FAIL: the mirror's refs must be unchanged (zero refs)`);
+    assert.notStrictEqual(result.status, 0, `Test 43 (${label}) FAIL: expected a non-zero exit, got ${result.status}:\n${result.stdout}\n${result.stderr}`);
+    for (const fragment of expectedStderr) {
+      assert.ok(result.stderr.includes(fragment), `Test 43 (${label}) FAIL: expected stderr to contain ${JSON.stringify(fragment)}, got: ${result.stderr}`);
+    }
+    assertNoPlaceholder(label, result.stderr);
+    assertNoPlaceholder(label, result.stdout);
+    return result;
+  }
+
+  // 43a — a repeated names flag, in every pairing of the two forms.
+  assertRefusedUntouched('rep-ss', ['--private-names', LIST_A, '--private-names', LIST_B], ['--private-names', 'repeated']);
+  assertRefusedUntouched('rep-ee', [`--private-names=${LIST_A}`, `--private-names=${LIST_B}`], ['--private-names', 'repeated']);
+  assertRefusedUntouched('rep-se', ['--private-names', LIST_A, `--private-names=${LIST_B}`], ['--private-names', 'repeated']);
+  assertRefusedUntouched('rep-es', [`--private-names=${LIST_A}`, '--private-names', LIST_B], ['--private-names', 'repeated']);
+  console.log('Test 43a passed (T-1012): a repeated --private-names (space/space, equals/equals, mixed both ways) exits non-zero naming the flag as repeated, printing neither list, with no clone directory and zero mirror refs');
+
+  // 43b — parseArgs(): the seven value flags given twice.
+  assert.strictEqual(VALUE_FLAGS.length, 7, 'Test 43b FAIL: the working-build script defines exactly seven value flags');
+  for (const flag of VALUE_FLAGS) {
+    const forms = [
+      [flag, 'valueOne', flag, 'valueTwo'],
+      [`${flag}=valueOne`, `${flag}=valueTwo`],
+      [flag, 'valueOne', `${flag}=valueTwo`],
+      [`${flag}=valueOne`, flag, 'valueTwo'],
+    ];
+    for (const form of forms) {
+      const parsed = parseArgs([...base, ...form]);
+      assert.ok(parsed.argError, `Test 43b FAIL: ${JSON.stringify(form)} must set argError`);
+      assert.ok(
+        parsed.argError.includes(flag) && /repeated/.test(parsed.argError),
+        `Test 43b FAIL: argError must name ${flag} as repeated, got: ${parsed.argError}`
+      );
+      assert.ok(!/valueOne|valueTwo/.test(parsed.argError), `Test 43b FAIL: argError must not print either value, got: ${parsed.argError}`);
+    }
+    assert.strictEqual(parseArgs([...base, flag, 'valueOne']).argError, null, `Test 43b FAIL: ${flag} given once must stay accepted`);
+  }
+  assert.strictEqual(
+    parseArgs([...base, '--dry-run', '--dry-run', '--allow-mass-delete', '--allow-mass-delete']).argError,
+    null,
+    'Test 43b FAIL: a repeated boolean flag must stay accepted'
+  );
+  console.log('Test 43b passed (T-1012): parseArgs() refuses each of the seven value flags given twice in four spellings, and accepts a repeated boolean flag');
+
+  // 43c — dash-led tokens other than the ASCII hyphen.
+  assert.ok(parseArgs([...base, '--private-names', `${EN}x`]).argError, 'Test 43c FAIL: an en-dash-led token after the names flag must set argError');
+  assert.ok(parseArgs(['remote-a', `${EN}clone-b`]).argError, 'Test 43c FAIL: an en-dash-led second positional must set argError');
+  assert.ok(parseArgs([`${EM}remote-a`, 'clone-b']).argError, 'Test 43c FAIL: an em-dash-led first positional must set argError');
+  assert.ok(parseArgs(['remote-a', `${EM}mid`, 'clone-b']).argError, 'Test 43c FAIL: an em-dash-led token between the positionals must set argError');
+  assert.ok(parseArgs([...base, `${EM}flag`]).argError, 'Test 43c FAIL: an em-dash-led trailing token must set argError');
+  assert.ok(parseArgs([...base, `  ${EN}flag`]).argError, 'Test 43c FAIL: leading whitespace is ignored by the dash-led predicate');
+  assert.ok(parseArgs([...base, '--summary', `${EN}x`]).argError, 'Test 43c FAIL: an en-dash-led value after the summary flag must set argError');
+  const ZWSP = '​';
+  assert.ok(parseArgs([...base, '--summary', `${ZWSP}--dry-run`]).argError, 'Test 43c FAIL: a zero-width space then a flag, directly after a value flag, must set argError');
+  assert.ok(parseArgs(['remote-a', `${ZWSP}--dry-run`]).argError, 'Test 43c FAIL: a zero-width space then a flag as the second positional must set argError');
+  assert.ok(parseArgs([...base, `﻿${ZWSP}${EN}x`]).argError, 'Test 43c FAIL: format characters then an en dash must set argError');
+  assert.ok(parseArgs([...base, '--summary', '­soft']).argError, 'Test 43c FAIL: the soft hyphen still counts as a dash');
+  assert.strictEqual(parseArgs([...base, '--summary', `${ZWSP}plain text`]).argError, null, 'Test 43c FAIL: a format character followed by a non-dash is unaffected');
+  assert.strictEqual(parseArgs([`${ZWSP}remote-a`, 'clone-b']).argError, null, 'Test 43c FAIL: a positional beginning with a format character and a non-dash is unaffected');
+  assertRefusedUntouched('en-after-names', ['--private-names', `${EN}${LIST_A}`], ['--private-names requires a value']);
+  assertRefusedUntouched('em-trailing', ['--private-names', LIST_A, `${EM}dryrun`], ['unrecognised argument']);
+  console.log('Test 43c passed (T-1012): an en-dash-led token after the names flag, an en-dash-led second positional and em-dash-led tokens in any position are refused as argument errors');
+
+  // 43d — names entries. The entry rule runs in main() (after parsePrivateNamesList),
+  // not in parseArgs(), because T-1001's Test 42d pins `--private-names=-x` as accepted
+  // by parseArgs() and Test 4 of the shared-parser test pins the punctuation-only message.
+  const { findInvalidNamesEntryPosition } = require('./mavp-publish-scan.js');
+  assert.strictEqual(findInvalidNamesEntryPosition(`${PLACEHOLDERS[0]},--dry-run`), 2, 'Test 43d FAIL: the second entry is the offender');
+  assert.strictEqual(findInvalidNamesEntryPosition('--dry-run'), 1, 'Test 43d FAIL: a flag as the only entry is the first offender');
+  assert.strictEqual(findInvalidNamesEntryPosition(`${PLACEHOLDERS[0]},,*x`), 3, 'Test 43d FAIL: the position counts the comma-separated pieces');
+  assert.strictEqual(findInvalidNamesEntryPosition(`${PLACEHOLDERS[0]},.hidden`), 2, 'Test 43d FAIL: a dot-led entry is refused');
+  for (const ok of ['zzprefix-', '1abc', '_under', ` ${PLACEHOLDERS[0]} , ${PLACEHOLDERS[1]} `, `${PLACEHOLDERS[0]},`, '', ',']) {
+    assert.strictEqual(findInvalidNamesEntryPosition(ok), null, `Test 43d FAIL: ${JSON.stringify(ok)} must stay accepted`);
+    assert.strictEqual(parseArgs([...base, '--private-names', ok]).argError, null, `Test 43d FAIL: ${JSON.stringify(ok)} must parse`);
+    assert.strictEqual(parseArgs([...base, `--private-names=${ok}`]).argError, null, `Test 43d FAIL: ${JSON.stringify(ok)} (equals form) must parse`);
+  }
+  const namesHint = parseArgs([...base, '--private-names', '--dry-run']);
+  assert.ok(namesHint.argError && !/--private-names=<value>|Write /.test(namesHint.argError), `Test 43d FAIL: the equals-form hint must not be offered for the names flag, got: ${namesHint.argError}`);
+  const summaryHint = parseArgs([...base, '--summary', '--dry-run']);
+  assert.ok(summaryHint.argError && summaryHint.argError.includes('--summary=<value>'), `Test 43d FAIL: the other value flags keep their hint, got: ${summaryHint.argError}`);
+  assert.strictEqual(parseArgs([...base, '--summary=-x']).argError, null, 'Test 43d FAIL: the summary flag in equals form with a dash-led value must stay accepted');
+  const entryFlag = assertRefusedUntouched('entry-flag', ['--private-names=--dry-run'], ['entry 1']);
+  assert.ok(!entryFlag.stderr.split('ERROR:').pop().includes('--dry-run'), `Test 43d FAIL: only the position may be named, got: ${entryFlag.stderr}`);
+  const entrySecond = assertRefusedUntouched('entry-second', [`--private-names=${PLACEHOLDERS[0]},--dry-run`], ['entry 2']);
+  assert.ok(!entrySecond.stderr.split('ERROR:').pop().includes('--dry-run'), `Test 43d FAIL: only the position may be named, got: ${entrySecond.stderr}`);
+  assertRefusedUntouched('entry-space', ['--private-names', `${PLACEHOLDERS[0]},.hidden`], ['entry 2']);
+  const punct = assertRefusedUntouched('entry-punct', ['--private-names', `${PLACEHOLDERS[0]},***`], ['punctuation-only']);
+  assert.ok(!/entry 2/.test(punct.stderr), 'Test 43d FAIL: a punctuation-only entry keeps the parser\'s own refusal');
+  console.log('Test 43d passed (T-1012): a names entry not beginning with a letter, digit or underscore is refused in both forms naming only its position, the names flag no longer prints the equals-form hint, and the summary flag keeps its hint and its equals form');
+
+  // 43e — no echo.
+  assertRefusedUntouched('misspelt', [`--privat-names=${LIST_A}`], ['"--privat-names"']);
+  assertRefusedUntouched('empty-eq-then-list', ['--private-names=', LIST_A], ['unrecognised extra argument']);
+  assertRefusedUntouched('empty-eq-then-one', ['--private-names=', PLACEHOLDERS[0]], ['unrecognised extra argument']);
+  assertRefusedUntouched('misspelt-space', ['--privat-names', LIST_A], ['"--privat-names"']);
+  // follow-up: a names list is not printed whatever separates its names
+  for (const sep of [',', ';', '|', ':', '/', ' ']) {
+    const list = `${PLACEHOLDERS[0]}${sep}${PLACEHOLDERS[1]}`;
+    for (const tokens of [[list], [`--privte-names${sep}${list}`], [`--privte-names=${list}`]]) {
+      const message = parseArgs([...base, ...tokens]).argError;
+      assert.ok(message, `Test 43e FAIL: ${JSON.stringify(tokens)} must be refused`);
+      assertNoPlaceholder('separators', message);
+    }
+  }
+  assert.ok(parseArgs([...base, `--privte-names:${PLACEHOLDERS[0]}`]).argError.includes('"--privte-names"'), 'Test 43e FAIL: a mistyped flag shows only its flag name');
+  assertRefusedUntouched('semicolon-list', [`--privte-names:${PLACEHOLDERS[0]};${PLACEHOLDERS[1]}`], ['"--privte-names"']);
+  assertRefusedUntouched('pipe-positional', ['--private-names=', `${PLACEHOLDERS[0]}|${PLACEHOLDERS[1]}`], ['unrecognised extra argument']);
+  const longToken = `--${'x'.repeat(100)}`;
+  const longError = parseArgs([...base, longToken]).argError;
+  assert.ok(longError.includes(`"--${'x'.repeat(38)}"`) && !longError.includes('x'.repeat(39)), `Test 43e FAIL: an echoed token must be cut at 40 characters, got: ${longError}`);
+  const cutAtEquals = parseArgs([...base, '--misspelt=secretValueText']).argError;
+  assert.ok(cutAtEquals.includes('"--misspelt"') && !cutAtEquals.includes('secretValueText'), `Test 43e FAIL: an echoed token must be cut before its first equals sign, got: ${cutAtEquals}`);
+  assert.ok(parseArgs([...base, '--dry-run=true']).argError.includes('"--dry-run=true"'), 'Test 43e FAIL: the T-1001 echo of a boolean-valued token stays');
+  console.log('Test 43e passed (T-1012): a misspelt names flag (equals and space forms) and an empty equals-form names value followed by a list print no placeholder, and an echoed token is cut before its first equals sign and at 40 characters');
+
+  // 43f — the lock record.
+  const lockArgv = buildLockArgv(['m', 'c', '--private-names', LIST_A, '--summary', 'ok', `--private-names=${LIST_B}`, '--dry-run']);
+  assert.strictEqual(lockArgv.length, 8, `Test 43f FAIL: the argv keeps its shape, got: ${JSON.stringify(lockArgv)}`);
+  assert.strictEqual(lockArgv[0], 'm', 'Test 43f FAIL: unrelated tokens are kept');
+  assert.strictEqual(lockArgv[2], '--private-names', 'Test 43f FAIL: the flag itself is kept');
+  assert.strictEqual(lockArgv[3], '<private names withheld>', `Test 43f FAIL: the space-form value is replaced, got: ${lockArgv[3]}`);
+  assert.strictEqual(lockArgv[6], '--private-names=<private names withheld>', `Test 43f FAIL: the equals-form value is replaced, got: ${lockArgv[5]}`);
+  assertNoPlaceholder('lock-unit', JSON.stringify(lockArgv));
+
+  {
+    const { resolveLockPath, metadataFilePath } = require(path.join(__dirname, 'mavp-publish-lock.js'));
+    const bareMirror = initBareMirror('mavp-build-t43f-mirror-');
+    const cloneDirTarget = path.join(mkTempDir('mavp-build-t43f-parent-'), 'clone-dir-target');
+    const snapshotPath = path.join(mkTempDir('mavp-build-t43f-snap-'), 'lock-metadata.json');
+    const metaPath = metadataFilePath(resolveLockPath(cloneDirTarget));
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const shimDir = mkTempDir('mavp-build-t43f-bin-');
+    fs.writeFileSync(
+      path.join(shimDir, 'git'),
+      `#!${process.execPath}\n` +
+        "'use strict';\n" +
+        "const fs = require('node:fs');\n" +
+        'const args = process.argv.slice(2);\n' +
+        "if (args[0] === 'clone') {\n" +
+        `  fs.copyFileSync(${JSON.stringify(metaPath)}, ${JSON.stringify(snapshotPath)});\n` +
+        '  process.exit(97);\n' +
+        '}\n' +
+        "const { spawnSync } = require('node:child_process');\n" +
+        `const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });\n` +
+        'process.exit(result.status === null ? 1 : result.status);\n',
+      { mode: 0o755 }
+    );
+    const result = runBuildCli(
+      cloneRepoDir,
+      [bareMirror, cloneDirTarget, '--private-names', LIST_A, '--summary', 'lock record case'],
+      { env: { ...process.env, PATH: `${shimDir}${path.delimiter}${process.env.PATH}` } }
+    );
+    assert.notStrictEqual(result.status, 0, `Test 43f FAIL: the shim's forced clone failure must abort the run, got ${result.status}`);
+    assert.ok(fs.existsSync(snapshotPath), `Test 43f FAIL: the lock metadata was never captured (the run did not reach the clone step):\n${result.stderr}`);
+    const recorded = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+    assertNoPlaceholder('lock-record', JSON.stringify(recorded));
+    assert.deepStrictEqual(
+      recorded.argv,
+      [bareMirror, cloneDirTarget, '--private-names', '<private names withheld>', '--summary', 'lock record case'],
+      `Test 43f FAIL: the recorded argv must keep every token but the names value, got: ${JSON.stringify(recorded.argv)}`
+    );
+  }
+  console.log('Test 43f passed (T-1012): buildLockArgv() replaces the names value in both forms, and the argv the run really records in its lock metadata holds the placeholder, not the names');
+}
+
+console.log('\nAll T-1012 (build-script residual argument and echo) assertions passed.');

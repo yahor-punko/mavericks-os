@@ -288,7 +288,20 @@ const {
 // main()), so the commit-message gate below detects exactly what the tree
 // scan detects — one category definition, one text-scanning implementation,
 // and no temp file needed to scan a string.
-const { parsePrivateNamesList, buildCategories, scanTextAgainstCategories } = require(SCAN_SCRIPT);
+const {
+  parsePrivateNamesList,
+  buildCategories,
+  scanTextAgainstCategories,
+  // T-1012 — the command-line helpers shared by the three publish command lines
+  // (see their comment in mavp-publish-scan.js), and the lock-record argv builder.
+  isDashLed,
+  describeOffendingToken,
+  describeSurplusArgument,
+  describeRepeatedFlag,
+  describeInvalidNamesEntry,
+  findInvalidNamesEntryPosition,
+  buildLockArgv,
+} = require(SCAN_SCRIPT);
 
 // Neutral public commit identity — docs/PUBLIC_RELEASE_STRATEGY.md §2 step 5.
 // This is the maintainer's real, already-public OSS contact address (also
@@ -442,6 +455,24 @@ function gitRunInherit(cwd, args, description, extraOpts) {
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
+// T-1001: the parser used to push every token it did not define into the
+// positional list, so a mistyped switch (`--dryrun`, `-n`, `--dry-run=true`) was
+// silently ignored and the run published for real, and a value flag followed by
+// another flag (`--private-names --dry-run`) swallowed that flag as its value,
+// switching private-name detection off. The parser now records the FIRST such
+// problem in `argError` and main() refuses on it before any step runs. The
+// equals form (`--summary=-x`) stays the way to pass a hyphen-led value — except
+// for the names flag, whose entries must begin with a letter, digit or
+// underscore in either form.
+//
+// T-1012 closed what T-1001 left: a value flag given twice (the last value won,
+// so a second names list replaced the first without a word), a dash-led token
+// that is not the ASCII hyphen (an en-dash-led token was read as a names value or
+// a clone directory), a names value in equals form that is itself a flag, and an
+// error message that printed an unknown token or surplus positional whole — so a
+// mistyped names flag printed the names list. Dash-led, token rendering and the
+// names-entry rule are shared with the other two publish command lines
+// (mavp-publish-scan.js); nothing here ever prints a value.
 function parseArgs(argv) {
   const positional = [];
   let privateNames = null;
@@ -453,50 +484,101 @@ function parseArgs(argv) {
   let maxDeleteRatio = null;
   let maxDirDeleteRatio = null;
   let maxMoveCreditRatio = null;
+  let argError = null;
+  const seenValueFlags = new Set();
+
+  function noteError(message) {
+    if (argError === null) argError = message;
+  }
+
+  // A value flag may be given once, in either form. Both forms go through here.
+  function noteValueFlag(flag) {
+    if (seenValueFlags.has(flag)) noteError(describeRepeatedFlag(flag));
+    seenValueFlags.add(flag);
+  }
+
+  // Space-separated form of a value flag: returns the value and advances the
+  // cursor, recording an error when the next token is dash-led (it is another
+  // flag or a typo of one, never a value). A missing next token keeps the
+  // historical empty-string result, which the later gates already refuse or
+  // ignore exactly as before. The equals-form hint is offered for every value
+  // flag except the names flag: a names value is checked entry by entry, so
+  // `--private-names=-x` is refused and the hint would point at a refusal.
+  function takeValue(flag, i) {
+    noteValueFlag(flag);
+    const next = argv[i + 1];
+    if (isDashLed(next)) {
+      noteError(
+        `${flag} requires a value, but the next argument is ${describeOffendingToken(next, flag === '--private-names')}, which begins ` +
+          `with a hyphen or other dash and is taken to be a flag — refusing to read a flag as the value of ${flag}.` +
+          (flag === '--private-names' ? '' : ` Write ${flag}=<value> if a dash-led value is intended.`)
+      );
+    }
+    return next || '';
+  }
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--private-names') {
-      privateNames = argv[i + 1] || '';
+      privateNames = takeValue(arg, i);
       i++;
     } else if (arg.startsWith('--private-names=')) {
+      noteValueFlag('--private-names');
       privateNames = arg.slice('--private-names='.length);
     } else if (arg === '--dry-run') {
       dryRun = true;
     } else if (arg === '--summary') {
-      summary = argv[i + 1] || '';
+      summary = takeValue(arg, i);
       i++;
     } else if (arg.startsWith('--summary=')) {
+      noteValueFlag('--summary');
       summary = arg.slice('--summary='.length);
     } else if (arg === '--author-name') {
-      authorName = argv[i + 1] || '';
+      authorName = takeValue(arg, i);
       i++;
     } else if (arg.startsWith('--author-name=')) {
+      noteValueFlag('--author-name');
       authorName = arg.slice('--author-name='.length);
     } else if (arg === '--author-email') {
-      authorEmail = argv[i + 1] || '';
+      authorEmail = takeValue(arg, i);
       i++;
     } else if (arg.startsWith('--author-email=')) {
+      noteValueFlag('--author-email');
       authorEmail = arg.slice('--author-email='.length);
     } else if (arg === '--allow-mass-delete') {
       allowMassDelete = true;
     } else if (arg === '--max-delete-ratio') {
-      maxDeleteRatio = argv[i + 1] || '';
+      maxDeleteRatio = takeValue(arg, i);
       i++;
     } else if (arg.startsWith('--max-delete-ratio=')) {
+      noteValueFlag('--max-delete-ratio');
       maxDeleteRatio = arg.slice('--max-delete-ratio='.length);
     } else if (arg === '--max-dir-delete-ratio') {
-      maxDirDeleteRatio = argv[i + 1] || '';
+      maxDirDeleteRatio = takeValue(arg, i);
       i++;
     } else if (arg.startsWith('--max-dir-delete-ratio=')) {
+      noteValueFlag('--max-dir-delete-ratio');
       maxDirDeleteRatio = arg.slice('--max-dir-delete-ratio='.length);
     } else if (arg === '--max-move-credit-ratio') {
-      maxMoveCreditRatio = argv[i + 1] || '';
+      maxMoveCreditRatio = takeValue(arg, i);
       i++;
     } else if (arg.startsWith('--max-move-credit-ratio=')) {
+      noteValueFlag('--max-move-credit-ratio');
       maxMoveCreditRatio = arg.slice('--max-move-credit-ratio='.length);
+    } else if (isDashLed(arg)) {
+      noteError(`unrecognised argument ${describeOffendingToken(arg)} — this command defines no such flag.`);
     } else {
       positional.push(arg);
+      if (positional.length > 2) {
+        noteError(
+          describeSurplusArgument(
+            argv,
+            arg,
+            positional.length,
+            'exactly two positional arguments (<mirror-remote> <clone-dir>)'
+          )
+        );
+      }
     }
   }
 
@@ -512,6 +594,7 @@ function parseArgs(argv) {
     maxDeleteRatio,
     maxDirDeleteRatio,
     maxMoveCreditRatio,
+    argError,
   };
 }
 
@@ -765,7 +848,9 @@ function stepAcquireLock(cloneDir) {
   let lock;
   try {
     lock = acquireLock(cloneDir, {
-      argv: process.argv.slice(2),
+      // T-1012: the lock record stores this argv and a contending run prints it
+      // back, so the names value is replaced by a placeholder first.
+      argv: buildLockArgv(process.argv.slice(2)),
       onStaleTakeover: ({ lockPath, holder }) => {
         log(
           `Stale lock detected at ${lockPath} (holder pid ${holder.pid}, started ${holder.start}) is no ` +
@@ -868,8 +953,9 @@ function stepCheckoutEdge(cloneDir) {
       if (!ffResult.ok) {
         console.error(ffResult.stderr || ffResult.stdout || '');
         abort(
-          `local 'edge' in ${cloneDir} has diverged from origin/edge — refusing to auto-resolve ` +
-            '(never force-pushed, never reset). Inspect and resolve manually.'
+          `fast-forwarding local 'edge' in ${cloneDir} to origin/edge failed — see git's output printed above; ` +
+            "one possible cause is that local 'edge' has diverged from origin/edge. Refusing to " +
+            'auto-resolve (never force-pushed, never reset). Inspect and resolve manually.'
         );
       }
     }
@@ -1012,10 +1098,12 @@ function scanCommitMessageForFindings(message, privateNames) {
   return findings;
 }
 
-// HARD GATE. Call site is the statement immediately before the `git commit`
-// invocation in stepCommit() below, with nothing in between — so when this
-// aborts, no commit exists: nothing is stranded on local `edge` for a later
-// run's ahead-range push (T-514) to pick up, and nothing reaches the mirror.
+// HARD GATE. Call site is in stepCommit() below, after the message is composed
+// and before the `git commit` invocation. Between this scan and that commit
+// only the commit argv is built, and building it creates the hooks-free
+// directory (createEmptyHooksDir()), which can itself abort. No commit exists on
+// either abort, so nothing is stranded on local `edge` for a later run's
+// ahead-range push (T-514) to pick up, and nothing reaches the mirror.
 //
 // Only the (already redacted) findings are printed, never the message itself:
 // echoing the offending text would make this gate's own output a second leak
@@ -1625,10 +1713,10 @@ function stepCommit(cloneDir, summary, author, privateNames) {
   const message = `Sync from canonical: ${summary}\n\n${buildProvenanceTrailerLine(treeSha)}`;
 
   // T-523 HARD GATE — scan the FULL composed message (subject + trailer)
-  // before the commit exists. This call and the gitRunInherit(...'commit'...)
-  // immediately below it are adjacent by design: there is no statement between
-  // them, so an abort here provably precedes any commit. Nothing is staged
-  // into history, nothing lands on local `edge`, nothing is pushed.
+  // before the commit exists. Between this call and the gitRunInherit(...'commit'...)
+  // below, the commit argv is built (commitArgs), which creates the hooks-free
+  // directory and can itself abort. No commit exists on either abort: nothing
+  // lands on local `edge`, nothing is pushed.
   assertCommitMessageScanClean(message, privateNames);
 
   // T-523 H2 — pinned config, scrubbed identity environment. The `-c` pins
@@ -2014,6 +2102,44 @@ const EDGE_PUSH_ARGS = [
   'refs/heads/edge:refs/heads/edge',
 ];
 
+// T-1012 — the advice that ends the marker refusal. A re-run alone cannot clear
+// the refusal (every commit in the range is checked, so a new commit on top
+// leaves the unmarked ones in it), so the text names the two ways that do. The
+// reset route names the ONE base ref the refused range was computed on (see
+// computeAheadRange()): the remote edge when the mirror has one, otherwise the
+// remote main; when the range has no base at all only the clone-removal route
+// is printed. Neither route is a git-clean command, and no clone path is put
+// inside a printed command: a path the dropped commits had ignored can come back
+// as untracked after the reset, so the text asks for `git status --porcelain` to
+// print nothing and for each listed path to be removed by hand.
+function markerRefusalBaseRef(range) {
+  const match = /^(origin\/(?:edge|main))\.\.edge$/.exec(range);
+  return match ? match[1] : null;
+}
+
+function buildMarkerRefusalAdvice(range) {
+  const baseRef = markerRefusalBaseRef(range);
+  const lead =
+    'Running this script again cannot clear this while those commits stay in the range: every commit ' +
+    'ahead of origin is checked, so a new commit on top leaves them in it. They are local only — nothing ' +
+    'was transmitted. Inspect them first, and make any change you still want in the source repository, ' +
+    'not in the clone. ';
+  const removeClone =
+    'remove the clone directory, with no publish or release run in progress, and run this script again ' +
+    'with the same <clone-dir> argument; it clones the mirror afresh at that path.';
+  const tail =
+    ' Either way the next run rebuilds the commit from the source and pushes it only if it differs from the mirror.';
+  if (baseRef === null) {
+    return `${lead}Then clear them: ${removeClone}${tail.replace('Either way the', 'The')}`;
+  }
+  return (
+    `${lead}Then clear them one of two ways. (1) In the clone, run \`git reset --hard ${baseRef}\` (this ` +
+    "discards every local-only commit on 'edge'), then run `git status --porcelain`: it must print nothing. " +
+    'A path the dropped commits had ignored can come back as untracked; remove each path it lists, or the ' +
+    `next run refuses the clone as dirty. (2) Or ${removeClone}${tail}`
+  );
+}
+
 function stepPush(cloneDir, dryRun, privateNames) {
   log("\n=== Step 7/7: push 'edge' ===");
 
@@ -2064,8 +2190,8 @@ function stepPush(cloneDir, dryRun, privateNames) {
         `${missing.length > 5 ? ', ...' : ''}) — they may have been committed outside this script (by ` +
         'hand, or by another tool), or a trailered commit\'s tree was changed after the fact (e.g. ' +
         '`--amend`), and never passed the scan gate for the tree they now carry. Refusing to push an ' +
-        'unverifiable history. Inspect those commits and either remove/replace them or re-run this ' +
-        'script to add a fresh scanned commit on top.',
+        'unverifiable history. ' +
+        buildMarkerRefusalAdvice(range),
       refusedPush: true,
     };
   }
@@ -2148,7 +2274,17 @@ function main() {
     maxDeleteRatio,
     maxDirDeleteRatio,
     maxMoveCreditRatio,
+    argError,
   } = parseArgs(process.argv.slice(2));
+
+  // T-1001: an argument this command does not define (or a flag-shaped value)
+  // refuses the run as its very first act — before the usage check below, the
+  // dirty-tree preflight, the receipt gate or any clone/push step.
+  if (argError) {
+    printUsage();
+    console.error(`\nERROR: ${argError}`);
+    process.exit(1);
+  }
 
   if (!mirrorRemote || !cloneDir) {
     printUsage();
@@ -2170,6 +2306,18 @@ function main() {
         'at least one non-empty name after comma-splitting and trimming — refusing to run with ' +
         `private-repo-name detection effectively disabled (got: ${JSON.stringify(privateNames)}).`
     );
+    process.exit(1);
+  }
+
+  // T-1012: every non-empty entry of the names value, in either form, must begin
+  // with a letter, digit or underscore. Checked here, after the parser above, and
+  // not in parseArgs(): a punctuation-only entry keeps parsePrivateNamesList()'s
+  // own refusal, and parseArgs() keeps accepting `--private-names=-x` as T-1001
+  // pinned. Only the entry's position is printed.
+  const badNamesEntry = findInvalidNamesEntryPosition(privateNames);
+  if (badNamesEntry !== null) {
+    printUsage();
+    console.error(`\nERROR: ${describeInvalidNamesEntry('--private-names', badNamesEntry)}`);
     process.exit(1);
   }
 
@@ -2268,6 +2416,7 @@ module.exports = {
   computeAheadRange,
   countAhead,
   commitsMissingProvenance,
+  buildMarkerRefusalAdvice,
   EDGE_PUSH_ARGS,
   // T-523 — exported so tests can exercise the message gate directly: the
   // pure findings function (every line of the full message, private-name
@@ -2303,4 +2452,7 @@ module.exports = {
   // script's own constant rather than duplicated as a literal.
   assertCurrentAssembledSuiteReceipt,
   ASSEMBLED_SUITE_CHECK_COMMAND: CHECK_COMMAND,
+  // T-1012 — the one function that builds the argv handed to acquireLock(); a
+  // test reads the recorded lock metadata AND calls this directly.
+  buildLockArgv,
 };

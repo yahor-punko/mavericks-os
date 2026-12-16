@@ -16,7 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { ROOT, collectOperatorData, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag } = require('./mavp-operator-lib');
+const { ROOT, collectOperatorData, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag, listRecentWorktreeWork, formatRecentWorktreeWork } = require('./mavp-operator-lib');
 
 const HANDOFF_PATH = path.join(ROOT, 'HANDOFF.md');
 const EXECUTION_LOG_PATH = path.join(ROOT, 'EXECUTION_LOG.md');
@@ -100,7 +100,13 @@ function formatTimestamp() {
 // Build HANDOFF.md content
 // ---------------------------------------------------------------------------
 
-function buildHandoff(data, notes) {
+/**
+ * T-995: `recentWork` is the formatRecentWorktreeWork() result (or null/absent
+ * when no linked worktree changed recently). Only a non-empty result adds the
+ * `Work not on main at handoff` section; with none, the output is byte-identical
+ * to what this function produced before that section existed.
+ */
+function buildHandoff(data, notes, recentWork) {
   const { workflow_state: workflow } = data;
 
   const timestamp = formatTimestamp();
@@ -137,6 +143,14 @@ function buildHandoff(data, notes) {
     '## EXECUTION_LOG tail (last 40 lines)',
     executionLogTail,
   ];
+
+  if (recentWork) {
+    sections.push('');
+    sections.push('## Work not on main at handoff');
+    sections.push(recentWork.headline);
+    for (const line of recentWork.entryLines) sections.push(`- ${line}`);
+    for (const line of recentWork.noteLines) sections.push(line);
+  }
 
   if (notes !== null) {
     sections.push('');
@@ -217,10 +231,21 @@ function main() {
   }
 
   const data = collectOperatorData();
-  const content = buildHandoff(data, args.notes);
+  // T-995: the same helper and formatter --close-session uses. Informational
+  // only: no refusal, and an empty list leaves HANDOFF.md and stdout unchanged.
+  const recentWork = formatRecentWorktreeWork(listRecentWorktreeWork(ROOT), ROOT);
+  const content = buildHandoff(data, args.notes, recentWork);
 
   fs.writeFileSync(HANDOFF_PATH, content, 'utf8');
   console.log(`HANDOFF.md written to ${HANDOFF_PATH}`);
+
+  if (recentWork) {
+    console.log('');
+    console.log(recentWork.headline);
+    for (const line of recentWork.entryLines) console.log(`  - ${line}`);
+    for (const line of recentWork.noteLines) console.log(line);
+    console.log('');
+  }
 
   const advisory = handoffGitAdvisory(ROOT);
   if (advisory) console.log(advisory);
@@ -230,4 +255,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { handoffGitAdvisory };
+module.exports = { handoffGitAdvisory, buildHandoff };

@@ -654,14 +654,7 @@ if (REAL_ARTIFACT_LAYER) {
 // threw first and aborted the file. Gating K alone would have traded one
 // mirror failure for the next one.
 
-/** First `T-NNN` in [from, to] that appears in none of the given texts. */
-function pickUnusedTaskId(texts, from = 880, to = 999) {
-  for (let n = from; n <= to; n += 1) {
-    const id = `T-${n}`;
-    if (!texts.some((t) => t.includes(id))) return id;
-  }
-  return null;
-}
+const pickUnusedTaskId = (texts) => `T-${1 + Math.max(...[...texts.join('\n').matchAll(/T-(\d+)/g)].map((m) => +m[1]))}`; // one past the highest T-NNN in any text: absent by construction
 
 if (REAL_ARTIFACT_LAYER) {
   const tmpDir = makeTmpDir('advisory-tolerates-unrelated-warning');
@@ -670,7 +663,6 @@ if (REAL_ARTIFACT_LAYER) {
   const realTaskStatus = fs.readFileSync(path.join(REPO_ROOT, 'TASK_STATUS.md'), 'utf8');
 
   const probeId = pickUnusedTaskId([realBacklog, realTaskStatus]);
-  check('found an unused task id for the unrelated-warning probe', probeId !== null, 'T-880..T-999 all in use');
 
   const injectedBacklog = realBacklog.replace(
     /^## Active Wave\s*$/m,

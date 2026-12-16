@@ -132,3 +132,173 @@ function runScan(dir, extraArgs = []) {
 }
 
 console.log('\nAll T-479 assertions passed.');
+
+// ---------------------------------------------------------------------------
+// T-1012: the scanner's own command line. Before this task it ignored an
+// unknown token, took ANY next token as the names value, and exited 0 with a
+// note when the names flag was present but empty — each of which switched the
+// private-name category off without the operator noticing. All names below are
+// neutral synthetic placeholders; every "no echo" check asserts that none of
+// them appears in anything the scanner prints.
+// ---------------------------------------------------------------------------
+{
+  const EN = '–';
+  const NAME_ONE = 'zzT1012' + 'ScanOne';
+  const NAME_TWO = 'zzT1012' + 'ScanTwo';
+  const LIST = `${NAME_ONE},${NAME_TWO}`;
+  const cleanDir = mkTempDir('mavp-scan-t1012-clean-');
+  writeFile(path.join(cleanDir, 'fixture.txt'), 'nothing to see here\n');
+
+  // MAVP_PRIVATE_NAMES removed from the child's environment unless a case sets it.
+  function runScanNoEnv(extraArgs, extraEnv) {
+    const env = { ...process.env, ...(extraEnv || {}) };
+    if (!extraEnv || extraEnv.MAVP_PRIVATE_NAMES === undefined) delete env.MAVP_PRIVATE_NAMES;
+    return spawnSync(process.execPath, [SCAN_SCRIPT, cleanDir, ...extraArgs], { encoding: 'utf8', env });
+  }
+
+  function assertRefused(label, args, fragments, extraEnv) {
+    const result = runScanNoEnv(args, extraEnv);
+    assert.notStrictEqual(result.status, 0, `Test T-1012 (${label}) FAIL: expected a non-zero exit for ${JSON.stringify(args)}, got 0:\n${result.stdout}\n${result.stderr}`);
+    assert.ok(!/OK: scanned/.test(result.stdout), `Test T-1012 (${label}) FAIL: no scan may have run, got stdout: ${result.stdout}`);
+    for (const f of fragments) {
+      assert.ok(result.stderr.includes(f), `Test T-1012 (${label}) FAIL: expected stderr to contain ${JSON.stringify(f)}, got: ${result.stderr}`);
+    }
+    for (const n of [NAME_ONE, NAME_TWO]) {
+      assert.ok(!result.stderr.includes(n) && !result.stdout.includes(n), `Test T-1012 (${label}) FAIL: the output must not contain ${n}, got: ${result.stderr}`);
+    }
+    return result;
+  }
+
+  // (1) repeated names flag, every pairing of the two forms
+  assertRefused('rep-ss', ['--private-names', LIST, '--private-names', LIST], ['--private-names', 'repeated']);
+  assertRefused('rep-ee', [`--private-names=${LIST}`, `--private-names=${LIST}`], ['--private-names', 'repeated']);
+  assertRefused('rep-se', ['--private-names', LIST, `--private-names=${LIST}`], ['--private-names', 'repeated']);
+  assertRefused('rep-es', [`--private-names=${LIST}`, '--private-names', LIST], ['--private-names', 'repeated']);
+
+  // (2)+(6) a misspelt names flag, a second positional and a dash-led token
+  // after the names flag each exit non-zero before any file is scanned
+  assertRefused('misspelt-eq', [`--privat-names=${LIST}`], ['"--privat-names"']);
+  assertRefused('misspelt-space', ['--privat-names', LIST], ['"--privat-names"']);
+  assertRefused('second-positional', ['stray-second'], ['unrecognised extra argument']);
+  assertRefused('dash-after-flag', ['--private-names', '--dry-run'], ['--private-names requires a value', '"--dry-run"']);
+  assertRefused('en-dash-after-flag', ['--private-names', `${EN}${LIST}`], ['--private-names requires a value']);
+  assertRefused('en-dash-token', [`${EN}${EN}verbose`], ['unrecognised argument']);
+
+  // (6) the names flag present without a usable name
+  assertRefused('empty-space', ['--private-names', ''], ['without a usable name']);
+  assertRefused('empty-eq', ['--private-names='], ['without a usable name']);
+  assertRefused('commas-only', ['--private-names', ',,'], ['without a usable name']);
+  assertRefused('commas-only-eq', ['--private-names=, ,'], ['without a usable name']);
+  assertRefused('final-token', ['--private-names'], ['without a usable name']);
+  assertRefused('empty-despite-env', ['--private-names='], ['without a usable name'], { MAVP_PRIVATE_NAMES: LIST });
+  // an empty equals-form value followed by a list as a separate token: no echo
+  assertRefused('empty-eq-then-list', ['--private-names=', LIST], ['unrecognised extra argument']);
+  assertRefused('empty-eq-then-one', ['--private-names=', NAME_ONE], ['unrecognised extra argument']);
+
+  // (3) names entries, naming only the position
+  const flagEntry = assertRefused('entry-flag', ['--private-names=--dry-run'], ['entry 1']);
+  assert.ok(!flagEntry.stderr.includes('--dry-run'), `Test T-1012 (entry-flag) FAIL: the entry text must not be printed, got: ${flagEntry.stderr}`);
+  assertRefused('entry-second', [`--private-names=${NAME_ONE},.hidden`], ['entry 2']);
+  assertRefused('entry-space', ['--private-names', `${NAME_ONE},*x`], ['entry 2']);
+
+  // (6) absent flag, unset variable: behaves as before (the case the two older test files rely on)
+  const noNames = runScanNoEnv([]);
+  assert.strictEqual(noNames.status, 0, `Test T-1012 FAIL: no flag and no variable must still scan clean, got ${noNames.status}:\n${noNames.stderr}`);
+  assert.ok(/NOTE: private-repo-name detection disabled/.test(noNames.stderr), `Test T-1012 FAIL: the disabled note must stay, got: ${noNames.stderr}`);
+
+  // (7) the success line states the category
+  const withNames = runScanNoEnv(['--private-names', LIST]);
+  assert.strictEqual(withNames.status, 0, `Test T-1012 FAIL: a clean tree with two names must scan clean, got ${withNames.status}:\n${withNames.stderr}`);
+  assert.ok(/zero findings/.test(withNames.stdout), `Test T-1012 FAIL: the zero-findings wording must stay, got: ${withNames.stdout}`);
+  assert.ok(/private-name category: on \(2 name\(s\)\)/.test(withNames.stdout), `Test T-1012 FAIL: expected the category stated as on with a count of 2, got: ${withNames.stdout}`);
+  assert.ok(!withNames.stdout.includes(NAME_ONE) && !withNames.stdout.includes(NAME_TWO), `Test T-1012 FAIL: no name may be printed, got: ${withNames.stdout}`);
+  assert.ok(/zero findings/.test(noNames.stdout) && /private-name category: off/.test(noNames.stdout), `Test T-1012 FAIL: with no names the category must read off, got: ${noNames.stdout}`);
+  const viaEnv = runScanNoEnv([], { MAVP_PRIVATE_NAMES: LIST });
+  assert.strictEqual(viaEnv.status, 0, 'Test T-1012 FAIL: the environment-variable fallback must keep working');
+  assert.ok(/private-name category: on \(2 name\(s\)\)/.test(viaEnv.stdout), `Test T-1012 FAIL: the fallback names count too, got: ${viaEnv.stdout}`);
+
+  console.log('Test T-1012 passed: the scanner refuses a repeated or misspelt names flag, a second positional, a dash-led token, an empty/commas-only/final-token names flag and a bad entry before any scan, echoes no name, still runs with the flag absent, and its success line states the private-name category and count');
+}
+
+console.log('\nAll T-1012 assertions passed.');
+
+// ---------------------------------------------------------------------------
+// T-1012 follow-up: (F1) the dash predicate must run in linear time on a long
+// run of leading format characters, and (F2) the token-echo helper must not
+// print a names list however its names are separated. The predicate probe runs
+// in a child process with a timeout so a regression fails this test instead of
+// hanging it.
+// ---------------------------------------------------------------------------
+{
+  const probeSource =
+    `const s = require(${JSON.stringify(SCAN_SCRIPT)});` +
+    "const run = '\\ufeff'.repeat(200);" +
+    'const t0 = Date.now();' +
+    "const plain = s.isDashLed(run + 'x');" +
+    "const dashed = s.isDashLed(run + '-');" +
+    "const enDashed = s.isDashLed(run + '\\u2013x');" +
+    "const soft = s.isDashLed('\\u200b\\u00adx');" +
+    "const rendered = s.describeOffendingToken(run + '--flag');" +
+    'console.log(JSON.stringify({ plain, dashed, enDashed, soft, rendered, ms: Date.now() - t0 }));';
+  const probe = spawnSync(process.execPath, ['-e', probeSource], { encoding: 'utf8', timeout: 20000 });
+  assert.strictEqual(probe.status, 0, `Test T-1012 F1 FAIL: the predicate probe did not finish within 20 s (status ${probe.status}, signal ${probe.signal})`);
+  const measured = JSON.parse(probe.stdout);
+  assert.strictEqual(measured.plain, false, 'Test T-1012 F1 FAIL: 200 U+FEFF then a letter is not dash-led');
+  assert.strictEqual(measured.dashed, true, 'Test T-1012 F1 FAIL: 200 U+FEFF then a hyphen is dash-led');
+  assert.strictEqual(measured.enDashed, true, 'Test T-1012 F1 FAIL: 200 U+FEFF then an en dash is dash-led');
+  assert.strictEqual(measured.soft, true, 'Test T-1012 F1 FAIL: a zero-width space then the soft hyphen is dash-led');
+  assert.strictEqual(measured.rendered, '"--flag"', `Test T-1012 F1 FAIL: the renderer looks through the same run, got ${measured.rendered}`);
+  assert.ok(measured.ms < 2000, `Test T-1012 F1 FAIL: five predicate calls on a 200-character run took ${measured.ms} ms (linear time expected)`);
+
+  const { describeOffendingToken, buildLockArgv } = require('./mavp-publish-scan.js');
+  assert.ok(typeof buildLockArgv === 'function', 'Test T-1012 F2 FAIL: shared helpers are exported');
+  const WITHHELD = /^\(text withheld/;
+  const nameOne = 'zzT1012' + 'EchoOne';
+  const nameTwo = 'zzT1012' + 'EchoTwo';
+  // a dash-led token is cut at the first character that is not a letter, digit, underscore or dash
+  const dashLedCases = [
+    [`--privte-names:${nameOne}`, '"--privte-names"'],
+    [`--privte-names=${nameOne},${nameTwo}`, '"--privte-names"'],
+    [`--privte-names;${nameOne}`, '"--privte-names"'],
+    [`--privte-names|${nameOne}`, '"--privte-names"'],
+    [`--privte-names/${nameOne}`, '"--privte-names"'],
+    [`--privte-names,${nameOne}`, '"--privte-names"'],
+    [`--privte-names ${nameOne}`, '"--privte-names"'],
+    ['--dry-run=true', '"--dry-run=true"'],
+    ['--dry-run', '"--dry-run"'],
+    ['–flag:x', '"–flag"'],
+  ];
+  for (const [input, expected] of dashLedCases) {
+    assert.strictEqual(describeOffendingToken(input), expected, `Test T-1012 F2 FAIL: ${JSON.stringify(input)} should render as ${expected}, got ${describeOffendingToken(input)}`);
+  }
+  // any other token is withheld when it holds a character that is not a letter, digit, underscore or hyphen
+  for (const sep of [',', ';', '|', ':', '/', ' ', '=', '\\', '+', '.']) {
+    const shown = describeOffendingToken(`${nameOne}${sep}${nameTwo}`);
+    assert.ok(WITHHELD.test(shown), `Test T-1012 F2 FAIL: a plain token joined with ${JSON.stringify(sep)} must be withheld, got ${shown}`);
+  }
+  // a token in the names-value slot is shown only when it is nothing but a flag name
+  assert.strictEqual(describeOffendingToken('--dry-run', true), '"--dry-run"', 'Test T-1012 F2 FAIL: a bare flag in the value slot is shown');
+  assert.ok(WITHHELD.test(describeOffendingToken(`\u2013${nameOne},${nameTwo}`, true)), 'Test T-1012 F2 FAIL: a dash-led list in the value slot is withheld');
+  assert.ok(WITHHELD.test(describeOffendingToken(`-${nameOne};${nameTwo}`, true)), 'Test T-1012 F2 FAIL: a dash-led list joined by a semicolon in the value slot is withheld');
+  assert.strictEqual(describeOffendingToken('stray-third'), '"stray-third"', 'Test T-1012 F2 FAIL: a lone word may be shown (the named residual)');
+  assert.ok(describeOffendingToken('x'.repeat(100)).length <= 42, 'Test T-1012 F2 FAIL: still cut at 40 characters');
+
+  // end to end through the scanner's own command line
+  const joiners = [',', ';', '|', ':', '/'];
+  for (const sep of joiners) {
+    const list = `${nameOne}${sep}${nameTwo}`;
+    for (const args of [[list], [`--privte-names${sep}${list}`], ['--private-names=', list]]) {
+      const run = spawnSync(process.execPath, [SCAN_SCRIPT, cleanDirForF2(), ...args], { encoding: 'utf8' });
+      assert.notStrictEqual(run.status, 0, `Test T-1012 F2 FAIL: expected a refusal for ${JSON.stringify(args)}`);
+      assert.ok(!run.stderr.includes(nameOne) && !run.stderr.includes(nameTwo) && !run.stdout.includes(nameOne), `Test T-1012 F2 FAIL: ${JSON.stringify(args)} must not print a name, got: ${run.stderr}`);
+    }
+  }
+  function cleanDirForF2() {
+    const dir = mkTempDir('mavp-scan-t1012-f2-');
+    writeFile(path.join(dir, 'fixture.txt'), 'nothing to see here\n');
+    return dir;
+  }
+  console.log('Test T-1012 follow-up passed: the dash predicate is linear on a 200-character run of format characters, and an offending token is cut at the first character outside letters, digits, underscore and dashes (dash-led) or withheld (anything else with a separator), on the scanner command line too');
+}
+
+console.log('\nAll T-1012 follow-up assertions passed.');

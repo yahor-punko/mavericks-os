@@ -41,7 +41,7 @@ function resolveMavericksScriptsDir() {
 }
 
 const MAVERICKS_SCRIPTS_DIR = resolveMavericksScriptsDir();
-const { handleHelpFlag, buildDeployQueue, renderSessionBrief, classifyNextAction, countIntakeUntriaged, countUnackedFeedbackAnswers, countUnreviewedSkillProposals, resolveIntakeDir, semverCompare, computeDueRechecks, computeMustRead, detectPermissionModeConflict, partitionInstallerManaged, splitMustReadOversized, generateProcessStateMd, guardReportingWrite, getDeployPendingForRepo, IN_FLIGHT_STATUSES, normalizeDeployField, parseBlockedBy, parseHold, parseModuleRegistry, parseTasksWithRepo, resolvePermissionMode, resolveContextBundlePath, todayIso } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
+const { handleHelpFlag, buildDeployQueue, renderSessionBrief, classifyNextAction, countIntakeUntriaged, countUnackedFeedbackAnswers, countUnreviewedSkillProposals, resolveIntakeDir, semverCompare, computeDueRechecks, computeMustRead, detectPermissionModeConflict, partitionInstallerManaged, splitMustReadOversized, generateProcessStateMd, guardReportingWrite, listUncommittedWorktrees, getDeployPendingForRepo, IN_FLIGHT_STATUSES, normalizeDeployField, parseBlockedBy, parseHold, parseModuleRegistry, parseTasksWithRepo, resolvePermissionMode, resolveContextBundlePath, todayIso } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
@@ -1000,6 +1000,14 @@ function main() {
   // T-972: additive, read-only; omitted when every passed push is quoted.
   const unloggedPushes = computeUnloggedPushes(ROOT);
 
+  // T-996: additive, read-only (every status call runs with GIT_OPTIONAL_LOCKS=0);
+  // always an array, empty when no linked worktree holds uncommitted changes, when
+  // ROOT is not a repository, and in a never-a-project root. Never throws.
+  let worktreesUncommitted = [];
+  try {
+    worktreesUncommitted = writeGuard.skip ? [] : listUncommittedWorktrees(ROOT);
+  } catch { /* advisory */ }
+
   const output = {
     initiative,
     stage,
@@ -1035,6 +1043,7 @@ function main() {
     ...(feedbackAnswersUnacked > 0 ? { feedback_answers_unacked: feedbackAnswersUnacked } : {}),
     ...(skillProposalsUnreviewed > 0 ? { skill_proposals_unreviewed: skillProposalsUnreviewed } : {}),
     ...(unloggedPushes.length > 0 ? { unlogged_pushes: unloggedPushes } : {}),
+    worktrees_uncommitted: worktreesUncommitted,
     // T-847: additive, present only when this run skipped its state writes in a never-a-project root.
     ...(writeGuard.skip
       ? { reporting_write_skipped: { discriminator: writeGuard.discriminator, resolved_root: writeGuard.resolvedRoot, reason: writeGuard.discriminatorText } }

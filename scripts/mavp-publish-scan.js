@@ -27,6 +27,14 @@
 // inactive for that run (a note is printed) — every other category (secret
 // token shapes, /Users/ paths, emails) remains always-on and unaffected.
 //
+// T-1012: the flag, when it IS present, must carry at least one usable name,
+// may be given only once, and may not be followed by a dash-led token or
+// carry an entry that does not begin with a letter, digit or underscore. An
+// unknown token or a second positional is refused. Each of those used to be
+// ignored, which switched the private-name category off without a word. A
+// refusal never prints a names value; the success line states whether the
+// private-name category was on and how many names it carried (never which).
+//
 // A supplied name ending in `-` (e.g. `acme-`) is treated as a prefix and
 // matches any following identifier characters (e.g. `acme-web`); any other
 // supplied name is matched as a whole word (case-insensitive).
@@ -291,26 +299,222 @@ function buildCategories(privateNames) {
 }
 
 // ---------------------------------------------------------------------------
+// Shared command-line helpers (T-1012) — used by this script's own parseArgs()
+// and by the parseArgs() of mavp-publish-build.js and mavp-publish-release.js,
+// so the three command lines cannot drift apart on what counts as flag-shaped,
+// how an offending token is shown, or what reaches the lock record.
+// ---------------------------------------------------------------------------
+
+// A token is dash-led when its first character, once leading whitespace and
+// Unicode format characters (category Cf: the zero-width space and joiners, the
+// byte-order mark, the bidirectional marks and the like) are looked through, is
+// any Unicode dash punctuation (category Pd: the ASCII hyphen, en and em dashes,
+// the non-breaking hyphen, the figure dash, the full-width hyphen-minus and the
+// rest), the minus sign, the soft hyphen or the hyphen bullet. The soft hyphen
+// is itself a format character; it is excluded from the look-through so that it
+// still counts as a dash. The ASCII hyphen alone is not enough: an en-dash-led
+// token typed or pasted from formatted text looks like a flag to a person and
+// would otherwise be read as a names value or a directory, and a zero-width
+// space in front of a flag hides it from the same check.
+// One class, not two alternatives: U+FEFF is both whitespace and a format
+// character, so `(?:\\s|\\p{Cf})*` matched it two ways and backtracked
+// exponentially on a long run followed by a non-dash. The soft hyphen is
+// carved out of the class with a lookahead, which consumes nothing.
+const LEADING_SKIPPABLE = '(?:(?!\\u00AD)[\\s\\p{Cf}])*';
+const DASH_LED_PATTERN = new RegExp(`^${LEADING_SKIPPABLE}[\\p{Pd}\\u2212\\u00AD\\u2043]`, 'u');
+const LEADING_SKIPPABLE_PATTERN = new RegExp(`^${LEADING_SKIPPABLE}`, 'u');
+
+function isDashLed(token) {
+  return typeof token === 'string' && DASH_LED_PATTERN.test(token);
+}
+
+const ECHO_MAX_CHARS = 40;
+// The only text kept after an equals sign: a boolean word, as in a mistyped
+// `--dry-run=true`. Anything else after the first equals sign is dropped.
+const BOOLEAN_WORD_PATTERN = /^(?:true|false|yes|no|on|off|0|1)$/i;
+
+// The characters a flag name is made of: letters, digits, underscore and dashes
+// (any of the dashes the dash-led predicate recognises). The character classes
+// below are single, non-overlapping classes (no nested or alternated quantifier),
+// so none of them can backtrack badly.
+const FLAG_NAME_CHARS = '[\\p{L}\\p{N}_\\p{Pd}\\u2212\\u00AD\\u2043]';
+const FLAG_NAME_PREFIX_PATTERN = new RegExp(`^${FLAG_NAME_CHARS}*`, 'u');
+const NOT_A_PLAIN_WORD_PATTERN = new RegExp(`[^\\p{L}\\p{N}_\\p{Pd}\\u2212\\u00AD\\u2043]`, 'u');
+
+// Renders an offending command-line token for an error message, ready to print
+// (quoted). The point is that a mistyped names flag must not print the names
+// list the operator typed with it, however its names are separated (comma,
+// semicolon, pipe, colon, slash, whitespace, equals sign or anything else), so:
+//   - a dash-led token is shown as its flag name only, cut at the first
+//     character that is not a letter, digit, underscore or dash; the one text
+//     kept after an equals sign is a boolean word, as in a mistyped
+//     `--dry-run=true`;
+//   - any other token is shown only when it is a single plain word (letters,
+//     digits, underscore, dashes); one holding any other character, which could
+//     be a separator between names, is not shown at all;
+//   - what is shown is cut at 40 characters.
+// A lone word is the named residual: one name typed alone is indistinguishable
+// from a stray word and can still be shown.
+// `valueSlot` is for a token that sits where a names value was expected (the
+// token after the names flag): there a dash-led token is shown only when it is
+// nothing but a flag name, because anything after the name part is more likely
+// the start of a names list than a mistyped flag.
+function describeOffendingToken(token, valueSlot) {
+  const text = String(token).replace(LEADING_SKIPPABLE_PATTERN, '');
+  let shown;
+  if (isDashLed(text)) {
+    shown = FLAG_NAME_PREFIX_PATTERN.exec(text)[0];
+    const rest = text.slice(shown.length);
+    if (valueSlot && rest !== '') {
+      return '(text withheld: it may hold a names list)';
+    }
+    if (rest.startsWith('=') && BOOLEAN_WORD_PATTERN.test(rest.slice(1))) {
+      shown = text;
+    }
+  } else {
+    if (NOT_A_PLAIN_WORD_PATTERN.test(text)) {
+      return '(text withheld: it may hold a names list)';
+    }
+    shown = text;
+  }
+  return JSON.stringify(Array.from(shown).slice(0, ECHO_MAX_CHARS).join(''));
+}
+
+// True for a token that looks like a (misspelt) names flag; the parsers use it
+// to stop echoing positionals once a names flag has been seen on the line.
+function looksLikeNamesFlag(token) {
+  if (!isDashLed(token)) return false;
+  const flagPart = String(token).split('=')[0];
+  return /private|names/i.test(flagPart);
+}
+
+// Checks a command-line names value. Returns null when every non-empty entry
+// begins with a letter, digit or underscore (the only first characters a
+// private name can match on: detection is word-boundary anchored), otherwise
+// the 1-based position of the first entry that does not, counted over the
+// comma-separated pieces. Only the position is ever reported, never the entry.
+// Command line only: parsePrivateNamesList() and resolvePrivateNames() are
+// deliberately left alone, so the environment-variable path, the pre-commit
+// guard and the operator commands keep their behaviour.
+function findInvalidNamesEntryPosition(raw) {
+  if (typeof raw !== 'string') return null;
+  const pieces = raw.split(',');
+  for (let i = 0; i < pieces.length; i++) {
+    const entry = pieces[i].trim();
+    if (entry !== '' && !/^\w/.test(entry)) return i + 1;
+  }
+  return null;
+}
+
+function describeInvalidNamesEntry(flag, position) {
+  return (
+    `${flag} entry ${position} does not begin with a letter, digit or underscore — refusing ` +
+    '(only its position is shown, never the entry; a private name is matched on a word boundary, ' +
+    'so such an entry could never match).'
+  );
+}
+
+function describeRepeatedFlag(flag) {
+  return `${flag} is repeated — it was given more than once; refusing to guess which value is meant (neither value is shown).`;
+}
+
+// The message for a surplus positional argument. When the line carries anything
+// that looks like a names flag, or the token itself cannot be a plain word, the
+// token is not shown at all: it is most likely the names list that a mistyped
+// or empty names flag left behind as a positional.
+function describeSurplusArgument(argv, token, position, expected) {
+  if (argv.some(looksLikeNamesFlag)) {
+    return (
+      `unrecognised extra argument (positional argument ${position}) — expected ${expected}; ` +
+      'its text is not shown because it may be a names list.'
+    );
+  }
+  return `unrecognised extra argument ${describeOffendingToken(token)} — expected ${expected}.`;
+}
+
+const LOCK_ARGV_NAMES_PLACEHOLDER = '<private names withheld>';
+
+// The argv recorded in the publish lock's metadata file (and printed back when
+// another run contends for the lock) must not carry the names value: the lock
+// file sits next to the clone directory and its text is shown to whoever
+// contends. Returns a copy with the value of the names flag, in either form,
+// replaced by a fixed placeholder; everything else is kept as typed.
+function buildLockArgv(argv) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--private-names') {
+      out.push(arg);
+      if (i + 1 < argv.length) {
+        out.push(LOCK_ARGV_NAMES_PLACEHOLDER);
+        i++;
+      }
+    } else if (typeof arg === 'string' && arg.startsWith('--private-names=')) {
+      out.push(`--private-names=${LOCK_ARGV_NAMES_PLACEHOLDER}`);
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
+// T-1012: the parser used to ignore an unknown token, take ANY next token as
+// the names value and keep only the last of two names flags, so a typo could
+// quietly switch private-name detection off. It now records the FIRST problem
+// in `argError` (main() refuses on it before touching the filesystem) and
+// reports whether the names flag was present at all.
 function parseArgs(argv) {
   const positional = [];
   let privateNames = null;
+  let namesFlagGiven = false;
+  let argError = null;
+
+  function noteError(message) {
+    if (argError === null) argError = message;
+  }
+
+  function setNames(value) {
+    if (namesFlagGiven) noteError(describeRepeatedFlag('--private-names'));
+    namesFlagGiven = true;
+    privateNames = value;
+  }
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--private-names') {
-      privateNames = argv[i + 1] || '';
+      const next = argv[i + 1];
+      if (isDashLed(next)) {
+        noteError(
+          `--private-names requires a value, but the next argument is ${describeOffendingToken(next, true)}, which ` +
+            'begins with a dash and is taken to be a flag — refusing to read a flag as the names value.'
+        );
+      }
+      setNames(next || '');
       i++;
     } else if (arg.startsWith('--private-names=')) {
-      privateNames = arg.slice('--private-names='.length);
+      setNames(arg.slice('--private-names='.length));
+    } else if (isDashLed(arg)) {
+      noteError(`unrecognised argument ${describeOffendingToken(arg)} — this command defines no such flag.`);
     } else {
       positional.push(arg);
+      if (positional.length > 1) {
+        noteError(
+          describeSurplusArgument(argv, arg, positional.length, 'exactly one positional argument (<assembled-dir>)')
+        );
+      }
     }
   }
 
-  return { targetDir: positional[0], privateNames };
+  return {
+    targetDir: positional[0],
+    privateNames,
+    namesFlagGiven,
+    argError,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -482,16 +686,56 @@ function printUsage() {
       '                        ending in "-" matches as a prefix. Falls back\n' +
       '                        to the MAVP_PRIVATE_NAMES env var if omitted.\n' +
       '                        If neither is supplied, private-repo-name\n' +
-      '                        detection is disabled for the run.'
+      '                        detection is disabled for the run. Given with\n' +
+      '                        no usable name, given twice, or followed by a\n' +
+      '                        dash-led token, it is refused.'
   );
 }
 
 function main() {
-  const { targetDir, privateNames: privateNamesArg } = parseArgs(process.argv.slice(2));
+  const { targetDir, privateNames: privateNamesArg, namesFlagGiven, argError } = parseArgs(process.argv.slice(2));
+
+  // T-1012: an argument this command does not define, a repeated or flag-shaped
+  // names value, or a bad names entry refuses the run before the filesystem is
+  // touched. The message never carries a names value (see describeOffendingToken).
+  if (argError) {
+    printUsage();
+    console.error(`\nERROR: ${argError}`);
+    process.exit(1);
+  }
 
   if (!targetDir) {
     printUsage();
     process.exit(1);
+  }
+
+  // T-1012: a names flag that is present must carry a usable name. Before this
+  // check an empty value (or commas only, or the flag as the final token) fell
+  // through to a "detection disabled" note and exit 0, which is how a
+  // private-name scan was quietly switched off. Absent flag: unchanged.
+  if (namesFlagGiven) {
+    let given;
+    try {
+      given = parsePrivateNamesList(privateNamesArg);
+    } catch (err) {
+      console.error(`ERROR: ${err.message}`);
+      process.exit(1);
+    }
+    if (given.length === 0) {
+      console.error(
+        'ERROR: --private-names was given without a usable name — an empty value, commas only, or the flag ' +
+          'as the last argument. Refusing: this would switch private-name detection off. Supply at least one ' +
+          'name, or leave the flag out (and MAVP_PRIVATE_NAMES unset) to run without that category.'
+      );
+      process.exit(1);
+    }
+    // The entry rule runs AFTER the parser above, so a punctuation-only entry
+    // keeps the parser's own explanatory refusal.
+    const badPosition = findInvalidNamesEntryPosition(privateNamesArg);
+    if (badPosition !== null) {
+      console.error(`ERROR: ${describeInvalidNamesEntry('--private-names', badPosition)}`);
+      process.exit(1);
+    }
   }
 
   let stat;
@@ -541,9 +785,15 @@ function main() {
   }
 
   if (findings.length === 0) {
+    // T-1012: state the category, so a reader of the log can tell a clean scan
+    // with private-name detection on from one that ran without it. The count is
+    // of usable names; no name is ever printed.
+    const privateCategory = categories.find((c) => c.name === PRIVATE_NAME_CATEGORY);
+    const categoryState = privateCategory ? `on (${privateCategory.regexes.length} name(s))` : 'off';
     console.log(
       `OK: scanned ${entries.length} entrie(s) (${entries.length - symlinkCount} file(s), ` +
-        `${symlinkCount} symlink target(s)) in ${resolvedDir} — zero findings.`
+        `${symlinkCount} symlink target(s)) in ${resolvedDir} — zero findings. ` +
+        `private-name category: ${categoryState}.`
     );
     process.exit(0);
   }
@@ -595,6 +845,16 @@ module.exports = {
   buildPrivateNameRegexes,
   isUsablePrivateName,
   PRIVATE_NAME_CATEGORY,
+  // T-1012 — the shared command-line helpers (see their comment above).
+  isDashLed,
+  describeOffendingToken,
+  describeSurplusArgument,
+  describeRepeatedFlag,
+  describeInvalidNamesEntry,
+  findInvalidNamesEntryPosition,
+  looksLikeNamesFlag,
+  buildLockArgv,
+  LOCK_ARGV_NAMES_PLACEHOLDER,
 };
 
 if (require.main === module) {

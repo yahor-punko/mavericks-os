@@ -6682,6 +6682,364 @@ function formatWorktreePruneSuggestion(entries) {
 }
 
 // ---------------------------------------------------------------------------
+// T-995: recent work not on main, in linked worktrees — the close/handoff
+// advisory block. One helper, used by --close-session (both modes) and
+// --handoff, so the two commands cannot disagree.
+//
+// What it is: a list of linked worktrees that changed recently and hold work
+// that is not on main, so the Main Agent checks for sub-agents that have not
+// reported before the chat ends (docs/core/ORCHESTRATION_RULES.md, section
+// "Session close with sub-agents in flight").
+//
+// What it is NOT: a live-agent detector. Nothing on disk records a running
+// agent. In particular the `locked` flag that listGitWorktrees() parses is
+// deliberately NOT used here: whether a harness locks a worktree for a live
+// agent, and whether a lock is released when the agent ends, is unverified, so
+// a lock (or its absence) would read as liveness evidence it is not. The block
+// therefore shows recent work only, and its wording must claim no more.
+//
+// Per-worktree facts are kept in one flat object per entry (tipCommitMs,
+// statusPathsMtimeMs, directoryMtimeMs, createdMs, ...) so a later consumer
+// can reuse them without recomputing.
+// ---------------------------------------------------------------------------
+
+/**
+ * The window for "recent", in minutes. Its own constant, deliberately NOT
+ * WORKTREE_PRUNE_MTIME_THRESHOLD_MS — that one guards pruning, this one decides
+ * what the close/handoff block lists, and the two may be tuned independently.
+ */
+const RECENT_WORKTREE_WORK_WINDOW_MINUTES = 60;
+const RECENT_WORKTREE_WORK_WINDOW_MS = RECENT_WORKTREE_WORK_WINDOW_MINUTES * 60 * 1000;
+
+/**
+ * Paths `git status` lists in `worktreePath` (tracked changes and untracked
+ * files), or null when the check cannot be performed. Runs with
+ * `--untracked-files=all`, so an untracked DIRECTORY is expanded into the
+ * files inside it and each file's own mtime counts; a directory's mtime does
+ * not move when a nested file changes, so measuring the directory alone would
+ * miss an edit inside it. The one remaining directory-shaped entry is a nested
+ * repository (git lists it as a single path with a trailing slash); that is
+ * measured by its own directory mtime. A rename or copy contributes both its
+ * new and its original path.
+ */
+function readWorktreeStatusPaths(worktreePath) {
+  try {
+    const output = cp.execFileSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], {
+      cwd: worktreePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    const records = output.split('\0');
+    const paths = [];
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (rec.length < 4) continue;
+      paths.push(rec.slice(3));
+      if (/[RC]/.test(rec.slice(0, 2))) {
+        i += 1;
+        if (records[i]) paths.push(records[i]);
+      }
+    }
+    return paths;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Newest mtime (ms) over `relPaths` under `worktreePath`, or null when the list
+ * is empty or nothing can be stat'd. A path that no longer exists (a deleted
+ * file) is measured by its nearest existing parent directory, whose mtime moves
+ * when an entry is removed. Never follows symlinks, never throws.
+ */
+function newestPathMtimeMs(worktreePath, relPaths) {
+  let newest = null;
+  for (const rel of relPaths || []) {
+    let p = path.join(worktreePath, rel);
+    for (;;) {
+      try {
+        const ms = fs.lstatSync(p).mtimeMs;
+        if (newest === null || ms > newest) newest = ms;
+        break;
+      } catch {
+        const parent = path.dirname(p);
+        if (parent === p || p === worktreePath) break;
+        p = parent;
+      }
+    }
+  }
+  return newest;
+}
+
+/** Committer time of `ref`'s tip commit in ms, or null when it cannot be read. */
+function readTipCommitTimeMs(root, ref) {
+  if (!ref) return null;
+  try {
+    const out = cp.execFileSync('git', ['log', '-1', '--format=%ct', ref, '--'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const secs = Number(out.trim());
+    return Number.isFinite(secs) && out.trim() !== '' ? secs * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Directory creation time in ms, or null when the platform reports none. */
+function getWorktreeDirectoryCreatedMs(worktreePath) {
+  try {
+    const ms = fs.statSync(worktreePath).birthtimeMs;
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Id of the task whose TASK_STATUS.md block names `branch` (the branch name as
+ * a whole token anywhere in the block), or null. When several blocks name it,
+ * a block in an in-flight status wins; ties go to the highest task number.
+ * `main`/`master` and a missing branch never match.
+ */
+function findTaskIdNamingBranch(taskStatusText, branch) {
+  if (!taskStatusText || !branch || branch === 'main' || branch === 'master') return null;
+  const escaped = branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tokenRe = new RegExp(`(?<![A-Za-z0-9._/-])${escaped}(?![A-Za-z0-9_/-])`);
+  let best = null;
+  for (const block of parseAllTaskBlocks(taskStatusText)) {
+    if (!tokenRe.test(block)) continue;
+    const idMatch = block.match(/^###\s+(T-(\d+))/);
+    if (!idMatch) continue;
+    const candidate = {
+      id: idMatch[1],
+      num: Number(idMatch[2]),
+      inFlight: IN_FLIGHT_STATUSES.has(extractBlockField(block, 'Status')),
+    };
+    if (
+      !best ||
+      (candidate.inFlight && !best.inFlight) ||
+      (candidate.inFlight === best.inFlight && candidate.num > best.num)
+    ) {
+      best = candidate;
+    }
+  }
+  return best ? best.id : null;
+}
+
+/**
+ * List the linked worktrees of `root`'s repo that changed within the window
+ * and hold work that is not on main (T-995). One entry per linked worktree
+ * that is (a) dirty, (b) unintegrated, or (c) clean-and-integrated with its
+ * directory created inside the window (a just-spawned worktree no one has
+ * edited yet) — and whose LAST CHANGE is inside the window. Last change is the
+ * newest of: the tip commit time, the mtime of every path `git status` lists
+ * (see readWorktreeStatusPaths — an untracked directory is expanded to its
+ * files), and the worktree directory's own mtime.
+ *
+ * Classification comes from classifyWorktrees(), so this block, the hygiene
+ * counts line and --worktree-report cannot disagree. The primary checkout is
+ * never listed. Never throws: a root that is not a repository, or a mainRef
+ * that does not resolve, gives an empty list.
+ *
+ * @param {string} root
+ * @param {object} [options]
+ * @param {string} [options.mainRef='main']
+ * @param {number} [options.now=Date.now()]
+ * @param {number} [options.windowMs=RECENT_WORKTREE_WORK_WINDOW_MS]
+ * @returns {Array<{path:string, branch:string|null, classification:string, ageMinutes:number, taskId:string|null, lastChangeMs:number, tipCommitMs:number|null, statusPathsMtimeMs:number|null, directoryMtimeMs:number|null, createdMs:number|null}>}
+ *   newest change first.
+ */
+function listRecentWorktreeWork(root, options = {}) {
+  try {
+    const mainRef = options.mainRef || 'main';
+    const now = options.now != null ? options.now : Date.now();
+    const windowMs = options.windowMs != null ? options.windowMs : RECENT_WORKTREE_WORK_WINDOW_MS;
+
+    const all = listGitWorktrees(root);
+    if (all.length === 0) return [];
+    const primaryReal = safeRealpath(all[0].path);
+
+    let classified;
+    try {
+      classified = classifyWorktrees(root, { mainRef, now });
+    } catch {
+      return [];
+    }
+
+    let taskStatusText = null;
+    try {
+      taskStatusText = fs.readFileSync(path.join(root, 'TASK_STATUS.md'), 'utf8');
+    } catch { /* no TASK_STATUS.md: every entry names no task */ }
+
+    const result = [];
+    for (const wt of classified) {
+      if (safeRealpath(wt.path) === primaryReal) continue;
+      const directoryMtimeMs = wt.mtimeMs;
+      if (directoryMtimeMs == null) continue; // directory gone: no work to see
+      const tipCommitMs = readTipCommitTimeMs(root, wt.branch || wt.head);
+      const statusPathsMtimeMs =
+        wt.classification === 'dirty' ? newestPathMtimeMs(wt.path, readWorktreeStatusPaths(wt.path)) : null;
+      const createdMs = getWorktreeDirectoryCreatedMs(wt.path);
+
+      const lastChangeMs = Math.max(
+        tipCommitMs != null ? tipCommitMs : -Infinity,
+        statusPathsMtimeMs != null ? statusPathsMtimeMs : -Infinity,
+        directoryMtimeMs
+      );
+      if (!(now - lastChangeMs < windowMs)) continue;
+      if (
+        wt.classification === 'clean-and-integrated' &&
+        !(createdMs != null && now - createdMs < windowMs)
+      ) {
+        continue;
+      }
+
+      result.push({
+        path: wt.path,
+        branch: wt.branch,
+        classification: wt.classification,
+        ageMinutes: Math.max(0, Math.floor((now - lastChangeMs) / 60000)),
+        taskId: findTaskIdNamingBranch(taskStatusText, wt.branch),
+        lastChangeMs,
+        tipCommitMs,
+        statusPathsMtimeMs,
+        directoryMtimeMs,
+        createdMs,
+      });
+    }
+    result.sort((a, b) => b.lastChangeMs - a.lastChangeMs || (a.path < b.path ? -1 : 1));
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+const RECENT_WORKTREE_CLASS_LABELS = {
+  dirty: 'uncommitted changes',
+  unintegrated: 'commits not on main',
+  'clean-and-integrated': 'clean, directory newly created',
+};
+
+/**
+ * Render listRecentWorktreeWork() output for display. Returns null for an empty
+ * list (callers then print and write nothing), else `{headline, entryLines,
+ * noteLines}`; the terminal block and the HANDOFF.md section are both built
+ * from these same strings. The note says what the list is not: it cannot tell
+ * whether a sub-agent is still running.
+ *
+ * @param {Array} entries - listRecentWorktreeWork() output.
+ * @param {string} [root] - when given, paths inside it print relative to it.
+ * @returns {{headline:string, entryLines:string[], noteLines:string[]}|null}
+ */
+function formatRecentWorktreeWork(entries, root) {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const rootReal = root ? safeRealpath(root) : null;
+  const display = (p) => {
+    if (!rootReal) return p;
+    const rel = path.relative(rootReal, safeRealpath(p));
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : p;
+  };
+  const entryLines = entries.map(
+    (e) =>
+      `${e.branch || '(detached)'} — ${RECENT_WORKTREE_CLASS_LABELS[e.classification] || e.classification}` +
+      ` — last change ${e.ageMinutes} min ago — task ${e.taskId || 'none'} — ${display(e.path)}`
+  );
+  return {
+    headline:
+      `Linked worktrees with recent work not on main — changed within the last ` +
+      `${RECENT_WORKTREE_WORK_WINDOW_MINUTES} minutes (${entries.length}):`,
+    entryLines,
+    noteLines: [
+      'This lists recent work only; it cannot tell whether a sub-agent is still running in any of these.',
+      'When a sub-agent that has not reported owns one of them, the chat must not be ended: wait for its report first ' +
+        '(docs/core/ORCHESTRATION_RULES.md, section "Session close with sub-agents in flight").',
+    ],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// T-996: linked worktrees holding uncommitted changes, for the --agent brief.
+//
+// A chat that ended without the close ritual leaves edits sitting in a linked
+// worktree; the next session must be told, so the work is recovered instead of
+// redone (docs/core/ORCHESTRATION_RULES.md, "GAP B — Orphaned work: recovery
+// before integration"). While sub-agents run, every live worktree with edits
+// is listed as well, so the facts reported here are only "uncommitted changes
+// exist" — never that the work is abandoned or that no agent owns it.
+//
+// This is a reporting surface, so it must not write. A plain `git status`
+// refreshes a stat-dirty index and rewrites the index file; every status call
+// here runs with GIT_OPTIONAL_LOCKS=0, which makes git skip that write.
+// ---------------------------------------------------------------------------
+
+/**
+ * Number of paths `git status` lists in `worktreePath` (tracked changes and
+ * untracked entries; an untracked directory counts as one path, a rename or
+ * copy as one), or null when the check cannot be performed. Read-only: the
+ * call runs with GIT_OPTIONAL_LOCKS=0 so it never rewrites the index file.
+ */
+function countWorktreeChangedPaths(worktreePath) {
+  try {
+    const output = cp.execFileSync('git', ['status', '--porcelain', '-z', '--untracked-files=normal'], {
+      cwd: worktreePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 256 * 1024 * 1024,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    });
+    const records = output.split('\0');
+    let count = 0;
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (rec.length < 4) continue;
+      count += 1;
+      if (/[RC]/.test(rec.slice(0, 2))) i += 1; // the next record is the original path
+    }
+    return count;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * List the linked worktrees of `root`'s repo that hold uncommitted changes
+ * (T-996): one entry per linked worktree whose `git status` lists at least one
+ * path, `{branch, path, changed_paths}` — `branch` is null for a detached HEAD,
+ * `path` is relative to `root`, sorted by path. The primary checkout and `root`
+ * itself are never listed, nor is a worktree whose status cannot be read.
+ * Clean worktrees, with or without commits not on main, are not listed.
+ *
+ * Never throws: a root that is not a repository, or without git, gives `[]`.
+ *
+ * @param {string} root
+ * @returns {Array<{branch:(string|null), path:string, changed_paths:number}>}
+ */
+function listUncommittedWorktrees(root) {
+  try {
+    const all = listGitWorktrees(root);
+    if (all.length === 0) return [];
+    const primaryReal = safeRealpath(all[0].path);
+    const rootReal = safeRealpath(root);
+    const result = [];
+    for (const wt of all) {
+      if (wt.bare) continue;
+      const real = safeRealpath(wt.path);
+      if (real === primaryReal || real === rootReal) continue;
+      const count = countWorktreeChangedPaths(wt.path);
+      if (!(count > 0)) continue;
+      result.push({ branch: wt.branch, path: path.relative(rootReal, real), changed_paths: count });
+    }
+    result.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // T-782: always-loaded context collector (CLAUDE.md + recursive @ imports +
 // unscoped .claude/rules files), measured in characters.
 //
@@ -8142,6 +8500,13 @@ function renderSessionBrief(agentJson, opts) {
   if (has(a.feedback_answers_unacked)) {
     out.push(`Feedback answers: ${a.feedback_answers_unacked} — run ./scripts/mavp-operator --feedback --status`);
   }
+  // T-996: one line; states only that uncommitted changes exist (a live agent's worktree lists too).
+  if (nonEmptyArray(a.worktrees_uncommitted)) {
+    const wts = a.worktrees_uncommitted;
+    const named = wts.slice(0, 3).map((w) => `${sanitizeForTerminal(has(w.branch) ? w.branch : '(detached)', 60)} (${w.changed_paths})`);
+    if (wts.length > 3) named.push(`+${wts.length - 3} more`);
+    out.push(`> [!NOTE] Uncommitted changes in linked worktrees: ${named.join(', ')} — see GAP B in docs/core/ORCHESTRATION_RULES.md and run ./scripts/mavp-operator --worktree-report`);
+  }
 
   if (nonEmptyArray(a.must_read)) {
     out.push('Must read:');
@@ -8338,6 +8703,7 @@ module.exports = {
   formatIsoTime,
   formatWorktreeHygieneAdvisory,
   formatWorktreePruneSuggestion,
+  formatRecentWorktreeWork,
   generateProcessStateMd,
   getCommitHashesReachable,
   getCommitHashesReachableFromHead,
@@ -8362,6 +8728,9 @@ module.exports = {
   isWorktreeDirty,
   gitWorktreeToplevel,
   listGitWorktrees,
+  listRecentWorktreeWork,
+  listUncommittedWorktrees,
+  countWorktreeChangedPaths,
   locateTaskBlock,
   lookupTaskTitle,
   mergeCommitEvidence,
@@ -8435,6 +8804,8 @@ module.exports = {
   updateTaskField,
   validateUntil,
   WORKTREE_PRUNE_MTIME_THRESHOLD_MS,
+  RECENT_WORKTREE_WORK_WINDOW_MINUTES,
+  RECENT_WORKTREE_WORK_WINDOW_MS,
   writeContextBundle,
   writeTrajectories,
   writeUtf8,

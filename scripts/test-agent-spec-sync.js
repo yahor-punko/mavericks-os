@@ -39,6 +39,15 @@
 //   6. Asserts that section states the role's turn budget in the chosen
 //      machine-readable form — a backticked `maxTurns: N` literal — and
 //      that N equals the spec's own frontmatter maxTurns.
+//
+// T-1008: every spec with a numeric maxTurns also carries a
+// "## Turn-budget notice" section containing the notice prefix, and that prefix
+// equals the exported constant of scripts/mavp-turn-notice-hook.js.
+//
+// T-1014: the section BODY is pinned too. The trimmed body of every such spec's
+// section must equal the one fenced block of AGENT_SPEC.md's "### Turn-budget
+// notice" section ("Canonical section body"), so the security-relevant wording
+// cannot drift in one of the copies unnoticed. A failure names the spec file.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -280,6 +289,50 @@ function loadAgentSpecs() {
 // ---------------------------------------------------------------------------
 
 const BUDGET_HEADING = '## Budget awareness';
+const TURN_NOTICE_HEADING = '## Turn-budget notice';
+
+// T-1014: the canonical notice body. AGENT_SPEC.md's "### Turn-budget notice"
+// section holds exactly one fenced block, without a language tag; the body of every
+// role spec's "## Turn-budget notice" section must equal it once both are trimmed
+// (line endings normalised). Returns { body } or { error }.
+function extractCanonicalNoticeBody(specSectionText) {
+  const blocks = [];
+  const re = /^```([^\n]*)\n([\s\S]*?)\n```[ \t]*$/gm;
+  let m;
+  while ((m = re.exec(specSectionText)) !== null) blocks.push({ tag: m[1].trim(), text: m[2] });
+  if (blocks.length !== 1) {
+    return { error: `expected exactly one fenced block in the "### Turn-budget notice" section, found ${blocks.length}` };
+  }
+  if (blocks[0].tag !== '') {
+    return { error: `the fenced block in the "### Turn-budget notice" section carries a language tag ("${blocks[0].tag}"); it must be a plain fence` };
+  }
+  const body = blocks[0].text.replace(/\r\n/g, '\n').trim();
+  if (body === '') return { error: 'the fenced block in the "### Turn-budget notice" section is empty' };
+  return { body };
+}
+
+// The trimmed body of a role spec's "## Turn-budget notice" section, or null.
+function extractRoleNoticeBody(fileText) {
+  const section = extractSectionByHeading(fileText, '\n' + TURN_NOTICE_HEADING + '\n', /\n## /);
+  return section === null ? null : section.replace(/\r\n/g, '\n').trim();
+}
+
+// Describe where two bodies first differ, naming a short window of each.
+function describeFirstDifference(actual, canonical) {
+  let i = 0;
+  while (i < actual.length && i < canonical.length && actual[i] === canonical[i]) i++;
+  const window = (t) => JSON.stringify(t.slice(Math.max(0, i - 20), i + 40));
+  return `first difference at character ${i}: spec has ${window(actual)}, canonical block has ${window(canonical)}`;
+}
+
+// Returns a failure message naming the file when the section body differs, else null.
+function checkNoticeBodyAgainstCanonical(file, fileText, canonicalBody) {
+  const body = extractRoleNoticeBody(fileText);
+  if (body === null) return null; // the missing-section failure is reported separately
+  if (body === canonicalBody) return null;
+  return `${file}: the trimmed body of "${TURN_NOTICE_HEADING}" differs from the canonical block in docs/AGENT_SPEC.md ` +
+    `("### Turn-budget notice", "Canonical section body"); ${describeFirstDifference(body, canonicalBody)}`;
+}
 
 // A report-only role is one whose deny-tools list denies BOTH Edit and
 // Write — its report is its sole deliverable (e.g. ui-designer keeps Write
@@ -627,6 +680,65 @@ function main() {
     }
   }
 
+  // ---------------------------------------------------------------------
+  // T-1008: turn-budget notice parity. Every role spec with a numeric maxTurns
+  // carries a "## Turn-budget notice" section that contains the notice prefix,
+  // and the prefix in the specs, in AGENT_SPEC.md's "### Turn-budget notice"
+  // section and in the hook's exported constant is one string. The hook
+  // notifies a role only when its own spec contains the prefix, so a spec that
+  // lost the section or the prefix silently switches its role off.
+  // ---------------------------------------------------------------------
+
+  const hookPrefix = require('./mavp-turn-notice-hook.js').NOTICE_PREFIX;
+  assert.strictEqual(hookPrefix, 'Turn budget notice:', '[turn-notice] the hook exports the literal prefix');
+  for (const spec of agentSpecs) {
+    if (!Number.isInteger(spec.maxTurns)) continue;
+    const section = extractSectionByHeading(spec.text, '\n' + TURN_NOTICE_HEADING + '\n', /\n## /);
+    if (section === null) {
+      failures.push(
+        `[${spec.name}] turn-notice: ${spec.file} has numeric maxTurns ${spec.maxTurns} but no ` +
+          `"${TURN_NOTICE_HEADING}" section`
+      );
+    } else if (!section.includes(hookPrefix)) {
+      failures.push(
+        `[${spec.name}] turn-notice: ${spec.file}'s "${TURN_NOTICE_HEADING}" section does not contain ` +
+          `the prefix "${hookPrefix}" (the hook's exported constant)`
+      );
+    }
+  }
+  const specNoticeSection = extractSectionByHeading(specText, '\n### Turn-budget notice\n', /\n### |\n## /);
+  if (specNoticeSection === null) {
+    failures.push('AGENT_SPEC.md: turn-notice: no "### Turn-budget notice" section found');
+  } else if (!specNoticeSection.includes('`' + hookPrefix + '`')) {
+    failures.push(
+      `AGENT_SPEC.md: turn-notice: "### Turn-budget notice" section does not name the backticked prefix "${hookPrefix}"`
+    );
+  }
+
+  // T-1014: pin the section body of every capped role spec to the canonical block.
+  if (specNoticeSection !== null) {
+    const canonical = extractCanonicalNoticeBody(specNoticeSection);
+    if (canonical.error) {
+      failures.push(`docs/AGENT_SPEC.md: turn-notice: ${canonical.error}`);
+    } else {
+      // The pin has to be able to fail: a one-word change in a copy of a real spec
+      // must be reported, naming that spec's file (a self-check of the comparison).
+      const probe = agentSpecs.find((spec) => Number.isInteger(spec.maxTurns) && extractRoleNoticeBody(spec.text) !== null);
+      if (probe) {
+        const changed = probe.text.replace('exactly one thing', 'exactly two things');
+        const probeMessage = checkNoticeBodyAgainstCanonical(probe.file, changed, canonical.body);
+        assert.ok(changed !== probe.text, '[turn-notice] pin self-check: the probe word is present in ' + probe.file);
+        assert.ok(probeMessage && probeMessage.startsWith(probe.file + ':'),
+          '[turn-notice] pin self-check: a one-word change must be reported naming the file');
+      }
+      for (const spec of agentSpecs) {
+        if (!Number.isInteger(spec.maxTurns)) continue;
+        const message = checkNoticeBodyAgainstCanonical(spec.file, spec.text, canonical.body);
+        if (message) failures.push(`[${spec.name}] turn-notice: ${message}`);
+      }
+    }
+  }
+
   if (failures.length > 0) {
     console.error('test-agent-spec-sync FAILED — agent frontmatter drifted from AGENT_SPEC.md:');
     for (const f of failures) {
@@ -657,4 +769,6 @@ if (require.main === module) {
 // requiring this file never runs main() or touches the filesystem.
 module.exports = {
   checkNoTopLevelHooksKey,
+  extractCanonicalNoticeBody,
+  checkNoticeBodyAgainstCanonical,
 };

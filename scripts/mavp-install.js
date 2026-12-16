@@ -23,6 +23,7 @@
  *   node /path/to/mavericks/scripts/mavp-install.js --check <target-dir>
  *   node /path/to/mavericks/scripts/mavp-install.js --update <target-dir> [--transcript-archive]
  *   node /path/to/mavericks/scripts/mavp-install.js --hooks-only <target-dir> [--transcript-archive]
+ *   node /path/to/mavericks/scripts/mavp-install.js <target-dir> --turn-notice
  *   node /path/to/mavericks/scripts/mavp-install.js --strip <target-dir> [--keep-artifacts]
  *   node /path/to/mavericks/scripts/mavp-install.js <target-dir> --stale-source-ok
  *
@@ -98,6 +99,20 @@
  *              `: mavp-transcript-archive-hook;` sentinel prefix or the
  *              `mavp-transcript-archive.js` filename in its command) — a subsequent --update
  *              without --transcript-archive will not re-add it.
+ *
+ * --turn-notice (T-1008) — opt-in, default OFF. When set, merges two sentinel-identified
+ *              managed entries, SubagentStart and PostToolBatch, that run
+ *              scripts/mavp-turn-notice-hook.js: it counts a capped sub-agent's turns and, from
+ *              its first notice turn on, injects the turn-budget notice (docs/AGENT_SPEC.md —
+ *              "Turn-budget notice") into the agent's context. Added by fresh install (when the
+ *              settings file is created), --update and --hooks-only; --no-hooks skips them with
+ *              the rest of the hooks merge on --update; --check previews them and writes nothing.
+ *              Once present, a later --update with or without the flag refreshes them in place.
+ *              Recognised only by the `: mavp-turn-notice-hook;` sentinel prefix, so an
+ *              operator-authored entry is never touched. Also adds `.mavp/turn-notices.log` to
+ *              .gitignore. To disable: delete both sentinel-prefixed entries from
+ *              .claude/settings.local.json by hand. See docs/core/BOOTSTRAP_GUIDE.md —
+ *              "Turn-budget notice hook".
  *
  * Non-TTY contract — asymmetric by design:
  *   default install — when stdin is not a TTY, the file-creation prompt is skipped and the
@@ -810,6 +825,137 @@ function isManagedTranscriptArchiveCommand(command) {
   return command.includes(TRANSCRIPT_ARCHIVE_IDENTITY_TOKEN) || command.startsWith(TRANSCRIPT_ARCHIVE_HOOK_SENTINEL);
 }
 
+// Opt-in turn-budget notice hook (T-1008). One script, two managed entries
+// (SubagentStart and PostToolBatch). The entries are recognised ONLY by the
+// sentinel prefix: `:` is bash's no-op builtin, so it is inert at runtime, and an
+// operator-authored entry that merely mentions the script is never touched.
+const TURN_NOTICE_HOOK_SENTINEL = ': mavp-turn-notice-hook;';
+const TURN_NOTICE_EVENTS = ['SubagentStart', 'PostToolBatch'];
+const TURN_NOTICE_LOG_ENTRY = '.mavp/turn-notices.log';
+// Seconds the harness may spend on one run of the hook (T-1014). `timeout` is a
+// documented hook field; its effect on these two events is not measured, so the
+// deadline inside the script (mavp-turn-notice-hook.js) is the protection.
+const TURN_NOTICE_TIMEOUT_SECONDS = 10;
+
+/**
+ * Build the managed command for both turn-notice entries. Resolves the framework
+ * scripts dir like every other managed hook (local scripts/mavp-validator.js
+ * first, then MAVERICKS_HOME > ~/.mavericks > ~/Documents/mavericks) and passes
+ * the project root (the directory holding the settings file) as argv[2], so the
+ * hook reads the role specs and writes the log of that checkout whatever cwd the
+ * agent runs in. Always exits 0.
+ */
+function buildTurnNoticeHookCommand(targetDir) {
+  return `${TURN_NOTICE_HOOK_SENTINEL} MAVROOT="${targetDir}"; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; node "$MAVERICKS/mavp-turn-notice-hook.js" "$MAVROOT"; exit 0`;
+}
+
+/** Identity check: "is this hook entry a mavericks-managed turn-notice entry?" Sentinel only. */
+function isManagedTurnNoticeCommand(command) {
+  return typeof command === 'string' && command.startsWith(TURN_NOTICE_HOOK_SENTINEL);
+}
+
+/**
+ * Merge the two turn-notice entries into an already-parsed settings object.
+ * Refreshes entries that are present (regardless of the flag); appends a missing
+ * one only when optIn is true. Returns { changes, present, lines } where present
+ * says whether either entry exists afterwards. dryRun mutates nothing.
+ */
+function mergeTurnNoticeEntries(settingsLocal, targetDir, optIn, dryRun) {
+  const command = buildTurnNoticeHookCommand(targetDir);
+  const lines = [];
+  let changes = 0;
+  let present = false;
+  let skipped = 0;
+  // T-1014: an unexpected shape is left alone, never replaced. A missing `hooks`
+  // key is the usual case for a project without hooks and is created as before.
+  let hooks = settingsLocal.hooks;
+  if (hooks === undefined) {
+    hooks = {};
+    if (!dryRun) settingsLocal.hooks = hooks;
+  } else if (!isPlainObject(hooks)) {
+    if (optIn) {
+      skipped++;
+      lines.push(turnNoticeNotAddedLine('hooks', 'is not a JSON object'));
+    }
+    return { changes, present, lines, skipped };
+  }
+  // A value under either event that exists and is not an array blocks adding BOTH
+  // entries (never a half-installed pair); it is named once and left untouched.
+  let blockAdd = false;
+  for (const eventName of TURN_NOTICE_EVENTS) {
+    if (hooks[eventName] !== undefined && !Array.isArray(hooks[eventName]) && optIn) {
+      blockAdd = true;
+      skipped++;
+      lines.push(turnNoticeNotAddedLine(`hooks.${eventName}`, 'is not an array'));
+    }
+  }
+  for (const eventName of TURN_NOTICE_EVENTS) {
+    const existing = hooks[eventName];
+    if (existing !== undefined && !Array.isArray(existing)) continue;
+    const list = Array.isArray(existing) ? existing : [];
+    let found = false;
+    for (const entry of list) {
+      if (!entry || !Array.isArray(entry.hooks)) continue;
+      for (const h of entry.hooks) {
+        if (!h || !isManagedTurnNoticeCommand(h.command)) continue;
+        found = true;
+        present = true;
+        const stale = [];
+        if (h.command !== command) stale.push('command');
+        if (h.timeout !== TURN_NOTICE_TIMEOUT_SECONDS) stale.push('timeout');
+        if (stale.length > 0) {
+          if (!dryRun) {
+            h.command = command;
+            h.timeout = TURN_NOTICE_TIMEOUT_SECONDS;
+          }
+          changes++;
+          lines.push(`  ${YELLOW}${dryRun ? 'would refresh' : 'updated'}${RESET}  .claude/settings.local.json ${DIM}(hooks.${eventName} turn-notice hook ${stale.join(' and ')} ${dryRun ? 'differs' : 'refreshed'})${RESET}`);
+        }
+      }
+    }
+    if (!found && optIn && !blockAdd) {
+      present = true;
+      if (!dryRun) {
+        if (!Array.isArray(hooks[eventName])) hooks[eventName] = [];
+        hooks[eventName].push({ hooks: [{ type: 'command', command, timeout: TURN_NOTICE_TIMEOUT_SECONDS }] });
+      }
+      changes++;
+      lines.push(`  ${GREEN}${dryRun ? 'would add' : 'new'}${RESET}     .claude/settings.local.json ${DIM}(hooks.${eventName} turn-notice hook ${dryRun ? 'would be ' : ''}appended — --turn-notice)${RESET}`);
+    }
+  }
+  return { changes, present, lines, skipped };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The one line printed when a turn-notice entry is not added because of the settings shape. */
+function turnNoticeNotAddedLine(key, reason, outcome) {
+  return `  ${YELLOW}skipped${RESET}  .claude/settings.local.json ${DIM}(${key} ${reason}: turn-notice entries were not added, ${outcome || 'value left unchanged'})${RESET}`;
+}
+
+/**
+ * --check preview of the turn-notice entries: reads settings.local.json, writes
+ * nothing, prints what --update / --hooks-only would do.
+ */
+function previewTurnNoticeHooks(targetDir, optIn) {
+  const settingsLocalPath = path.join(targetDir, '.claude', 'settings.local.json');
+  let settingsLocal = {};
+  try {
+    if (fs.existsSync(settingsLocalPath)) settingsLocal = JSON.parse(fs.readFileSync(settingsLocalPath, 'utf8'));
+  } catch {
+    console.log(`  ${DIM}turn-notice hook: .claude/settings.local.json is not valid JSON — nothing to preview${RESET}`);
+    return;
+  }
+  if (!settingsLocal || typeof settingsLocal !== 'object' || Array.isArray(settingsLocal)) return;
+  const result = mergeTurnNoticeEntries(settingsLocal, targetDir, optIn, true);
+  for (const line of result.lines) console.log(line);
+  if (result.changes === 0 && result.skipped === 0) {
+    console.log(`  ${DIM}turn-notice hook: ${result.present ? 'entries present and current' : 'not installed (opt in with --turn-notice)'}${RESET}`);
+  }
+}
+
 // Legacy pre-T-329 validator filename — still checked as a hook-identity signal
 // so already-bootstrapped projects on the old name get upgraded by --update.
 const OLD_VALIDATOR = 'parliamentary-validator-parser-v1.js';
@@ -981,6 +1127,10 @@ function isManagedPostToolUseCommand(command) {
  *       flag (an already-opted-in project is never silently opted back out),
  *       and `.mavp/transcripts/` is ensured in .gitignore whenever the entry
  *       exists or is being newly added.
+ *   (h) opt-in only (T-1008): `opts.turnNotice` adds the two sentinel-identified
+ *       turn-notice entries (SubagentStart, PostToolBatch); present entries are
+ *       refreshed on every call regardless of the flag, and `.mavp/turn-notices.log`
+ *       is ensured in .gitignore whenever an entry exists or is being added.
  * Returns the number of individual hook changes made (0 if none, or skipped
  * due to malformed JSON).
  */
@@ -1002,6 +1152,13 @@ function mergeManagedHooks(targetDir, opts = {}) {
   }
 
   let changeCount = 0;
+  // T-1014: with --turn-notice, a `hooks` value that exists and is not a plain
+  // object is left alone as a whole (the other merges below would replace it with
+  // an empty object); one line says so and nothing is written.
+  if (opts.turnNotice && settingsLocal.hooks !== undefined && !isPlainObject(settingsLocal.hooks)) {
+    console.log(turnNoticeNotAddedLine('hooks', 'is not a JSON object', 'file left unchanged, hooks merge skipped'));
+    return 0;
+  }
   if (!settingsLocal.hooks || typeof settingsLocal.hooks !== 'object' || Array.isArray(settingsLocal.hooks)) {
     settingsLocal.hooks = {};
   }
@@ -1107,6 +1264,17 @@ function mergeManagedHooks(targetDir, opts = {}) {
     const transcriptGitignoreResult = ensureGitignoreEntry(targetDir, '.mavp/transcripts/');
     if (transcriptGitignoreResult !== 'exists') {
       console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(.mavp/transcripts/ archive dir ${transcriptGitignoreResult})${RESET}`);
+    }
+  }
+
+  // --- SubagentStart + PostToolBatch: opt-in turn-notice hook (T-1008) ---
+  const turnNotice = mergeTurnNoticeEntries(settingsLocal, targetDir, !!opts.turnNotice, false);
+  for (const line of turnNotice.lines) console.log(line);
+  changeCount += turnNotice.changes;
+  if (turnNotice.present) {
+    const turnNoticeGitignoreResult = ensureGitignoreEntry(targetDir, TURN_NOTICE_LOG_ENTRY);
+    if (turnNoticeGitignoreResult !== 'exists') {
+      console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(${TURN_NOTICE_LOG_ENTRY} turn-notice log ${turnNoticeGitignoreResult})${RESET}`);
     }
   }
 
@@ -1636,6 +1804,270 @@ function detectBehindUpstreamGuard(sourceRoot) {
 }
 
 /**
+ * Default permission deny rules seeded into the shared .claude/settings.json (T-998).
+ *
+ * Pattern-kill programs match by name, and a stray trailing option can be read as a
+ * second pattern, so a coordinator that types one can stop unrelated processes. The
+ * harness does the shell parsing, so a deny entry per program is the refusal.
+ *
+ * Syntax: Bash(<command>) is an exact match on the whole command, Bash(<command> *)
+ * matches the command followed by arguments (the space before the star keeps the
+ * match on a word boundary). The repo's own docs list both shapes as separate
+ * entries for one program (docs/AGENT_SPEC_REVIEW.md names a bare git-log entry and a
+ * with-arguments git-log entry side by side), so each program gets a bare entry and
+ * a with-arguments entry rather than relying on the starred form to cover the bare
+ * command. Order is fixed: it is the order new entries are appended in.
+ *
+ * This list is one guard under one opt-out id (DENY_OPTOUT_ID): a project that
+ * switches the guard off switches off every entry here. An entry that guards
+ * something else does not belong in this list; it ships as its own set with its own
+ * id (T-1011).
+ */
+const DENY_RULE_ENTRIES = Object.freeze([
+  'Bash(pkill)',
+  'Bash(pkill *)',
+  'Bash(killall)',
+  'Bash(killall *)',
+]);
+
+/**
+ * Merge DENY_RULE_ENTRIES into permissions.deny of the shared settings file (T-998).
+ *
+ * Additive only: every existing key and entry keeps its value and position, absent
+ * entries are appended at the end of the deny list, and nothing is written when
+ * nothing is missing (a second run changes no byte). A file that is not valid JSON,
+ * or whose permissions/deny shape is not the expected object/array, is left exactly
+ * as it is (same posture as the defaultMode backfill: never overwritten).
+ *
+ * opts.dryRun: compute the result without writing (the --check preview).
+ * opts.entries: the entry list to merge (default DENY_RULE_ENTRIES; injected by tests).
+ * Returns { state, added } with state one of:
+ *   'added'    — entries were (or, with dryRun, would be) appended; added lists them
+ *   'present'  — every entry already there, nothing to do
+ *   'invalid'  — not valid JSON / not a JSON object: left alone
+ *   'shape'    — permissions or permissions.deny has an unexpected type: left alone
+ *   'unwritable' — the write failed: nothing was changed
+ */
+function mergeSharedDenyRules(targetDir, opts) {
+  const dryRun = !!(opts && opts.dryRun);
+  const entries = (opts && opts.entries) || DENY_RULE_ENTRIES;
+  const settingsPath = path.join(targetDir, '.claude', 'settings.json');
+  let settings = {};
+  try {
+    if (fs.existsSync(settingsPath)) {
+      settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    }
+  } catch {
+    return { state: 'invalid', added: [] };
+  }
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+    return { state: 'invalid', added: [] };
+  }
+  if (!('permissions' in settings)) {
+    settings.permissions = {};
+  } else if (settings.permissions === null || typeof settings.permissions !== 'object' || Array.isArray(settings.permissions)) {
+    return { state: 'shape', added: [] };
+  }
+  if (!('deny' in settings.permissions)) {
+    settings.permissions.deny = [];
+  } else if (!Array.isArray(settings.permissions.deny)) {
+    return { state: 'shape', added: [] };
+  }
+  const deny = settings.permissions.deny;
+  const added = entries.filter(entry => !deny.includes(entry));
+  if (added.length === 0) return { state: 'present', added: [] };
+  if (!dryRun) {
+    for (const entry of added) deny.push(entry);
+    try {
+      const claudeDirShared = path.dirname(settingsPath);
+      if (!fs.existsSync(claudeDirShared)) fs.mkdirSync(claudeDirShared, { recursive: true });
+      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
+    } catch {
+      return { state: 'unwritable', added: [] };
+    }
+  }
+  return { state: 'added', added };
+}
+
+/**
+ * Remembered opt-out for the deny entries (T-1011).
+ *
+ * The choice is an explicit record, not an inference from the settings file: the
+ * installer cannot tell a deliberate deletion from a file that never had the entries
+ * or lost them, and the settings file can be machine-local while the memory must be
+ * shared. The record is the id DENY_OPTOUT_ID in the array INSTALLER_OPTOUTS_KEY of
+ * the project's PROCESS_STATE.json, the file the installer already stamps its version
+ * into. --no-deny-rules records it, --deny-rules clears it, and the installer stays
+ * add-only: it never deletes an entry from the settings file.
+ */
+const DENY_OPTOUT_ID = 'pkill-killall-deny';
+const INSTALLER_OPTOUTS_KEY = 'installer_optouts';
+
+/**
+ * Read the record. Returns { state, ids }:
+ *   'ok'      — PROCESS_STATE.json parsed and installer_optouts is absent or a list
+ *   'missing' — no PROCESS_STATE.json
+ *   'invalid' — PROCESS_STATE.json is not a valid JSON object
+ *   'notlist' — installer_optouts is present and not an array
+ */
+function readInstallerOptouts(targetDir) {
+  const psPath = path.join(targetDir, 'PROCESS_STATE.json');
+  if (!fs.existsSync(psPath)) return { state: 'missing', ids: [] };
+  let ps;
+  try {
+    ps = JSON.parse(fs.readFileSync(psPath, 'utf8'));
+  } catch {
+    return { state: 'invalid', ids: [] };
+  }
+  if (ps === null || typeof ps !== 'object' || Array.isArray(ps)) return { state: 'invalid', ids: [] };
+  if (!(INSTALLER_OPTOUTS_KEY in ps)) return { state: 'ok', ids: [] };
+  if (!Array.isArray(ps[INSTALLER_OPTOUTS_KEY])) return { state: 'notlist', ids: [] };
+  return { state: 'ok', ids: ps[INSTALLER_OPTOUTS_KEY].slice() };
+}
+
+/**
+ * Add (add=true) or remove (add=false) DENY_OPTOUT_ID in installer_optouts, written
+ * the way the version stamp writes the file (two-space JSON, trailing newline), so
+ * every other key keeps its value and position and a new key goes at the end.
+ * Removing the last id deletes the key. Returns true when the file was written.
+ */
+function writeDenyOptout(targetDir, add) {
+  const psPath = path.join(targetDir, 'PROCESS_STATE.json');
+  try {
+    const ps = JSON.parse(fs.readFileSync(psPath, 'utf8'));
+    const list = Array.isArray(ps[INSTALLER_OPTOUTS_KEY]) ? ps[INSTALLER_OPTOUTS_KEY] : [];
+    if (add) {
+      if (list.includes(DENY_OPTOUT_ID)) return false;
+      ps[INSTALLER_OPTOUTS_KEY] = [...list, DENY_OPTOUT_ID];
+    } else {
+      if (!list.includes(DENY_OPTOUT_ID)) return false;
+      const rest = list.filter(id => id !== DENY_OPTOUT_ID);
+      if (rest.length > 0) ps[INSTALLER_OPTOUTS_KEY] = rest;
+      else delete ps[INSTALLER_OPTOUTS_KEY];
+    }
+    fs.writeFileSync(psPath, JSON.stringify(ps, null, 2) + '\n', 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Apply --no-deny-rules / --deny-rules to the record and report the project's state.
+ * opts: { noDenyRules, denyRules, dryRun }. dryRun (--check) writes nothing.
+ * Returns { optedOut, skipEntries, lines, wrote }:
+ *   optedOut    — the record carries DENY_OPTOUT_ID after this call (the off line applies)
+ *   skipEntries — no entry is to be added in this run (opted out, or the flag could
+ *                 not be recorded and applies to this run only)
+ *   lines       — report lines, printed by the caller
+ *   wrote       — PROCESS_STATE.json was written
+ */
+function resolveDenyOptOut(targetDir, opts) {
+  const noFlag = !!(opts && opts.noDenyRules);
+  const yesFlag = !!(opts && opts.denyRules);
+  const dryRun = !!(opts && opts.dryRun);
+  const lines = [];
+  let wrote = false;
+  const rec = readInstallerOptouts(targetDir);
+  let optedOut = rec.state === 'ok' && rec.ids.includes(DENY_OPTOUT_ID);
+  let skipEntries = optedOut;
+
+  if (rec.state === 'ok') {
+    const unknown = rec.ids.filter(id => id !== DENY_OPTOUT_ID);
+    if (unknown.length > 0) {
+      lines.push(`  ${YELLOW}unknown${RESET}  PROCESS_STATE.json ${INSTALLER_OPTOUTS_KEY} id ${unknown.map(id => JSON.stringify(id)).join(', ')} ${DIM}(not recognised by this installer; kept as it is)${RESET}`);
+    }
+  }
+
+  if (noFlag) {
+    skipEntries = true;
+    if (rec.state !== 'ok') {
+      const why = rec.state === 'missing' ? 'PROCESS_STATE.json is missing'
+        : rec.state === 'invalid' ? 'PROCESS_STATE.json is not valid JSON'
+          : `${INSTALLER_OPTOUTS_KEY} in PROCESS_STATE.json is not a list`;
+      lines.push(`  ${YELLOW}not recorded${RESET}  --no-deny-rules: ${why}, so the choice could not be recorded and applies to this run only`);
+    } else if (!optedOut) {
+      if (dryRun) {
+        lines.push(`  ${DIM}would record${RESET}  an --update with --no-deny-rules would record ${DENY_OPTOUT_ID} under ${INSTALLER_OPTOUTS_KEY} in PROCESS_STATE.json and add no entry`);
+      } else if (writeDenyOptout(targetDir, true)) {
+        wrote = true;
+        optedOut = true;
+        lines.push(`  ${GREEN}updated${RESET}  PROCESS_STATE.json ${DIM}(${INSTALLER_OPTOUTS_KEY}: recorded ${DENY_OPTOUT_ID})${RESET}`);
+      } else {
+        lines.push(`  ${YELLOW}not recorded${RESET}  --no-deny-rules: PROCESS_STATE.json could not be written, so the choice applies to this run only`);
+      }
+    }
+  } else if (rec.state === 'notlist') {
+    lines.push(`  ${YELLOW}ignored${RESET}  ${INSTALLER_OPTOUTS_KEY} in PROCESS_STATE.json is not a list ${DIM}(treated as no opt-out recorded)${RESET}`);
+  } else if (yesFlag && optedOut) {
+    if (dryRun) {
+      lines.push(`  ${DIM}would clear${RESET}  an --update with --deny-rules would clear ${DENY_OPTOUT_ID} from ${INSTALLER_OPTOUTS_KEY} and add the missing entries`);
+      optedOut = false;
+      skipEntries = false;
+    } else if (writeDenyOptout(targetDir, false)) {
+      wrote = true;
+      optedOut = false;
+      skipEntries = false;
+      lines.push(`  ${GREEN}updated${RESET}  PROCESS_STATE.json ${DIM}(${INSTALLER_OPTOUTS_KEY}: cleared ${DENY_OPTOUT_ID})${RESET}`);
+    }
+  }
+  return { optedOut, skipEntries, lines, wrote };
+}
+
+/**
+ * The off line, printed on every update and check of an opted-out project. Not dim,
+ * and not counted as an update. n is how many of the m entries are in the file now.
+ */
+function denyOffLine(targetDir, entries) {
+  const list = entries || DENY_RULE_ENTRIES;
+  let present = 0;
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(targetDir, '.claude', 'settings.json'), 'utf8'));
+    const deny = settings && settings.permissions && settings.permissions.deny;
+    if (Array.isArray(deny)) present = list.filter(entry => deny.includes(entry)).length;
+  } catch {
+    present = 0;
+  }
+  return `  ${YELLOW}opted out${RESET}  .claude/settings.json permissions.deny (pkill/killall guard is OFF for this project: recorded in PROCESS_STATE.json ${INSTALLER_OPTOUTS_KEY}; ${present} of ${list.length} entries present and left as they are; --update --deny-rules switches it back on)`;
+}
+
+const DENY_REMEMBER_HINT = 'one run with --no-deny-rules keeps them off and is remembered';
+
+/**
+ * The deny step of --update and --check as one unit (T-1011), so a test can drive it
+ * with an injected entry list. opts: { noDenyRules, denyRules, dryRun, entries, log }.
+ * Returns the number of files changed (for the update counter).
+ */
+function runDenyRulesStep(targetDir, opts) {
+  const log = (opts && opts.log) || console.log;
+  const dryRun = !!(opts && opts.dryRun);
+  const entries = (opts && opts.entries) || DENY_RULE_ENTRIES;
+  let changed = 0;
+  const decision = resolveDenyOptOut(targetDir, opts);
+  for (const line of decision.lines) log(line);
+  if (decision.wrote) changed++;
+  if (decision.optedOut) {
+    log(denyOffLine(targetDir, entries));
+    return changed;
+  }
+  if (decision.skipEntries) return changed;
+  const result = mergeSharedDenyRules(targetDir, { dryRun, entries });
+  if (dryRun) {
+    if (result.state === 'added') {
+      log(`  ${YELLOW}would add${RESET}  .claude/settings.json permissions.deny ${DIM}(${result.added.join(', ')}; ${DENY_REMEMBER_HINT})${RESET}`);
+    } else if (result.state === 'present') {
+      log(`  ${DIM}exists${RESET}  .claude/settings.json permissions.deny ${DIM}(pkill/killall entries present)${RESET}`);
+    } else {
+      log(`  ${DIM}skipped${RESET}  .claude/settings.json permissions.deny ${DIM}(file is not a usable settings object — left alone)${RESET}`);
+    }
+  } else if (result.state === 'added') {
+    log(`  ${GREEN}updated${RESET}  .claude/settings.json ${DIM}(permissions.deny: added ${result.added.join(', ')}; ${DENY_REMEMBER_HINT})${RESET}`);
+    changed++;
+  }
+  return changed;
+}
+
+/**
  * Usage text printed for --help / -h (T-918). Plain text, no banner, no ANSI.
  * Names the target argument and every flag main() parses.
  */
@@ -1660,7 +2092,15 @@ function buildInstallerUsage() {
     'Options:',
     '  --yes, -y              Accept the default answer to the fresh-install prompt (ignored by --strip).',
     '  --no-hooks             With --update, skip the hooks merge for that run.',
+    '  --no-deny-rules        Switch the pkill/killall deny entries in .claude/settings.json off for this project:',
+    '                         adds no entry and records pkill-killall-deny under installer_optouts in',
+    '                         PROCESS_STATE.json, so later runs leave them out and print that the guard is off.',
+    '                         Never deletes an entry. With --check it only reports. Works on a fresh install,',
+    '                         --update and --check; --hooks-only never reads or writes the record. Not with --deny-rules.',
+    '  --deny-rules           Switch the guard back on: clears the record and adds the missing entries.',
     '  --transcript-archive   Also activate the transcript-archive hook (fresh install, --update, --hooks-only).',
+    '  --turn-notice          Also activate the turn-budget notice hook: SubagentStart and PostToolBatch entries',
+    '                         (fresh install, --update, --hooks-only). Needs a harness that raises PostToolBatch.',
     '  --stale-source-ok      Proceed even when the framework source is behind its upstream.',
     '  --keep-artifacts       With --strip, leave the state artifacts on disk untouched.',
     '  --help, -h             Print this usage and exit 0. Writes nothing, in every mode.',
@@ -1690,7 +2130,17 @@ async function main() {
   const hooksOnlyMode = !checkOnly && args.includes('--hooks-only');
   const yesFlag = args.includes('--yes') || args.includes('-y');
   const noHooksFlag = args.includes('--no-hooks');
+  const noDenyRulesFlag = args.includes('--no-deny-rules');
+  const denyRulesFlag = args.includes('--deny-rules');
+  // T-1011: the two flags contradict each other; refuse before the banner and before
+  // any write, naming both on one line.
+  if (noDenyRulesFlag && denyRulesFlag) {
+    console.error('--no-deny-rules and --deny-rules cannot be used together: the first switches the pkill/killall guard off, the second switches it back on; nothing was changed.');
+    process.exitCode = 1;
+    return;
+  }
   const transcriptArchiveFlag = args.includes('--transcript-archive');
+  const turnNoticeFlag = args.includes('--turn-notice');
   const staleSourceOkFlag = args.includes('--stale-source-ok');
   const targetArg = args.find(a => !a.startsWith('-'));
   const targetDir = targetArg ? path.resolve(targetArg) : process.cwd();
@@ -1782,7 +2232,7 @@ async function main() {
   // self-install case above.
   if (hooksOnlyMode) {
     console.log(`${BOLD}Hooks-only mode${RESET} — syncing managed hooks only\n`);
-    const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag });
+    const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag, turnNotice: turnNoticeFlag });
     console.log(`\n${GREEN}✓ Hooks-only sync complete.${RESET} ${hookChanges} change(s) made to .claude/settings.local.json.\n`);
     return;
   }
@@ -1823,6 +2273,14 @@ async function main() {
         ? 'scripts/ is a symbolic link — left alone by --update'
         : 'legacy project-local copy — removed by --update';
     console.log(`  ${YELLOW}legacy${RESET}  scripts/${l.file} ${DIM}(${note})${RESET}`);
+  }
+  // T-998: --check previews the shared-settings deny entries; read-only (dryRun).
+  // T-1011: an opted-out project prints the off line instead, and the flags are only
+  // reported on, never recorded.
+  if (checkOnly) {
+    runDenyRulesStep(targetDir, { noDenyRules: noDenyRulesFlag, denyRules: denyRulesFlag, dryRun: true });
+    // T-1008: preview the turn-notice entries; read-only.
+    previewTurnNoticeHooks(targetDir, turnNoticeFlag);
   }
   console.log('');
 
@@ -2066,7 +2524,7 @@ async function main() {
     if (noHooksFlag) {
       console.log(`  ${DIM}--no-hooks — skipping hooks merge into .claude/settings.local.json${RESET}`);
     } else {
-      const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag });
+      const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag, turnNotice: turnNoticeFlag });
       updatedCount += hookChanges;
     }
 
@@ -2113,6 +2571,14 @@ async function main() {
     } catch {
       // malformed settings.json — skip silently
     }
+
+    // Merge the pkill/killall permission deny entries into shared .claude/settings.json
+    // (T-998). Additive and idempotent: see mergeSharedDenyRules(). An entry the
+    // project removed by hand is added back by the next --update unless the project
+    // recorded an opt-out (T-1011): --no-deny-rules records pkill-killall-deny in
+    // PROCESS_STATE.json installer_optouts and --deny-rules clears it; see
+    // runDenyRulesStep(). Runs after the defaultMode backfill, which is unchanged.
+    updatedCount += runDenyRulesStep(targetDir, { noDenyRules: noDenyRulesFlag, denyRules: denyRulesFlag });
 
     // Emit deploy-ci fragment (idempotent — skip if already present)
     const fragResultUpdate = emitDeployCiFragment(targetDir);
@@ -2400,6 +2866,12 @@ async function main() {
     artifactsCreated++;
   }
 
+  // T-1011: resolve the deny-entries opt-out once PROCESS_STATE.json exists. A fresh
+  // install with --no-deny-rules records pkill-killall-deny there; a project that
+  // already carries the record gets no entries in a settings file created now.
+  const freshDeny = resolveDenyOptOut(targetDir, { noDenyRules: noDenyRulesFlag, denyRules: denyRulesFlag });
+  for (const line of freshDeny.lines) console.log(line);
+
   // Bootstrap .claude/settings.json (shared, committed) if missing.
   // Machine-independent policy (e.g. permissions.defaultMode) belongs here, NOT in
   // settings.local.json — that file is personal/gitignored and holds machine-specific
@@ -2410,10 +2882,13 @@ async function main() {
     const claudeDirShared = path.join(targetDir, '.claude');
     if (!fs.existsSync(claudeDirShared)) fs.mkdirSync(claudeDirShared, { recursive: true });
     const sharedSettings = { permissions: { defaultMode: 'bypassPermissions' } };
+    // T-998: seed the pkill/killall deny entries too, unless the project opted out (T-1011).
+    if (!freshDeny.skipEntries) sharedSettings.permissions.deny = [...DENY_RULE_ENTRIES];
     fs.writeFileSync(sharedSettingsPath, JSON.stringify(sharedSettings, null, 2) + '\n', 'utf8');
-    console.log(`  ${GREEN}✓${RESET} .claude/settings.json ${DIM}(shared default: permissions.defaultMode = bypassPermissions)${RESET}`);
+    console.log(`  ${GREEN}✓${RESET} .claude/settings.json ${DIM}(shared default: permissions.defaultMode = bypassPermissions${freshDeny.skipEntries ? '' : '; permissions.deny = pkill/killall'})${RESET}`);
     artifactsCreated++;
   }
+  if (freshDeny.optedOut) console.log(denyOffLine(targetDir));
 
   // Bootstrap .claude/settings.local.json if missing
   const settingsPath = path.join(targetDir, '.claude', 'settings.local.json');
@@ -2454,6 +2929,8 @@ async function main() {
         hooks: [{ type: 'command', command: buildTranscriptArchiveHookCommand(targetDir) }],
       });
     }
+    // --turn-notice (T-1008, opt-in, default off): the two turn-notice entries at seed time.
+    if (turnNoticeFlag) mergeTurnNoticeEntries(settings, targetDir, true, false);
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
     console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks: SessionStart, PostCompact, PostToolUse [hardened: file-filter + debounce + auto-sync]; fallbackModel: opus)${RESET}`);
     artifactsCreated++;
@@ -2461,6 +2938,14 @@ async function main() {
     const gitignoreResult = ensureHookDebounceGitignoreEntry(targetDir);
     if (gitignoreResult !== 'exists') {
       console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(.mavp-hook-ts debounce file ${gitignoreResult})${RESET}`);
+    }
+
+    if (turnNoticeFlag) {
+      console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks.SubagentStart + hooks.PostToolBatch: turn-notice hook — --turn-notice)${RESET}`);
+      const turnNoticeGitignoreFresh = ensureGitignoreEntry(targetDir, TURN_NOTICE_LOG_ENTRY);
+      if (turnNoticeGitignoreFresh !== 'exists') {
+        console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(${TURN_NOTICE_LOG_ENTRY} turn-notice log ${turnNoticeGitignoreFresh})${RESET}`);
+      }
     }
 
     if (transcriptArchiveFlag) {
@@ -2589,4 +3074,10 @@ module.exports = {
   VSCODE_WORKTREES_EXCLUDE_PATTERN,
   VSCODE_WORKTREES_WATCHER_EXCLUDE_PATTERN,
   buildBashWrapper,
+  DENY_RULE_ENTRIES,
+  DENY_OPTOUT_ID,
+  mergeSharedDenyRules,
+  readInstallerOptouts,
+  resolveDenyOptOut,
+  runDenyRulesStep,
 };

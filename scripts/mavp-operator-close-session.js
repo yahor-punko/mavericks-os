@@ -62,7 +62,7 @@ function resolveMavericksScriptsDir() {
 }
 
 const MAVERICKS_SCRIPTS_DIR = resolveMavericksScriptsDir();
-const { handleHelpFlag, normalizeDeployField, generateProcessStateMd, archiveActiveWaveInBacklog, archiveMergedTasksFromActiveWave, classifyNextAction, classifyWorktrees, formatWorktreeHygieneAdvisory, formatWorktreePruneSuggestion, parseActiveWaveMergedTitles, parseMidWaveArchivedTasks, printRepoIdentityHeader, guardMutatingRoot, parseRepoMap, getCommitHashesReachable, isShallowRepository, extractCommitHashesFromEvidence, buildReachableHashIndex, isHashReachable, isSelfHostedRoot, isTaskHeadingFor, headingLeadingTaskId, moveTaskBlockToSection, TERMINAL_SKIP_STATUSES, ARCHIVABLE_TERMINAL_STATUSES, DEFERRED_TASK_STATUS_HEADING, UnresolvableMainRefError, pruneStaleActiveSlices, parseFeedbackNotes, listIntakeItems, listFeedbackDrafts, formatFeedbackDraftLine, resolveIntakeDir, findPreviousCloseSessionCommit, FEEDBACK_ALIAS_PATTERN, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
+const { handleHelpFlag, normalizeDeployField, generateProcessStateMd, archiveActiveWaveInBacklog, archiveMergedTasksFromActiveWave, classifyNextAction, classifyWorktrees, formatRecentWorktreeWork, listRecentWorktreeWork, formatWorktreeHygieneAdvisory, formatWorktreePruneSuggestion, parseActiveWaveMergedTitles, parseMidWaveArchivedTasks, printRepoIdentityHeader, guardMutatingRoot, parseRepoMap, getCommitHashesReachable, isShallowRepository, extractCommitHashesFromEvidence, buildReachableHashIndex, isHashReachable, isSelfHostedRoot, isTaskHeadingFor, headingLeadingTaskId, moveTaskBlockToSection, TERMINAL_SKIP_STATUSES, ARCHIVABLE_TERMINAL_STATUSES, DEFERRED_TASK_STATUS_HEADING, UnresolvableMainRefError, pruneStaleActiveSlices, parseFeedbackNotes, listIntakeItems, listFeedbackDrafts, formatFeedbackDraftLine, resolveIntakeDir, findPreviousCloseSessionCommit, FEEDBACK_ALIAS_PATTERN, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
 
 // T-530: checkVersionBump()'s release-awareness reads the public mirror's
 // tags EXCLUSIVELY through these check-changelog-frozen.js exports — never
@@ -2049,6 +2049,46 @@ function buildWorktreeHygieneAdvisory(root) {
   }
 }
 
+/**
+ * T-995: the "recent work not on main" block printed by both --close-session
+ * modes, from the SAME listRecentWorktreeWork()/formatRecentWorktreeWork()
+ * pair --handoff uses, so the two commands cannot disagree. Returns the lines
+ * to print (headline, one line per entry, the note) and the entry count, or
+ * null when the list is empty — then nothing is printed and no recap line is
+ * recorded. Purely informational: it adds no refusal, no flag and no write.
+ * Never throws; a root that is not a repository or an unresolvable main ref
+ * gives null.
+ *
+ * @param {string} root
+ * @param {object} [options] - passed through to listRecentWorktreeWork().
+ * @returns {{lines:string[], count:number}|null}
+ */
+function buildRecentWorktreeWorkBlock(root, options) {
+  try {
+    const entries = listRecentWorktreeWork(root, options);
+    const fmt = formatRecentWorktreeWork(entries, root);
+    if (!fmt) return null;
+    return {
+      lines: [fmt.headline, ...fmt.entryLines.map((l) => `  - ${l}`), ...fmt.noteLines],
+      count: entries.length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Print the T-995 block (before the recap) and record its one recap line. */
+function printRecentWorktreeWorkBlock(root) {
+  const block = buildRecentWorktreeWorkBlock(root);
+  if (!block) return;
+  recordAdvisory(
+    `${block.count} linked worktree(s) hold recent work not on main — see the block above; ` +
+      'if a sub-agent that has not reported owns one, do not end the chat (T-995)'
+  );
+  for (const line of block.lines) console.log(`${YELLOW}${line}${RESET}`);
+  console.log('');
+}
+
 // ---------------------------------------------------------------------------
 // T-637: shipped-but-unbooked advisory — derive-and-propose, never auto-apply.
 //
@@ -2436,6 +2476,9 @@ async function runNonInteractive(args) {
     }
   }
 
+  // T-995: recent work not on main in linked worktrees — informational only.
+  printRecentWorktreeWorkBlock(ROOT);
+
   let updatedContent = taskStatusContent;
 
   // Read current wave/wave_session and existing next_action before any mutation.
@@ -2804,6 +2847,9 @@ async function runInteractive() {
     }
   }
 
+  // T-995: recent work not on main in linked worktrees — informational only.
+  printRecentWorktreeWorkBlock(ROOT);
+
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
   // Read current wave/wave_session up front — needed for the wave-completion
@@ -3159,4 +3205,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { NON_INTERACTIVE_PUSH_IGNORED_MESSAGE, decidePushPrompt, PIPED_TERMINAL_OVERRIDE_ENV, PIPED_PUSH_ANSWER_LABEL, PUSH_PROMPT_OVERRIDE_NOTICE, PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE, buildMergedEvidenceRefusalLine, NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory };
+module.exports = { NON_INTERACTIVE_PUSH_IGNORED_MESSAGE, decidePushPrompt, PIPED_TERMINAL_OVERRIDE_ENV, PIPED_PUSH_ANSWER_LABEL, PUSH_PROMPT_OVERRIDE_NOTICE, PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE, buildMergedEvidenceRefusalLine, NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, buildRecentWorktreeWorkBlock, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory };

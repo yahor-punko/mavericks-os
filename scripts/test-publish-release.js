@@ -28,6 +28,10 @@
 //      computePreviousStableVersion/compareVersions/parseMavericksVersion/
 //      isPlainNumericVersion/parseArgs/renderReleaseBody) directly against
 //      module.exports, independent of any git fixture.
+//   8a/8b (T-1002). The push boundary: a rejected main push leaves the mirror
+//      untouched and says no push has occurred; a rejected tag push says main HAS
+//      ALREADY been pushed and names the way out, and the identical command run
+//      again after the cause is removed completes the promotion.
 
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -743,6 +747,113 @@ function commitAll(dir, message) {
   assert.strictEqual(tagList, '', 'Test 8 FAIL: no tag should exist on the mirror (the tag push was rejected)');
 
   console.log('Test 8 passed: a partial promotion (main pushed, tag rejected) is reported truthfully, with no unestablished-cause guess (M2)');
+}
+
+// ---------------------------------------------------------------------------
+// Tests 8a and 8b — T-1002: the push boundary of the promoter, both ways.
+// Shared fixture: Test 8's shape (a mirror at 0.38.2 with no tags, an edge
+// branch one commit ahead at 0.39.0), built by buildPushBoundaryFixture().
+// The mirror's hooks are installed by each case AFTER the fixture is pushed,
+// so the fixture's own setup pushes are never subject to them.
+// ---------------------------------------------------------------------------
+function buildPushBoundaryFixture() {
+  const bareDir = initBareMirror();
+  const cloneDir = initWorkingClone();
+  writeFile(path.join(cloneDir, 'README.md'), 'fixture\n');
+  writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.38.2'));
+  writeFile(path.join(cloneDir, 'CHANGELOG.md'), changelogContent([{ version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base\n' }]));
+  commitAll(cloneDir, 'fixture: base at 0.38.2');
+  git(cloneDir, ['remote', 'add', 'origin', bareDir]);
+  git(cloneDir, ['push', '-q', 'origin', 'HEAD:main']);
+
+  git(cloneDir, ['checkout', '-q', '-b', 'edge']);
+  writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.39.0'));
+  writeFile(
+    path.join(cloneDir, 'CHANGELOG.md'),
+    changelogContent([
+      { version: '0.39.0', date: '2026-07-25', body: '### Added\n\n- new stuff\n' },
+      { version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base\n' },
+    ])
+  );
+  commitAll(cloneDir, 'fixture: edge bump to 0.39.0');
+  git(cloneDir, ['push', '-q', '-u', 'origin', 'edge']);
+  git(cloneDir, ['checkout', '-q', 'main']);
+  return {
+    bareDir,
+    cloneDir,
+    edgeSha: git(cloneDir, ['rev-parse', 'edge']).trim(),
+    baseSha: git(bareDir, ['rev-parse', 'main']).trim(),
+  };
+}
+
+// Writes a pre-receive hook on the mirror that rejects every push touching a
+// ref matching `refGlob` (a shell case pattern) and accepts the rest.
+function installRejectingPreReceive(bareDir, refGlob, message) {
+  const hookPath = path.join(bareDir, 'hooks', 'pre-receive');
+  fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+  fs.writeFileSync(
+    hookPath,
+    `#!/bin/sh\nwhile read oldrev newrev refname; do\n  case "$refname" in\n    ${refGlob})\n      echo "${message}" >&2\n      exit 1\n      ;;\n  esac\ndone\nexit 0\n`
+  );
+  fs.chmodSync(hookPath, 0o755);
+  return hookPath;
+}
+
+// Test 8a — T-1002 case A: the mirror rejects the MAIN push. Nothing has been
+// pushed, so the footer says so, the mirror is exactly as it was, and no tag
+// exists on it.
+{
+  const { bareDir, cloneDir, edgeSha, baseSha } = buildPushBoundaryFixture();
+  installRejectingPreReceive(bareDir, 'refs/heads/main', 'rejected: main is locked');
+
+  const bodyPath = path.join(mkTempDir('mavp-release-body8a-'), 'release-body.md');
+  const result = spawnSync('node', [RELEASE_SCRIPT, bareDir, cloneDir, '--body-out', bodyPath], { encoding: 'utf8' });
+
+  // Mirror ground truth first.
+  assert.strictEqual(git(bareDir, ['rev-parse', 'main']).trim(), baseSha, 'Test 8a FAIL: the mirror main SHA must be unchanged when its main push is rejected');
+  assert.notStrictEqual(baseSha, edgeSha, 'Test 8a FAIL: fixture precondition — edge must be ahead of main');
+  assert.strictEqual(git(bareDir, ['tag', '-l']).trim(), '', 'Test 8a FAIL: no tag may exist on the mirror when the main push is rejected');
+
+  assert.notStrictEqual(result.status, 0, `Test 8a FAIL: expected a non-zero exit when the main push is rejected, got ${result.status}`);
+  assert.ok(result.stderr.includes('rejected: main is locked'), `Test 8a FAIL: expected the hook's rejection to be relayed, got: ${result.stderr}`);
+  assert.ok(result.stderr.includes('ABORT: no push has occurred.'), `Test 8a FAIL: expected the no-push-has-occurred footer, got: ${result.stderr}`);
+  assert.ok(!/HAS ALREADY been pushed/.test(result.stderr), `Test 8a FAIL: must NOT print the already-pushed footer when main was rejected, got: ${result.stderr}`);
+
+  console.log('Test 8a passed (T-1002 case A): a rejected main push exits non-zero with the no-push-has-occurred footer, the mirror main SHA unchanged and no tag on the mirror');
+}
+
+// Test 8b — T-1002 case B: the mirror rejects the TAG push after main moved
+// (Test 8's setup). The first run reports the partial promotion; once the
+// cause is removed, the identical command run again completes it.
+{
+  const { bareDir, cloneDir, edgeSha } = buildPushBoundaryFixture();
+  const hookPath = installRejectingPreReceive(bareDir, 'refs/tags/*', 'rejected: no tags allowed');
+
+  const bodyPath = path.join(mkTempDir('mavp-release-body8b-'), 'release-body.md');
+  const argv = [RELEASE_SCRIPT, bareDir, cloneDir, '--body-out', bodyPath];
+
+  const first = spawnSync('node', argv, { encoding: 'utf8' });
+  assert.notStrictEqual(first.status, 0, `Test 8b FAIL: expected the first run to exit non-zero, got ${first.status}`);
+  assert.ok(/HAS ALREADY been pushed/.test(first.stderr), `Test 8b FAIL: expected the already-pushed footer on the first run, got: ${first.stderr}`);
+  assert.ok(
+    first.stderr.includes('remove the cause of the rejection and run the same command again: it re-checks every gate and pushes what is missing.'),
+    `Test 8b FAIL: expected the already-pushed footer to name the way out, got: ${first.stderr}`
+  );
+  assert.strictEqual(git(bareDir, ['rev-parse', 'main']).trim(), edgeSha, 'Test 8b FAIL: after the first run the mirror main must be at the edge tip');
+  assert.strictEqual(git(bareDir, ['tag', '-l']).trim(), '', 'Test 8b FAIL: after the first run no tag may exist on the mirror');
+
+  // Remove the cause, and the first run's release-body file so the second
+  // run is shown to write it, not merely to leave the first one in place.
+  fs.rmSync(hookPath);
+  fs.rmSync(bodyPath);
+
+  const second = spawnSync('node', argv, { encoding: 'utf8' });
+  assert.strictEqual(second.status, 0, `Test 8b FAIL: expected the second, identical run to exit 0, got ${second.status}:\n${second.stdout}\n${second.stderr}`);
+  assert.strictEqual(git(bareDir, ['rev-parse', 'v0.39.0^{commit}']).trim(), edgeSha, 'Test 8b FAIL: the mirror tag v0.39.0 must exist and resolve to the edge SHA after the second run');
+  assert.strictEqual(git(bareDir, ['rev-parse', 'main']).trim(), edgeSha, 'Test 8b FAIL: the mirror main SHA must still equal the edge SHA after the second run');
+  assert.ok(fs.existsSync(bodyPath), 'Test 8b FAIL: the release-body file must exist after the second run');
+
+  console.log('Test 8b passed (T-1002 case B): a rejected tag push reports the partial promotion; after the hook is removed the identical command exits 0, tags the edge SHA and writes the release body');
 }
 
 // ---------------------------------------------------------------------------
@@ -2062,3 +2173,219 @@ console.log('\nAll T-506 (release.js lock wiring) assertions passed.');
 }
 
 console.log('\nAll T-568 (release-script refusal gate for non-empty suppressed CHANGELOG sections), T-668 (DR-008 gate-ledger review reminder), and T-671 (end-to-end empty-future-section exclusion) assertions passed.');
+
+// ---------------------------------------------------------------------------
+// Test 29 — T-1001: an argument the promoter does not define refuses the run
+// before the clone preflight. The promoter has no dry-run mode, so a dry-run
+// flag appended to a command that promotes used to be swallowed as a
+// positional and the promotion (main push + tag) ran for real.
+//   29a: end to end, on the Test 1 fixture shape — a dry-run flag, and a third
+//        positional, each exit non-zero, name the token as unrecognised and
+//        leave the mirror's main SHA and tag list unchanged; the unchanged
+//        command then promotes on the very same fixture (control).
+//   29b: parseArgs() unit cases and the known-good forms that stay accepted.
+// ---------------------------------------------------------------------------
+{
+  const bareDir = initBareMirror();
+  const cloneDir = initWorkingClone();
+
+  writeFile(path.join(cloneDir, 'README.md'), 'fixture\n');
+  writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.38.2'));
+  writeFile(
+    path.join(cloneDir, 'CHANGELOG.md'),
+    changelogContent([
+      { version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base release content\n' },
+    ])
+  );
+  commitAll(cloneDir, 'fixture: base at 0.38.2');
+  git(cloneDir, ['remote', 'add', 'origin', bareDir]);
+  git(cloneDir, ['push', '-q', 'origin', 'HEAD:main']);
+  git(cloneDir, ['tag', 'v0.38.2']);
+  git(cloneDir, ['push', '-q', 'origin', 'v0.38.2']);
+
+  git(cloneDir, ['checkout', '-q', '-b', 'edge']);
+  writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.39.0'));
+  writeFile(
+    path.join(cloneDir, 'CHANGELOG.md'),
+    changelogContent([
+      { version: '0.39.0', date: '2026-07-25', body: '### Added\n\n- new stuff for the 0.39.0 release\n' },
+      { version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base release content\n' },
+    ])
+  );
+  commitAll(cloneDir, 'fixture: edge bump to 0.39.0');
+  git(cloneDir, ['push', '-q', '-u', 'origin', 'edge']);
+  git(cloneDir, ['checkout', '-q', 'main']);
+
+  const mainShaBefore = git(bareDir, ['rev-parse', 'main']).trim();
+  const tagsBefore = git(bareDir, ['tag', '-l']).trim();
+  assert.strictEqual(tagsBefore, 'v0.38.2', 'Test 29 FAIL: fixture precondition — only the base tag exists before any run');
+
+  function assertRefusedUntouched(label, extraArgs, expectedFragments) {
+    const bodyPath = path.join(mkTempDir(`mavp-release-body29-${label}-`), 'release-body.md');
+    const result = spawnSync('node', [RELEASE_SCRIPT, bareDir, cloneDir, '--body-out', bodyPath, ...extraArgs], {
+      encoding: 'utf8',
+    });
+    // Mirror state first (ground truth), then the exit status and the message.
+    assert.strictEqual(
+      git(bareDir, ['rev-parse', 'main']).trim(),
+      mainShaBefore,
+      `Test 29 (${label}) FAIL: the mirror's main SHA must be unchanged for ${JSON.stringify(extraArgs)}`
+    );
+    assert.strictEqual(
+      git(bareDir, ['tag', '-l']).trim(),
+      tagsBefore,
+      `Test 29 (${label}) FAIL: the mirror must have gained no tag for ${JSON.stringify(extraArgs)}`
+    );
+    assert.strictEqual(
+      git(bareDir, ['tag', '-l', 'v0.39.0']).trim(),
+      '',
+      `Test 29 (${label}) FAIL: tag v0.39.0 must not exist for ${JSON.stringify(extraArgs)}`
+    );
+    assert.notStrictEqual(
+      result.status,
+      0,
+      `Test 29 (${label}) FAIL: expected a non-zero exit for ${JSON.stringify(extraArgs)}, got ${result.status}:\n${result.stdout}\n${result.stderr}`
+    );
+    for (const fragment of expectedFragments) {
+      assert.ok(
+        result.stderr.includes(fragment),
+        `Test 29 (${label}) FAIL: expected stderr to contain ${JSON.stringify(fragment)}, got: ${result.stderr}`
+      );
+    }
+  }
+
+  assertRefusedUntouched('dry-run', ['--dry-run'], ['unrecognised argument', '"--dry-run"']);
+  assertRefusedUntouched('dry-run-eq', ['--dry-run=true'], ['unrecognised argument', '"--dry-run=true"']);
+  assertRefusedUntouched('short-n', ['-n'], ['unrecognised argument', '"-n"']);
+  assertRefusedUntouched('third-positional', ['stray-third'], ['unrecognised extra argument', '"stray-third"']);
+
+  // Control: the unchanged command promotes on this same fixture, so the
+  // refusals above are the arguments' doing and not a fixture that never could.
+  const controlBody = path.join(mkTempDir('mavp-release-body29-control-'), 'release-body.md');
+  execFileSync('node', [RELEASE_SCRIPT, bareDir, cloneDir, '--body-out', controlBody], { encoding: 'utf8' });
+  assert.notStrictEqual(git(bareDir, ['rev-parse', 'main']).trim(), mainShaBefore, 'Test 29 FAIL: the control run must promote main');
+  assert.ok(git(bareDir, ['tag', '-l', 'v0.39.0']).trim() === 'v0.39.0', 'Test 29 FAIL: the control run must create tag v0.39.0');
+
+  console.log('Test 29a passed (T-1001): a dry-run flag (three spellings) and a third positional each exit non-zero naming the token, leave main and the tag list unchanged, and the unchanged command then promotes');
+}
+{
+  const { parseArgs } = require('./mavp-publish-release.js');
+  const base = ['remote-a', 'clone-b'];
+
+  const longFlag = parseArgs([...base, '--dry-run']);
+  assert.ok(longFlag.argError && /"--dry-run"/.test(longFlag.argError), 'Test 29b FAIL: an unknown long flag must set argError naming it');
+  const shortFlag = parseArgs([...base, '-n']);
+  assert.ok(shortFlag.argError && /"-n"/.test(shortFlag.argError), 'Test 29b FAIL: an unknown short flag must set argError naming it');
+  const third = parseArgs([...base, 'third']);
+  assert.ok(third.argError && /"third"/.test(third.argError), 'Test 29b FAIL: a third positional must set argError naming it');
+  assert.ok(/"--bogus"/.test(parseArgs(['--bogus', ...base]).argError || ''), 'Test 29b FAIL: an unknown flag ahead of the positionals must be named by argError');
+  assert.ok(/"--first"/.test(parseArgs([...base, '--first', '--second']).argError), 'Test 29b FAIL: argError must hold the FIRST problem');
+
+  // Known-good forms stay accepted and parse as before.
+  assert.strictEqual(parseArgs(base).argError, null, 'Test 29b FAIL: a clean command line must leave argError null');
+  const spaceForm = parseArgs([...base, '--body-out', '/tmp/out.md']);
+  assert.strictEqual(spaceForm.argError, null, 'Test 29b FAIL: --body-out in space form must be accepted');
+  assert.strictEqual(spaceForm.bodyOutPath, '/tmp/out.md', 'Test 29b FAIL: --body-out space form value changed');
+  const eqForm = parseArgs([...base, '--body-out=/tmp/out.md']);
+  assert.strictEqual(eqForm.argError, null, 'Test 29b FAIL: --body-out in equals form must be accepted');
+  assert.strictEqual(eqForm.bodyOutPath, '/tmp/out.md', 'Test 29b FAIL: --body-out equals form value changed');
+  // The pre-existing flag-shaped --body-out value refusal is untouched.
+  assert.ok(parseArgs([...base, '--body-out', '--target']).bodyOutError, 'Test 29b FAIL: the existing flag-shaped --body-out refusal must remain');
+
+  console.log('Test 29b passed (T-1001): parseArgs() reports argError for an unknown long flag, an unknown short flag and a third positional, and keeps every known-good form');
+}
+
+console.log('\nAll T-1001 (promoter argument refusal) assertions passed.');
+
+// ---------------------------------------------------------------------------
+// Test 30 (T-1012) — the promoter's command line: a repeated --body-out, a
+// dash-led token that is not the ASCII hyphen, and a token that must not be
+// echoed. Every refusal here happens before the clone preflight, so the
+// positionals need not name a real mirror or clone.
+// ---------------------------------------------------------------------------
+{
+  const { parseArgs } = require('./mavp-publish-release.js');
+  const base = ['remote-a', 'clone-b'];
+  const EN = '–';
+  const EM = '—';
+  const NAME_ONE = 'zzT1012' + 'RelOne';
+  const NAME_TWO = 'zzT1012' + 'RelTwo';
+  const LIST = `${NAME_ONE},${NAME_TWO}`;
+
+  // repeated --body-out, in every pairing of the two forms
+  const bodyDir = mkTempDir('mavp-release-t30-body-');
+  const bodyOne = path.join(bodyDir, 'one.md');
+  const bodyTwo = path.join(bodyDir, 'two.md');
+  const repeatedForms = [
+    ['--body-out', bodyOne, '--body-out', bodyTwo],
+    [`--body-out=${bodyOne}`, `--body-out=${bodyTwo}`],
+    ['--body-out', bodyOne, `--body-out=${bodyTwo}`],
+    [`--body-out=${bodyOne}`, '--body-out', bodyTwo],
+  ];
+  for (const form of repeatedForms) {
+    const parsed = parseArgs([...base, ...form]);
+    const message = parsed.argError || parsed.bodyOutError;
+    assert.ok(message && /--body-out/.test(message) && /repeated/.test(message), `Test 30 FAIL: ${JSON.stringify(form)} must be refused naming --body-out as repeated, got: ${message}`);
+    const run = spawnSync('node', [RELEASE_SCRIPT, ...base, ...form], { encoding: 'utf8' });
+    assert.notStrictEqual(run.status, 0, `Test 30 FAIL: expected a non-zero exit for ${JSON.stringify(form)}, got ${run.status}`);
+    assert.ok(/repeated/.test(run.stderr), `Test 30 FAIL: expected stderr to name the repeat, got: ${run.stderr}`);
+    assert.ok(!fs.existsSync(bodyOne) && !fs.existsSync(bodyTwo), 'Test 30 FAIL: no body file may be written by a refused run');
+  }
+  assert.strictEqual(parseArgs([...base, '--body-out', bodyOne]).argError, null, 'Test 30 FAIL: a single --body-out stays accepted');
+
+  // dash-led tokens other than the ASCII hyphen
+  assert.ok(parseArgs([...base, `${EN}flag`]).argError, 'Test 30 FAIL: an en-dash-led token must set argError');
+  assert.ok(parseArgs([`${EM}remote`, 'clone-b']).argError, 'Test 30 FAIL: an em-dash-led first positional must set argError');
+  assert.ok(parseArgs(['remote-a', `${EN}clone-b`]).argError, 'Test 30 FAIL: an en-dash-led second positional must set argError');
+  assert.ok(parseArgs([...base, '--body-out', `${EN}out.md`]).bodyOutError, 'Test 30 FAIL: an en-dash-led value after --body-out must be refused');
+  const enRun = spawnSync('node', [RELEASE_SCRIPT, ...base, `${EN}flag`], { encoding: 'utf8' });
+  assert.notStrictEqual(enRun.status, 0, 'Test 30 FAIL: an en-dash-led token must exit non-zero');
+  assert.ok(/unrecognised argument/.test(enRun.stderr), `Test 30 FAIL: expected the argument refusal, got: ${enRun.stderr}`);
+
+  // no echo of a names list pasted into the wrong command, and the 40-character cut
+  for (const args of [[`--private-names=${LIST}`], ['--private-names', LIST], ['--private-names=', LIST], [`--body-out`, `--private-names=${LIST}`]]) {
+    const run = spawnSync('node', [RELEASE_SCRIPT, ...base, ...args], { encoding: 'utf8' });
+    assert.notStrictEqual(run.status, 0, `Test 30 FAIL: expected a non-zero exit for ${JSON.stringify(args)}`);
+    assert.ok(!run.stderr.includes(NAME_ONE) && !run.stderr.includes(NAME_TWO) && !run.stdout.includes(NAME_ONE), `Test 30 FAIL: ${JSON.stringify(args)} must not echo a name, got: ${run.stderr}`);
+  }
+  const misspelt = spawnSync('node', [RELEASE_SCRIPT, ...base, `--privat-names=${LIST}`], { encoding: 'utf8' });
+  assert.ok(misspelt.stderr.includes('"--privat-names"'), `Test 30 FAIL: the misspelt flag name must be shown, got: ${misspelt.stderr}`);
+  const longError = parseArgs([...base, `--${'x'.repeat(100)}`]).argError;
+  assert.ok(longError.includes(`"--${'x'.repeat(38)}"`) && !longError.includes('x'.repeat(39)), `Test 30 FAIL: an echoed token is cut at 40 characters, got: ${longError}`);
+  assert.ok(!parseArgs([...base, '--misspelt=secretValueText']).argError.includes('secretValueText'), 'Test 30 FAIL: an echoed token is cut before its first equals sign');
+
+  // a repeated boolean-like or ordinary form stays as before: --body-out once, both forms
+  assert.strictEqual(parseArgs([...base, `--body-out=${bodyOne}`]).bodyOutPath, bodyOne, 'Test 30 FAIL: --body-out equals form parses as before');
+
+  console.log('Test 30 passed (T-1012): a repeated --body-out (four spellings) and en-dash/em-dash-led tokens are refused before any step, a names list pasted into this command is never echoed, and an echoed token is cut before its first equals sign and at 40 characters');
+}
+
+console.log('\nAll T-1012 (promoter residual argument and echo) assertions passed.');
+
+// ---------------------------------------------------------------------------
+// Test 31 (T-1012 follow-up) — a names list typed into the promoter's command
+// line is not printed whatever separates its names, and a mistyped flag shows
+// only its flag name.
+// ---------------------------------------------------------------------------
+{
+  const { parseArgs } = require('./mavp-publish-release.js');
+  const base = ['remote-a', 'clone-b'];
+  const NAME_ONE = 'zzT1012' + 'FollowOne';
+  const NAME_TWO = 'zzT1012' + 'FollowTwo';
+  for (const sep of [',', ';', '|', ':', '/', ' ']) {
+    const list = `${NAME_ONE}${sep}${NAME_TWO}`;
+    for (const tokens of [[list], [`--privte-names${sep}${list}`], [`--privte-names=${list}`]]) {
+      const message = parseArgs([...base, ...tokens]).argError;
+      assert.ok(message, `Test 31 FAIL: ${JSON.stringify(tokens)} must be refused`);
+      assert.ok(!message.includes(NAME_ONE) && !message.includes(NAME_TWO), `Test 31 FAIL: ${JSON.stringify(tokens)} must not print a name, got: ${message}`);
+      const run = spawnSync('node', [RELEASE_SCRIPT, ...base, ...tokens], { encoding: 'utf8' });
+      assert.notStrictEqual(run.status, 0, `Test 31 FAIL: expected a non-zero exit for ${JSON.stringify(tokens)}`);
+      assert.ok(!run.stderr.includes(NAME_ONE) && !run.stderr.includes(NAME_TWO), `Test 31 FAIL: stderr for ${JSON.stringify(tokens)} must not print a name, got: ${run.stderr}`);
+    }
+  }
+  assert.ok(parseArgs([...base, `--privte-names:${NAME_ONE}`]).argError.includes('"--privte-names"'), 'Test 31 FAIL: the flag name is shown');
+  assert.ok(parseArgs([...base, 'stray-word']).argError.includes('"stray-word"'), 'Test 31 FAIL: a lone word may be shown');
+  console.log('Test 31 passed (T-1012 follow-up): no separator between names lets a list through the promoter\'s argument errors, and a mistyped flag shows only its flag name');
+}
+
+console.log('\nAll T-1012 follow-up (promoter) assertions passed.');
