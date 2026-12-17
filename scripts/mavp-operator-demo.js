@@ -264,8 +264,26 @@ function runTool(scriptPath, args, fixtureDir, opts) {
   return { stdout: stdout.replace(/\n+$/, ''), status };
 }
 
+// T-1046: the validator is started through the lib's shared runner, so a validator
+// that gave no verdict (status 1 from a thrown error, no report header) is not
+// narrated as a drifting fixture. `status` keeps its old meaning (the exit code, 1
+// when there was none); `verdict` is the runner's.
 function runValidator(fixtureDir, opts) {
-  return runTool(VALIDATOR_SCRIPT, [fixtureDir], fixtureDir, opts);
+  assertUnderTmpDir(fixtureDir);
+  const env = Object.assign({}, process.env);
+  env.MAVERICKS_PROJECT_ROOT = fixtureDir;
+  const run = require('./mavp-operator-lib.js').runValidatorCommand({
+    root: fixtureDir,
+    validatorPath: VALIDATOR_SCRIPT,
+    env,
+  });
+  let stdout = run.verdict === 'not_run' ? [run.stdout, run.stderr].filter(Boolean).join('\n') : run.stdout;
+  if (!opts.color) stdout = stripAnsi(stdout);
+  return {
+    stdout: stdout.replace(/\n+$/, ''),
+    status: typeof run.status === 'number' ? run.status : 1,
+    verdict: run.verdict,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -402,7 +420,11 @@ async function phaseDrift(opts) {
   await revealSleep(opts);
   const failResult = runValidator(dir, opts);
   console.log(failResult.stdout);
-  note(`validator exit ${failResult.status} — a pre-commit hook blocks the commit here.`, opts);
+  if (failResult.verdict === 'not_run') {
+    note('the validator did not run — nothing was checked here.', opts);
+  } else {
+    note(`validator exit ${failResult.status} — a pre-commit hook blocks the commit here.`, opts);
+  }
   await pause(opts);
   await revealSleep(opts);
 

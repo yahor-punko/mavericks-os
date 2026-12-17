@@ -11,8 +11,8 @@
  * agent's still-clean worktree is never removed. Classification is by
  * PATCH-EQUIVALENCE (`git cherry`) or a recorded pick origin (T-899: a
  * whole-line `(cherry picked from commit <full-hash>)` record, written by
- * `--integrate`, on a commit reachable from main, for every commit that has no
- * patch equivalent), not raw reachability — see classifyWorktrees()'s doc
+ * `--integrate`, on a main commit with the same author time and subject, for
+ * every commit that has no patch equivalent; T-1047), not raw reachability — see classifyWorktrees()'s doc
  * comment in mavp-operator-lib.js for why: this project integrates by
  * cherry-pick, so a worktree tip is unreachable from main by construction even
  * after its work is fully, correctly integrated. Integrated does not mean the
@@ -63,6 +63,16 @@ function parseArgs(argv) {
     else if (arg === '--mtime-threshold') out.mtimeThresholdMs = Number(argv[++i]);
   }
   return out;
+}
+
+/** Abbreviated tip hash for a removal line, so `git branch <name> <hash>` can bring a branch back (T-1047). */
+function tipHash(root, entry) {
+  if (!entry.head) return null;
+  try {
+    return execFileSync('git', ['rev-parse', '--short=12', entry.head], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return entry.head.slice(0, 12);
+  }
 }
 
 function removeWorktree(root, entry) {
@@ -122,7 +132,7 @@ function main() {
   if (!args.yes) {
     console.log(`${YELLOW}DRY RUN — would remove ${prunable.length} worktree(s):${RESET}`);
     for (const e of prunable) {
-      console.log(`  ${DIM}${path.relative(ROOT, e.path) || e.path}  [${e.branch || e.head}]${RESET}`);
+      console.log(`  ${DIM}${path.relative(ROOT, e.path) || e.path}  [${e.branch || e.head}]  tip ${tipHash(ROOT, e)}${RESET}`);
     }
     console.log(
       `\n${DIM}Re-run with --yes to actually remove. Run the real (--yes) prune only with zero live sub-agents.${RESET}`
@@ -132,18 +142,21 @@ function main() {
 
   console.log(`${BOLD}Removing ${prunable.length} worktree(s):${RESET}`);
   let failures = 0;
+  let removedAnyBranch = false;
   for (const e of prunable) {
     const rel = path.relative(ROOT, e.path) || e.path;
+    const tip = tipHash(ROOT, e);
     try {
       const result = removeWorktree(ROOT, e);
       if (result.removedBranch) {
-        console.log(`  ${GREEN}✓ removed ${rel} + branch ${e.branch}${RESET}`);
+        removedAnyBranch = true;
+        console.log(`  ${GREEN}✓ removed ${rel} + branch ${e.branch}  tip ${tip}${RESET}`);
       } else if (e.branch) {
         console.log(
-          `  ${YELLOW}⚠ removed ${rel}, but branch ${e.branch} could not be deleted: ${result.branchError}${RESET}`
+          `  ${YELLOW}⚠ removed ${rel}, but branch ${e.branch} could not be deleted: ${result.branchError}  tip ${tip}${RESET}`
         );
       } else {
-        console.log(`  ${GREEN}✓ removed ${rel}${RESET}`);
+        console.log(`  ${GREEN}✓ removed ${rel}  tip ${tip}${RESET}`);
       }
     } catch (err) {
       failures += 1;
@@ -152,6 +165,9 @@ function main() {
     }
   }
 
+  if (removedAnyBranch) {
+    console.log(`${DIM}A removed branch comes back with: git branch <name> <tip>${RESET}`);
+  }
   process.exitCode = failures > 0 ? 1 : 0;
 }
 

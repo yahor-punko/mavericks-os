@@ -14,7 +14,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { execSync } = require('node:child_process');
 
 /**
  * Resolve the mavericks installation's scripts/ directory, so project-copied
@@ -24,7 +23,8 @@ const { execSync } = require('node:child_process');
  *       (normal bootstrapped-project path — the bash wrapper exports this)
  *   (b) __dirname, if it contains mavp-operator-lib.js
  *       (the mavericks repo itself, and legacy projects with a local lib copy)
- *   (c) ~/Documents/mavericks/scripts (matches the existing VALIDATOR fallback)
+ *   (c) ~/Documents/mavericks/scripts (legacy install location; the validator does
+ *       not use this list, it comes from the directory the lib was loaded from)
  */
 function resolveMavericksScriptsDir() {
   const candidates = [];
@@ -41,7 +41,7 @@ function resolveMavericksScriptsDir() {
 }
 
 const MAVERICKS_SCRIPTS_DIR = resolveMavericksScriptsDir();
-const { handleHelpFlag, buildDeployQueue, renderSessionBrief, classifyNextAction, countIntakeUntriaged, countUnackedFeedbackAnswers, countUnreviewedSkillProposals, resolveIntakeDir, semverCompare, computeDueRechecks, computeMustRead, detectPermissionModeConflict, partitionInstallerManaged, splitMustReadOversized, generateProcessStateMd, guardReportingWrite, listUncommittedWorktrees, getDeployPendingForRepo, IN_FLIGHT_STATUSES, normalizeDeployField, parseBlockedBy, parseHold, parseModuleRegistry, parseTasksWithRepo, resolvePermissionMode, resolveContextBundlePath, todayIso } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
+const { handleHelpFlag, buildDeployQueue, renderSessionBrief, classifyNextAction, countIntakeUntriaged, countUnackedFeedbackAnswers, countUnreviewedSkillProposals, resolveIntakeDir, semverCompare, computeDueRechecks, computeMustRead, detectPermissionModeConflict, partitionInstallerManaged, splitMustReadOversized, generateProcessStateMd, guardReportingWrite, listUncommittedWorktrees, getDeployPendingForRepo, IN_FLIGHT_STATUSES, normalizeDeployField, parseBlockedBy, parseHold, parseModuleRegistry, parseTasksWithRepo, resolvePermissionMode, resolveContextBundlePath, todayIso, getUnpushedCommits, runValidatorCommand } = require(path.join(MAVERICKS_SCRIPTS_DIR, 'mavp-operator-lib'));
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
@@ -487,59 +487,127 @@ function checkFrameworkVersion(json) {
 }
 
 /**
+ * Read the validator's JSON findings for the current root (T-1025). The JSON
+ * run exits with the same code as the plain run (1 for warnings, 2 for
+ * failures); the shared runner captures stdout whatever the exit code.
+ * Returns the parsed report, or null when it cannot be read or parsed.
+ */
+function readValidatorReport() {
+  // T-1046: through the shared runner in JSON mode; a run that gave no parseable
+  // report is not_run and reads as null.
+  const run = runValidatorCommand({ root: ROOT, validatorPath: VALIDATOR, json: true });
+  if (run.verdict === 'not_run') return null;
+  try {
+    const parsed = JSON.parse(run.stdout);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Count findings of one severity per check name. Returns a plain object
+ * ordered by count (descending), then check name, so the text is stable.
+ */
+function countByCheck(findings, severity) {
+  const tally = {};
+  for (const f of findings) {
+    if (f.severity !== severity) continue;
+    const name = f.checkName || 'unnamed_check';
+    tally[name] = (tally[name] || 0) + 1;
+  }
+  const ordered = {};
+  Object.keys(tally)
+    .sort((x, y) => tally[y] - tally[x] || (x < y ? -1 : x > y ? 1 : 0))
+    .forEach(k => { ordered[k] = tally[k]; });
+  return ordered;
+}
+
+function describeCounts(byCheck) {
+  return Object.keys(byCheck).map(k => `${byCheck[k]} ${k}`).join(', ');
+}
+
+/**
  * Run validator silently. Returns { warning, warningDetail } where:
- *   warning — string or null (existing behaviour preserved)
- *   warningDetail — structured object or null (new; only on exit 1)
+ *   warning — string or null
+ *   warningDetail — structured object or null (only on exit 1)
  *
  * On exit 0: both are null.
- * On exit 1 (drifting): warning is the existing string; warningDetail is parsed from --json run.
- * On exit 2 (repair required): warning is set; warningDetail is null.
- * On any parse / exec failure: falls back gracefully — never crashes.
+ * On exit 1 (drifting): warning counts the warning findings and names the
+ *   count per check, then names --validate (T-1025); warningDetail is parsed
+ *   from the --json run and carries by_check, the per-check count map.
+ * On exit 2 (repair required): warning counts the failure findings and names
+ *   the count per check, then names --validate; warningDetail is null.
+ * When the validator gave no verdict (T-1046: it threw, could not be started,
+ *   was killed, or printed no report header): the warning says the validator did
+ *   not run and nothing was checked, names the cause and --validate — never
+ *   reported as drifting. Never crashes.
+ *
+ * Neither line names --close-session: closing the session clears no finding,
+ * and on exit 2 it withholds its state write and its commit.
  */
 function runValidatorCheck() {
-  try {
-    execSync(`node "${VALIDATOR}" "${ROOT}"`, { stdio: 'pipe' });
-    return { warning: null, warningDetail: null };
-  } catch (err) {
-    const code = err.status;
-
-    if (code === 1) {
-      const warning = 'DRIFTING — BACKLOG and TASK_STATUS are out of sync. Run --close-session.';
-      let warningDetail = null;
-      try {
-        const jsonOutput = execSync(`node "${VALIDATOR}" "${ROOT}" --json`, { stdio: 'pipe' }).toString();
-        const parsed = JSON.parse(jsonOutput);
-        const comparison = parsed.comparison || {};
-        const findings = comparison.findings || [];
-        const counts = comparison.counts || {};
-        const bySeverity = counts.bySeverity || {};
-        const divergences = findings
-          .filter(f => f.severity === 'failure' || f.severity === 'warning')
-          .map(f => ({
-            task: f.taskId || null,
-            check: f.checkName || null,
-            fix: f.suggestedAction || null,
-          }));
-        warningDetail = {
-          state: 'DRIFTING',
-          failures: bySeverity.failure || 0,
-          warnings: bySeverity.warning || 0,
-          divergences,
-          next_action: 'Run ./scripts/mavp-operator to see details, or --close-session.',
-        };
-      } catch {
-        // Parse or exec failed — warningDetail stays null
-        warningDetail = null;
-      }
-      return { warning, warningDetail };
-    }
-
-    if (code === 2) {
-      return { warning: 'REPAIR REQUIRED — critical artifact mismatch. Run --close-session immediately.', warningDetail: null };
-    }
-
-    return { warning: `Validator error (exit ${code}): ${err.message}`, warningDetail: null };
+  // T-1046: the verdict comes from the shared runner (exit status AND report
+  // header). A validator that gave no verdict is reported as not run, never as
+  // drifting. A lib that predates the runner is reported the same way.
+  if (typeof runValidatorCommand !== 'function') {
+    return {
+      warning: `Validator did not run (the lib loaded from ${MAVERICKS_SCRIPTS_DIR} has no runValidatorCommand()) — nothing was checked. Run --validate for the full report.`,
+      warningDetail: null,
+    };
   }
+  const run = runValidatorCommand({ root: ROOT, validatorPath: VALIDATOR });
+  if (run.verdict === 'healthy') {
+    return { warning: null, warningDetail: null };
+  }
+  if (run.verdict === 'not_run') {
+    return {
+      warning: `Validator did not run (${run.reason}) — nothing was checked. Run --validate for the full report.`,
+      warningDetail: null,
+    };
+  }
+  // Here the verdict is drifting (exit 1) or repair required (exit 2).
+  const code = run.code;
+  if (code === 1 || code === 2) {
+    const state = code === 1 ? 'DRIFTING' : 'REPAIR REQUIRED';
+    const severity = code === 1 ? 'warning' : 'failure';
+    const noun = code === 1 ? 'warning' : 'failure';
+    const fallback = `${state} — validator exit ${code}, findings could not be read. Run --validate for the full report.`;
+    const report = readValidatorReport();
+    const comparison = report && report.comparison;
+    if (!comparison || !Array.isArray(comparison.findings)) {
+      return { warning: fallback, warningDetail: null };
+    }
+    const findings = comparison.findings;
+    const byCheck = countByCheck(findings, severity);
+    const total = Object.keys(byCheck).reduce((n, k) => n + byCheck[k], 0);
+    if (total === 0) {
+      return { warning: fallback, warningDetail: null };
+    }
+    const warning = `${state} — ${total} validator ${noun}${total === 1 ? '' : 's'}: ${describeCounts(byCheck)}. Run --validate for the full report.`;
+    if (code === 2) return { warning, warningDetail: null };
+
+    const counts = comparison.counts || {};
+    const bySeverity = counts.bySeverity || {};
+    const divergences = findings
+      .filter(f => f.severity === 'failure' || f.severity === 'warning')
+      .map(f => ({
+        task: f.taskId || null,
+        check: f.checkName || null,
+        fix: f.suggestedAction || null,
+      }));
+    const warningDetail = {
+      state: 'DRIFTING',
+      failures: bySeverity.failure || 0,
+      warnings: bySeverity.warning || 0,
+      divergences,
+      by_check: byCheck,
+      next_action: 'Run ./scripts/mavp-operator --validate for the full report.',
+    };
+    return { warning, warningDetail };
+  }
+  // Unreachable while the runner only returns the four verdicts; fail closed if it ever does.
+  return { warning: 'Validator did not run (unknown verdict) — nothing was checked. Run --validate for the full report.', warningDetail: null };
 }
 
 /**
@@ -1000,6 +1068,11 @@ function main() {
   // T-972: additive, read-only; omitted when every passed push is quoted.
   const unloggedPushes = computeUnloggedPushes(ROOT);
 
+  // T-1028: additive, read-only; commits on the current branch not yet on its upstream, counted from
+  // local refs (no fetch, so the figure is as of the last fetch). Omitted at zero, with no upstream,
+  // on a detached HEAD and outside a repository. Writes nothing.
+  const unpushed = getUnpushedCommits(ROOT, { limit: 0 });
+
   // T-996: additive, read-only (every status call runs with GIT_OPTIONAL_LOCKS=0);
   // always an array, empty when no linked worktree holds uncommitted changes, when
   // ROOT is not a repository, and in a never-a-project root. Never throws.
@@ -1043,6 +1116,7 @@ function main() {
     ...(feedbackAnswersUnacked > 0 ? { feedback_answers_unacked: feedbackAnswersUnacked } : {}),
     ...(skillProposalsUnreviewed > 0 ? { skill_proposals_unreviewed: skillProposalsUnreviewed } : {}),
     ...(unloggedPushes.length > 0 ? { unlogged_pushes: unloggedPushes } : {}),
+    ...(unpushed && unpushed.count > 0 ? { unpushed_commits: { branch: unpushed.branch, upstream: unpushed.upstream, count: unpushed.count } } : {}),
     worktrees_uncommitted: worktreesUncommitted,
     // T-847: additive, present only when this run skipped its state writes in a never-a-project root.
     ...(writeGuard.skip

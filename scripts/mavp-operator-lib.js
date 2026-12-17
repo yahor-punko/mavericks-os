@@ -9,6 +9,10 @@ const PROCESS_STATE_JSON_PATH = path.join(ROOT, 'PROCESS_STATE.json');
 const TASK_STATUS_PATH = path.join(ROOT, 'TASK_STATUS.md');
 const BACKLOG_PATH = path.join(ROOT, 'BACKLOG.md');
 
+// T-1045: the validator beside this lib. The ritual scripts start THIS file, so the
+// validator always comes from the directory the lib was loaded from.
+const VALIDATOR_PATH = path.join(__dirname, 'mavp-validator.js');
+
 const CLAUDE_CONTEXT_WINDOW = 200000;
 const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
 
@@ -414,9 +418,9 @@ function guardReportingWrite(root, surfaceName, options = {}) {
  * the override env var (NEVER_PROJECT_ROOT_OVERRIDE_ENV) is set to a truthy
  * string. On refusal, prints the refusal message to BOTH stdout and stderr
  * (a stdout-only pipe must not be able to cut it) naming the resolved path,
- * the matched discriminator (for discriminator (c), also the primary
- * checkout path; for discriminator (d), the caller's worktree path, the
- * targeted primary path, and a one-line remedy), and the override env var.
+ * the matched discriminator (for discriminators (c) and (d) the primary
+ * checkout path; for (d) also the caller's worktree path), a one-line remedy
+ * as the SECOND line, and the override env var as the LAST line (T-1026).
  *
  * The override check stays FIRST, before any discriminator runs — T-743 added
  * discriminator (d) behind it without touching that ordering.
@@ -444,19 +448,26 @@ function guardMutatingRoot(root, commandName, options = {}) {
 
   const discriminatorText = describeNeverProjectDiscriminator(check);
 
+  // T-1026: line order is the contract - the REFUSED line, then the remedy
+  // (what to do), then the evidence lines, and the override line LAST so a
+  // reader meets the safe route before the escape hatch and never reads the
+  // override as the intended route. The two worktree discriminators address
+  // both readers: a coordinator runs the command from the primary checkout; a
+  // sub-agent inside a worktree must not run it at all (running it in the
+  // primary checkout is the escape discriminator (d) exists to stop) and
+  // reports the needed change instead.
+  const isWorktreeDiscriminator =
+    check.discriminator === 'linked_worktree' || check.discriminator === 'caller_in_linked_worktree';
+  const remedy = isWorktreeDiscriminator
+    ? `  remedy: a coordinator runs ${commandName} from the primary checkout at ${check.primaryWorktreePath}; a sub-agent working in a worktree does not run it and reports the change it needs to the coordinator.`
+    : `  remedy: run ${commandName} from the project's own checkout, not from this tree.`;
   const messageLines = [
     `REFUSED: ${commandName} refuses to run against a never-a-project repo root.`,
+    remedy,
     `  resolved path: ${check.resolvedRoot}`,
     `  matched discriminator: ${discriminatorText}`,
+    `  override (not the fix for a wrong directory): ${NEVER_PROJECT_ROOT_OVERRIDE_ENV}=1 exists only for deliberately operating on such a tree by hand.`,
   ];
-  if (check.discriminator === 'caller_in_linked_worktree') {
-    messageLines.push(
-      `  remedy: cd into ${check.primaryWorktreePath} and re-run ${commandName} there, or re-target the command at your own worktree.`
-    );
-  }
-  messageLines.push(
-    `  override: set ${NEVER_PROJECT_ROOT_OVERRIDE_ENV}=1 to permit this write for the rare sanctioned case.`
-  );
   const message = messageLines.join('\n');
 
   console.log(message);
@@ -6392,39 +6403,88 @@ function getPatchEquivalenceStatus(root, mainRef, ref) {
 }
 
 /**
- * Whole-line pick-origin record written by `git cherry-pick -x` (T-899):
- * `(cherry picked from commit <full-hash>)` with a full 40-to-64-character
- * lowercase hex hash, anchored at both ends of the line. A phrase mid-line in
- * prose, or an abbreviated hash, is deliberately not a record.
+ * T-1024 / T-1047: for each commit of `commits` (full hashes), decide whether it
+ * is already landed in the history of `ref` (default HEAD). Returns a Map:
+ * commit -> { landed, ignored }, where `landed` is { carrier, at, subject } or
+ * null and `ignored` lists the carriers that name the commit in a whole-line
+ * record but were not accepted. One self-contained function over a git runner
+ * (`git(args)` returns stdout and throws on failure). This is the one
+ * definition of the landed test: --integrate and the worktree classification
+ * (classifyWorktrees(), read by --worktree-report, --prune-worktrees, the
+ * --close-session advisory and the recent-work list that --close-session and
+ * --handoff print) both call it. --agent (the session brief) does not.
+ *
+ * A commit is landed only when a commit in `ref`'s history (the carrier)
+ *   (1) holds a whole-line origin record `(cherry picked from commit <full-hash>)`
+ *       naming it, matched exactly on the full hash (never as a substring, never
+ *       by patch-id: a resolved conflict changes the patch), AND
+ *   (2) has the same author timestamp (%at) and the same subject (%s).
+ * Equivalence under today's git, not a guarantee: `git cherry-pick` keeps the
+ * author timestamp and the subject of the commit it picks, also after a
+ * conflict is resolved and `git cherry-pick --continue` commits it. The record
+ * alone is author-controlled text (any commit message can hold that line), so
+ * the timestamp and subject are a second condition a forged line must also meet.
+ * Limits, stated in the docs: a pick later reverted still counts as landed; a
+ * commit made with another commit's subject and author time plus a record
+ * naming it counts as its pick; a pick whose subject was edited while resolving
+ * a conflict is not recognised and is retried.
  */
-const PICK_ORIGIN_LINE = /^\(cherry picked from commit ([0-9a-f]{40,64})\)$/;
+function landedStatuses(commits, git, ref = 'HEAD') {
+  const result = new Map();
+  if (commits.length === 0) return result;
+  const record = /^\(cherry picked from commit ([0-9a-f]{40}|[0-9a-f]{64})\)$/;
+  const hex = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+  // One pass over the ref's history. --grep (fixed string) only narrows the
+  // candidates; the verdict is the exact whole-line match below.
+  const out = git(['log', '-z', '--format=%H%n%at%n%s%n%B', '--fixed-strings', '--grep=(cherry picked from commit ', ref, '--']);
+  const byOrigin = new Map();
+  for (const chunk of out.split('\0')) {
+    if (!chunk) continue;
+    const lines = chunk.split('\n');
+    if (!hex.test(lines[0]) || !/^\d+$/.test(lines[1] || '')) continue;
+    const entry = { carrier: lines[0], at: lines[1], subject: lines[2] };
+    const seen = new Set();
+    for (const l of lines.slice(3)) {
+      const m = record.exec(l);
+      if (!m || seen.has(m[1])) continue;
+      seen.add(m[1]);
+      if (!byOrigin.has(m[1])) byOrigin.set(m[1], []);
+      byOrigin.get(m[1]).push(entry);
+    }
+  }
+  for (const commit of commits) {
+    const [at, ...rest] = git(['show', '-s', '--format=%at%n%s', commit]).replace(/\n$/, '').split('\n');
+    const subject = rest.join('\n');
+    const carriers = byOrigin.get(commit) || [];
+    const match = carriers.find((c) => c.at === at && c.subject === subject) || null;
+    result.set(commit, { landed: match, ignored: match ? [] : carriers });
+  }
+  return result;
+}
 
 /**
- * Harvest the set of pick-origin hashes recorded on commits reachable from
- * `mainRef` ONLY (T-899) — one history walk, never other refs, so an origin
- * line that exists only on an unmerged branch cannot count. The grep merely
- * narrows the walk; every candidate line is re-matched whole-line by
- * PICK_ORIGIN_LINE. A failed walk is an empty set (never an exception, never
- * a guess): the caller then falls back to the patch-equivalence verdict.
+ * The commits of a worktree that have no patch equivalent on `mainRef` and are
+ * not landed there by the landed test above (T-1047). A git failure while
+ * deciding is returned as null (never an exception, never a guess): the caller
+ * then keeps the worktree 'unintegrated'. Reads only mainRef's history, so a
+ * record that exists only on an unmerged branch cannot count.
  *
- * @returns {Set<string>} full hashes named by a recorded origin line.
+ * @returns {string[]|null} the full hashes not landed, or null when the check failed.
  */
-function harvestRecordedPickOrigins(root, mainRef) {
-  const origins = new Set();
+function commitsNotLanded(root, mainRef, hashes) {
   try {
-    const output = cp.execFileSync(
-      'git',
-      ['log', '--format=%B', '-F', '--grep=(cherry picked from commit ', mainRef, '--'],
-      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 }
-    );
-    for (const line of output.split('\n')) {
-      const m = PICK_ORIGIN_LINE.exec(line);
-      if (m) origins.add(m[1]);
-    }
+    const git = (args) =>
+      cp.execFileSync('git', args, {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 256 * 1024 * 1024,
+      });
+    const statuses = landedStatuses(hashes, git, mainRef);
+    return hashes.filter((h) => statuses.get(h).landed === null);
   } catch {
-    return new Set();
+    return null;
   }
-  return origins;
 }
 
 /**
@@ -6492,10 +6552,12 @@ function refResolvesToCommit(root, ref) {
  *     caller-level precondition failure below.
  *   - 'clean-and-integrated' — clean, and either (a) every commit ahead of
  *     mainRef (if any) is patch-equivalent to a commit already in mainRef, or
- *     (b) (T-899) every commit ahead that has NO patch equivalent is named by
- *     a whole-line `(cherry picked from commit <full-hash>)` record on a commit
- *     reachable from mainRef — the origin line `--integrate` writes via
- *     `cherry-pick -x`. Basis (b) covers a pick whose diff changed on the way
+ *     (b) (T-899) every commit ahead that has NO patch equivalent is landed on
+ *     mainRef's history by landedStatuses() (T-1047): a whole-line
+ *     `(cherry picked from commit <full-hash>)` record — the origin line
+ *     `--integrate` writes via `cherry-pick -x` — on a commit reachable from
+ *     mainRef that also has the same author timestamp and subject as the
+ *     commit; a record on an unrelated commit does not count. Basis (b) covers a pick whose diff changed on the way
  *     in (a resolved conflict, or a clean pick whose context had drifted on
  *     main) and so never matches by patch id. It needs EVERY such commit
  *     recorded, never some. The records are harvested from mainRef's history
@@ -6549,16 +6611,11 @@ function classifyWorktrees(root, options = {}) {
   const rootReal = safeRealpath(root);
   const linked = worktrees.filter((wt) => !wt.bare && safeRealpath(wt.path) !== rootReal);
 
-  // T-899: the recorded-origin set is harvested at most once per call, and only
-  // when a clean worktree actually has a commit with no patch equivalent.
-  let recordedOrigins = null;
-  const getRecordedOrigins = () => {
-    if (recordedOrigins === null) recordedOrigins = harvestRecordedPickOrigins(root, mainRef);
-    return recordedOrigins;
-  };
-
   return linked.map((wt) => {
-    const ref = wt.branch || wt.head;
+    // The full ref, never the bare short name: git resolves a tag of the same
+    // name before a branch, and a tag sitting at mainRef would hide every
+    // unlanded commit of the branch (T-1047).
+    const ref = wt.branch ? `refs/heads/${wt.branch}` : wt.head;
     const dirty = isWorktreeDirty(wt.path);
     const cherryLines = ref ? readCherryLines(root, mainRef, ref) : null;
     const patchStatus = patchStatusFromCherryLines(cherryLines);
@@ -6574,10 +6631,12 @@ function classifyWorktrees(root, options = {}) {
       integratedVia = 'patch-equivalence';
     } else {
       // patchStatus === 'unintegrated': integrated only when EVERY commit with
-      // no patch equivalent is a recorded pick origin on mainRef's history.
+      // no patch equivalent is landed on mainRef's history by the landed test
+      // (T-1047: a whole-line record on a carrier with the same author time and
+      // subject, landedStatuses()), run once per such worktree.
       const unmatched = cherryLines.filter((l) => l.startsWith('+')).map((l) => l.slice(1).trim());
-      const origins = getRecordedOrigins();
-      if (unmatched.length > 0 && unmatched.every((h) => origins.has(h))) {
+      const notLanded = unmatched.length > 0 ? commitsNotLanded(root, mainRef, unmatched) : null;
+      if (notLanded !== null && notLanded.length === 0) {
         classification = 'clean-and-integrated';
         integratedVia = 'recorded-pick';
       } else {
@@ -8475,12 +8534,18 @@ function renderSessionBrief(agentJson, opts) {
 
   if (has(a.blocker)) out.push(`⚠ Blocker: ${a.blocker} — stop and resolve it before other work`);
   if (has(a.WARNING)) {
+    // T-1028: the WARNING text already carries the counts; the suffix only points at the detail.
     const d = a.WARNING_DETAIL && typeof a.WARNING_DETAIL === 'object'
-      ? ` (${a.WARNING_DETAIL.failures || 0} failure(s), ${a.WARNING_DETAIL.warnings || 0} warning(s) — per-task detail in ./scripts/mavp-operator --agent)`
+      ? ' (per-task detail in ./scripts/mavp-operator --agent)'
       : '';
     out.push(`⚠ ${a.WARNING}${d}`);
   }
   if (has(a.deploy_warning)) out.push(`⚠ ${a.deploy_warning}`);
+  // T-1028: commits still unpushed at session start; the figure is read from local refs, never fetched.
+  if (a.unpushed_commits && typeof a.unpushed_commits === 'object' && Number(a.unpushed_commits.count) > 0) {
+    const u = a.unpushed_commits;
+    out.push(`> [!NOTE] Unpushed commits: ${Number(u.count)} on ${sanitizeForTerminal(u.branch, 60)}, upstream ${sanitizeForTerminal(u.upstream, 60)} — counted from local refs as of the last fetch (nothing was fetched for this brief), so the figure can be stale`);
+  }
 
   if (nonEmptyArray(a.due_rechecks)) {
     out.push('> [!NOTE] Rechecks due');
@@ -8557,6 +8622,143 @@ function renderSessionBrief(agentJson, opts) {
 }
 
 /**
+ * Replace each control, direction-changing or invisible character with a
+ * visible escape: U+0000 to U+001F, U+007F, U+0080 to U+009F (as `\x0d`), and
+ * U+2028, U+2029, U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064,
+ * U+2066 to U+2069, U+FEFF, U+FE00 to U+FE0F (as `\u202e`) and the Unicode tag
+ * block U+E0000 to U+E007F (as `\u{e0041}`). Commit subjects, branch names and
+ * paths are author-controlled text: printed raw, a carriage return or an escape
+ * sequence could overwrite or forge a line a command prints, a bidirectional
+ * override or a line separator could reorder or split one, and zero-width,
+ * variation-selector or tag characters could carry text no reader sees
+ * (T-1024, T-1047, T-1028). Moved here from mavp-operator-integrate.js by
+ * T-1028 so --integrate, --close-session and --agent share one copy.
+ */
+function safeText(text) {
+  return String(text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\ufe00-\ufe0f\u{e0000}-\u{e007f}]/gu, (c) => {
+    const code = c.codePointAt(0);
+    if (code <= 0xff) return `\\x${code.toString(16).padStart(2, '0')}`;
+    if (code <= 0xffff) return `\\u${code.toString(16).padStart(4, '0')}`;
+    return `\\u{${code.toString(16)}}`;
+  });
+}
+
+// T-1028: how many unpushed commits are listed individually, how many task ids
+// are named, and how long a printed subject may be.
+const UNPUSHED_LISTED_MAX = 20;
+const UNPUSHED_TASK_IDS_MAX = 30;
+const UNPUSHED_SUBJECT_MAX = 120;
+const UNPUSHED_NAME_MAX = 100;
+
+/**
+ * T-1028: the unpushed state of the current branch, read from LOCAL refs only
+ * (no fetch, no network, no write: git runs with optional locks off). The
+ * count is therefore as of the last fetch or push. Never throws.
+ *
+ *   {status: 'ok', branch, upstream, remote, remoteBranch, pushRemote, pushBranch,
+ *    count, commits: [{hash, subject}], taskIds}
+ *     - `commits` holds up to `limit` (default 20) newest-first entries,
+ *       `taskIds` the T-NNN ids named in the subjects of ALL unpushed commits
+ *       (first-seen order, at most 30). Every DISPLAY text field (branch,
+ *       upstream, remote, remoteBranch, hash, subject) is made printable by
+ *       safeText(); a subject is cut at 120 characters and a branch, remote
+ *       or upstream name at 100.
+ *     - The upstream is read from the branch's configured remote and merge
+ *       ref (`upstream` is `<remote>/<remoteBranch>`), the target a push of
+ *       this branch is asked about. `pushRemote` and `pushBranch` are the
+ *       same two names RAW: they exist so a push can address that exact
+ *       target and must never be printed.
+ *   {status: 'no-repo' | 'detached' | 'no-upstream' | 'local-upstream'} - the
+ *     reason there is nothing to count or nothing to push to (a local branch
+ *     as upstream is not a remote).
+ *
+ * @param {string} root - directory inside the repository
+ * @param {{limit?: number}} [opts]
+ */
+function readUnpushedState(root, opts) {
+  const limit = opts && Number.isInteger(opts.limit) && opts.limit >= 0 ? opts.limit : UNPUSHED_LISTED_MAX;
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  const git = (args) => {
+    try {
+      return cp.execFileSync('git', ['--no-optional-locks', ...args], {
+        cwd: root,
+        encoding: 'utf8',
+        env,
+        timeout: 10000,
+        maxBuffer: 1 << 26,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).replace(/\n+$/, '');
+    } catch {
+      return null;
+    }
+  };
+  try {
+    if (git(['rev-parse', '--is-inside-work-tree']) !== 'true') return { status: 'no-repo' };
+    const branch = git(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    if (!branch) return { status: 'detached' };
+    const headRef = git(['symbolic-ref', '--quiet', 'HEAD']);
+    const tracking = headRef ? git(['for-each-ref', '--format=%(upstream:remotename)%09%(upstream:remoteref)', headRef]) : null;
+    const [pushRemote, mergeRef] = tracking ? tracking.split('\t') : [];
+    if (!pushRemote || !mergeRef) return { status: 'no-upstream' };
+    if (pushRemote === '.') return { status: 'local-upstream' };
+    if (!mergeRef.startsWith('refs/heads/')) return { status: 'no-upstream' };
+    const pushBranch = mergeRef.slice('refs/heads/'.length);
+    const count = Number.parseInt(git(['rev-list', '--count', '@{upstream}..HEAD']), 10);
+    if (!Number.isInteger(count) || count < 0) return { status: 'no-upstream' };
+    const commits = [];
+    const taskIds = [];
+    if (count > 0) {
+      if (limit > 0) {
+        const listed = git(['log', `--max-count=${limit}`, '--format=%h%x09%s', '@{upstream}..HEAD']) || '';
+        for (const line of listed.split('\n')) {
+          if (!line) continue;
+          const tab = line.indexOf('\t');
+          const subject = tab === -1 ? '' : line.slice(tab + 1);
+          commits.push({
+            hash: safeText(tab === -1 ? line : line.slice(0, tab)),
+            subject: safeText(subject.length > UNPUSHED_SUBJECT_MAX ? `${subject.slice(0, UNPUSHED_SUBJECT_MAX - 1)}…` : subject),
+          });
+        }
+      }
+      const subjects = git(['log', '--max-count=5000', '--format=%s', '@{upstream}..HEAD']) || '';
+      for (const m of subjects.matchAll(/\bT-\d+\b/g)) {
+        if (taskIds.length >= UNPUSHED_TASK_IDS_MAX) break;
+        if (!taskIds.includes(m[0])) taskIds.push(m[0]);
+      }
+    }
+    const shown = (name) => safeText(name.length > UNPUSHED_NAME_MAX ? `${name.slice(0, UNPUSHED_NAME_MAX - 1)}…` : name);
+    return {
+      status: 'ok',
+      branch: shown(branch),
+      upstream: `${shown(pushRemote)}/${shown(pushBranch)}`,
+      remote: shown(pushRemote),
+      remoteBranch: shown(pushBranch),
+      pushRemote,
+      pushBranch,
+      count,
+      commits,
+      taskIds,
+    };
+  } catch {
+    return { status: 'no-repo' };
+  }
+}
+
+/**
+ * T-1028: the unpushed commits of the current branch against its upstream, or
+ * null when there is no upstream, HEAD is detached or `root` is no repository.
+ * A thin view over readUnpushedState(); see it for the shape and the
+ * local-refs-only guarantee.
+ */
+function getUnpushedCommits(root, opts) {
+  const state = readUnpushedState(root, opts);
+  return state.status === 'ok' ? state : null;
+}
+
+/**
  * T-976 — the one mapping from the post-write validator result to a mutating
  * command's own process exit code. A command that has already written its
  * artifacts exits 0 when the validator exits 0 (healthy) or 1 (drifting; the
@@ -8573,10 +8775,202 @@ function exitCodeAfterWrite(validatorExitCode) {
   return validatorExitCode === 0 || validatorExitCode === 1 ? 0 : 2;
 }
 
+// ---------------------------------------------------------------------------
+// T-1046: the shared validator runner and its four verdicts.
+//
+// Every operator script that starts the validator reads its answer through
+// runValidatorCommand(). A process that failed to start, threw, was killed or
+// printed something that is not a validator report has given NO verdict, and
+// Node's own exit code for a thrown error is 1, the validator's code for
+// drifting. So an exit status alone never counts: a verdict other than
+// `not_run` needs BOTH an exit status of 0, 1 or 2 AND the validator's report
+// header on stdout (parseable output in JSON mode).
+//
+// Invariant named here as an equivalence under today's validator, not as a
+// guarantee: the validator prints the header line below for every verdict
+// (healthy, drifting and repair required alike) before it sets its exit code
+// (renderValidatorReport() in mavp-validator.js). If a later validator prints
+// the header for only some verdicts, the others become `not_run` here, which
+// fails closed; test-validator-verdict.js pins the equivalence through this
+// runner for all three real verdicts.
+// ---------------------------------------------------------------------------
+
+const VALIDATOR_VERDICT = Object.freeze({
+  HEALTHY: 'healthy',
+  DRIFTING: 'drifting',
+  REPAIR_REQUIRED: 'repair_required',
+  NOT_RUN: 'not_run',
+});
+
+/** The first line of the validator's plain-text report (renderValidatorReport()). */
+const VALIDATOR_REPORT_HEADER = '# MavP Validator Report';
+
+/**
+ * A command that has written its artifacts and then finds the validator did not
+ * run exits with this code: the same code the T-976 mapping gives a crashed or
+ * signalled validator (repair required), because nothing was checked.
+ */
+const VALIDATOR_NOT_RUN_EXIT_CODE = 2;
+
+// A report on a large project can run to megabytes; a cap that cut it off would
+// turn a real verdict into a spawn error.
+const VALIDATOR_MAX_BUFFER = 256 * 1024 * 1024;
+
+/**
+ * Pure: classify one finished validator process.
+ *
+ * @param {{status?: number|null, signal?: string|null, error?: Error|null, stdout?: string|Buffer|null}} result
+ *   the fields of a spawnSync() result
+ * @param {{json?: boolean}} [opts] json: the run was made with --json
+ * @returns {{verdict: string, code: (0|1|2|null), reason: (string|null)}}
+ *   code is the validator's exit status for a real verdict and null for not_run;
+ *   reason is null for a real verdict and a one-clause cause for not_run.
+ */
+function classifyValidatorResult(result, opts) {
+  const r = result || {};
+  const notRun = (reason) => ({ verdict: VALIDATOR_VERDICT.NOT_RUN, code: null, reason });
+  if (r.error) return notRun(`could not be started or read: ${r.error.message || r.error}`);
+  if (r.signal) return notRun(`was killed by signal ${r.signal}`);
+  if (typeof r.status !== 'number') return notRun('ended without an exit status');
+  if (r.status !== 0 && r.status !== 1 && r.status !== 2) {
+    return notRun(`ended with exit status ${r.status}, which is not a validator verdict`);
+  }
+  const text = r.stdout === null || r.stdout === undefined ? '' : String(r.stdout);
+  if (opts && opts.json) {
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { parsed = null; }
+    if (!parsed || typeof parsed !== 'object' || !parsed.comparison || typeof parsed.comparison !== 'object') {
+      return notRun(`ended with exit status ${r.status} but printed no parseable validator report`);
+    }
+  } else if (text.split(/\r?\n/, 1)[0] !== VALIDATOR_REPORT_HEADER) {
+    return notRun(`ended with exit status ${r.status} but did not print the validator report header`);
+  }
+  const verdict = r.status === 0
+    ? VALIDATOR_VERDICT.HEALTHY
+    : (r.status === 1 ? VALIDATOR_VERDICT.DRIFTING : VALIDATOR_VERDICT.REPAIR_REQUIRED);
+  return { verdict, code: r.status, reason: null };
+}
+
+/**
+ * Start the validator and return its verdict.
+ *
+ * The validator is the one beside this lib (VALIDATOR_PATH) unless a caller
+ * names another file, so a lib loaded from a framework directory starts that
+ * directory's validator. stdout is captured whole (never truncated); stderr is
+ * captured too, and only echoed when `echoStderr` is true.
+ *
+ * @param {{root?: string, validatorPath?: string, json?: boolean, env?: object, echoStderr?: boolean}} [opts]
+ * @returns {{verdict: string, code: (number|null), reason: (string|null), status: (number|null), signal: (string|null), stdout: string, stderr: string, json: boolean}}
+ */
+function runValidatorCommand(opts) {
+  const o = opts || {};
+  const root = o.root || ROOT;
+  const validatorPath = o.validatorPath || VALIDATOR_PATH;
+  const args = [validatorPath, root];
+  if (o.json) args.push('--json');
+  const spawned = cp.spawnSync(process.execPath, args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: VALIDATOR_MAX_BUFFER,
+    env: o.env || process.env,
+  });
+  const stdout = typeof spawned.stdout === 'string' ? spawned.stdout : '';
+  const stderr = typeof spawned.stderr === 'string' ? spawned.stderr : '';
+  if (o.echoStderr && stderr) process.stderr.write(stderr);
+  const cls = classifyValidatorResult(
+    { status: spawned.status, signal: spawned.signal, error: spawned.error, stdout },
+    { json: !!o.json }
+  );
+  return {
+    verdict: cls.verdict,
+    code: cls.code,
+    reason: cls.reason,
+    status: typeof spawned.status === 'number' ? spawned.status : null,
+    signal: spawned.signal || null,
+    stdout,
+    stderr,
+    json: !!o.json,
+  };
+}
+
+/** stdout and stderr of a runner result, each trimmed, joined by a newline. */
+function validatorCombinedText(run) {
+  return [(run.stdout || '').trim(), (run.stderr || '').trim()].filter(Boolean).join('\n');
+}
+
+/**
+ * The printed line for a validator that gave no verdict, in a script that
+ * writes first and validates after: it says the validator did not run, why,
+ * that nothing was checked, and that the writes above were made.
+ */
+function formatValidatorNotRunAfterWrite(run) {
+  return `Validator did not run (${run.reason}) — nothing was checked; the writes above were made. Run --validate to check the artifacts.`;
+}
+
+/**
+ * The exit code of a command that has already written and then ran the
+ * validator: the T-976 mapping for a real verdict, VALIDATOR_NOT_RUN_EXIT_CODE
+ * for none.
+ */
+function exitCodeAfterValidatorRun(run) {
+  if (run.verdict === VALIDATOR_VERDICT.NOT_RUN) return VALIDATOR_NOT_RUN_EXIT_CODE;
+  return exitCodeAfterWrite(run.code);
+}
+
+/**
+ * Print the validator outcome of a command that writes first and validates
+ * after (the one block --set-status, --rename-task, --rescope-task,
+ * --archive-merged, --park-wave/--unpark-wave and --set-wave-goal each carried
+ * as a copy) and return that command's exit code.
+ *
+ * healthy        the report, then the healthy line; exit 0
+ * drifting       the report and stderr, then the drifting line; exit 0
+ * repair         the report and stderr, then the repair line (stderr); exit 2
+ * not run        whatever the process printed, then the did-not-run line
+ *                (stderr), which says nothing was checked and the writes above
+ *                were made; exit VALIDATOR_NOT_RUN_EXIT_CODE
+ *
+ * @param {object} run  a runValidatorCommand() result
+ * @param {{green?: string, yellow?: string, red?: string, reset?: string, repairToStderr?: boolean}} [style]
+ * @returns {number} the exit code to set
+ */
+function reportValidatorAfterWrite(run, style) {
+  const st = Object.assign({ green: '', yellow: '', red: '', reset: '', repairToStderr: true }, style || {});
+  const errOrOut = st.repairToStderr ? console.error : console.log;
+  if (run.verdict === VALIDATOR_VERDICT.HEALTHY) {
+    if (run.stdout && run.stdout.trim()) console.log(run.stdout.trim());
+    console.log(`${st.green}Validator: healthy (exit 0)${st.reset}`);
+  } else {
+    const combined = validatorCombinedText(run);
+    if (combined) console.log(combined);
+    if (run.verdict === VALIDATOR_VERDICT.DRIFTING) {
+      console.log(`${st.yellow}Validator: drifting (exit 1) — review warnings above${st.reset}`);
+    } else if (run.verdict === VALIDATOR_VERDICT.NOT_RUN) {
+      errOrOut(`${st.red}${formatValidatorNotRunAfterWrite(run)}${st.reset}`);
+    } else {
+      errOrOut(`${st.red}Validator: repair required (exit ${run.code}) — fix artifacts before proceeding${st.reset}`);
+    }
+  }
+  return exitCodeAfterValidatorRun(run);
+}
+
 module.exports = {
   ROOT,
+  VALIDATOR_PATH,
+  VALIDATOR_VERDICT,
+  reportValidatorAfterWrite,
+  VALIDATOR_REPORT_HEADER,
+  VALIDATOR_NOT_RUN_EXIT_CODE,
+  classifyValidatorResult,
+  runValidatorCommand,
+  validatorCombinedText,
+  formatValidatorNotRunAfterWrite,
+  exitCodeAfterValidatorRun,
   handleHelpFlag,
   exitCodeAfterWrite,
+  safeText,
+  readUnpushedState,
+  getUnpushedCommits,
   renderSessionBrief,
   computeShipsIn,
   countIntakeUntriaged,
@@ -8657,6 +9051,7 @@ module.exports = {
   classifyNextAction,
   ACTION_TARGET_FOLLOWER_NOUNS,
   classifyWorktrees,
+  landedStatuses,
   clip,
   collectAlwaysLoadedContext,
   findClaudeMdOnDemandDuplicates,

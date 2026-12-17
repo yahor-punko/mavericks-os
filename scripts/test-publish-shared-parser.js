@@ -327,6 +327,72 @@ const fakeOrdinaryName = ['delta', 'name'].join('-');
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 7 (T-1038): a refused entry is never printed. An entry written wholly in
+// a non-ASCII script holds no ASCII word character, so the parser refuses it,
+// and before this task the refusal printed the entry itself (a real private
+// name) and called it punctuation-only. The refusal now reports positions only,
+// counted over the comma-separated pieces, and states the true reason. The
+// accepted/refused domain is unchanged: 7a pins it for every input of the table.
+// Every non-ASCII value is built at runtime, so no non-ASCII or name-like
+// literal sits in this file.
+// ---------------------------------------------------------------------------
+{
+  const scanExports = require(SCAN_SCRIPT);
+  const buildExports = require(BUILD_SCRIPT);
+  const nonAsciiOnly = String.fromCharCode(0x44f, 0x434, 0x440, 0x43e);
+  const nonAsciiOther = String.fromCharCode(0x3b1, 0x3b2, 0x3b3);
+
+  // 7a: the domain. Expected values come from the contract (an entry is usable
+  // when it holds at least one ASCII letter, digit or underscore), not from a run.
+  const domain = [
+    { label: 'three asterisks', input: threeAsterisks, throws: true },
+    { label: 'lone dot', input: loneDot, throws: true },
+    { label: 'lone hyphen', input: bareHyphen, throws: true },
+    { label: 'non-ASCII letters only', input: nonAsciiOnly, throws: true },
+    { label: 'trailing-hyphen prefix name', input: fakePrefixName, returns: [fakePrefixName] },
+    { label: 'dotted name', input: ['delta', 'name'].join('.'), returns: [['delta', 'name'].join('.')] },
+    { label: 'underscore-led name', input: '_' + 'delta', returns: ['_delta'] },
+    { label: 'one ASCII letter with non-ASCII letters', input: 'a' + nonAsciiOnly, returns: ['a' + nonAsciiOnly] },
+    { label: 'dot-led name', input: '.' + 'delta', returns: ['.delta'] },
+    { label: 'non-ASCII-led name with ASCII letters', input: nonAsciiOnly + 'abc', returns: [nonAsciiOnly + 'abc'] },
+  ];
+  for (const { label, input, throws, returns } of domain) {
+    for (const [site, fn] of [['scan', scanExports.parsePrivateNamesList], ['build', buildExports.parsePrivateNamesList]]) {
+      if (throws) {
+        assert.throws(() => fn(input), Error, `Test 7a FAIL (${label}, ${site}): expected a throw`);
+      } else {
+        assert.deepStrictEqual(fn(input), returns, `Test 7a FAIL (${label}, ${site}): expected a return`);
+      }
+    }
+  }
+  console.log(`Test 7a passed: ${domain.length} inputs keep their throw-or-return behaviour at both call sites`);
+
+  // 7b: positions, no echo, the true reason.
+  const mixed = [fakeOrdinaryName, nonAsciiOnly, threeAsterisks].join(',');
+  let thrown = null;
+  try {
+    scanExports.parsePrivateNamesList(mixed);
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown, 'Test 7b FAIL: a good name, a non-ASCII-only name and three asterisks must throw');
+  const msg = thrown.message;
+  assert.ok(/positions 2 and 3\b/.test(msg), `Test 7b FAIL: the message must give positions 2 and 3, got: ${JSON.stringify(msg)}`);
+  assert.ok(!msg.includes(nonAsciiOnly), 'Test 7b FAIL: the non-ASCII entry must not be printed');
+  assert.ok(!msg.includes(threeAsterisks), 'Test 7b FAIL: the asterisk entry must not be printed');
+  assert.ok(!msg.includes(fakeOrdinaryName), 'Test 7b FAIL: no entry of the list is printed, the good one included');
+  assert.ok(msg.includes('ASCII letter, digit or underscore'), `Test 7b FAIL: the message must state the true reason, got: ${JSON.stringify(msg)}`);
+  assert.ok(/MAVP_PRIVATE_NAMES/.test(msg) && /private-names file/.test(msg), 'Test 7b FAIL: the names list is not only --private-names');
+  assert.ok(!/\bno word characters\b/.test(msg), 'Test 7b FAIL: the old reason text must be gone');
+
+  // positions count the comma-separated pieces, empty and padded pieces included
+  const spaced = ` ${fakeOrdinaryName} ,, ${nonAsciiOther} , ${loneDot}`;
+  assert.throws(() => scanExports.parsePrivateNamesList(spaced), /positions 3 and 4\b/, 'Test 7b FAIL: an empty piece still counts toward the position');
+  assert.throws(() => scanExports.parsePrivateNamesList(`${nonAsciiOnly},${fakeOrdinaryName}`), /at position 1 /, 'Test 7b FAIL: a single refused entry reads "position 1"');
+  console.log('Test 7b passed: the refusal names positions 2 and 3, prints none of the entries, and says the entries hold no ASCII letter, digit or underscore');
+}
+
 function execFileSyncCapture(code) {
   const { spawnSync } = require('node:child_process');
   return spawnSync(process.execPath, ['-e', code], { cwd: REPO_ROOT, encoding: 'utf8' });

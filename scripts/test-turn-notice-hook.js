@@ -27,6 +27,10 @@
 //      writing after the deadline, ends the call with exit 0, no output and no state
 //      change within three seconds; a payload that ends in time is handled in full,
 //      a 2 MB one included, and the process does not linger after a normal call
+//  13. (T-1032) the log append never blocks and never writes to a non-regular file:
+//      a named pipe at the log path with no reader costs no wait and loses no notice,
+//      one with a reader attached receives zero bytes, and a regular file gets the
+//      line in exactly the documented format
 //
 // Plain node, no npm deps.
 
@@ -94,8 +98,9 @@ function listTree(dir) {
 function run(root, payload, opts = {}) {
   const input = typeof payload === 'string' ? payload : JSON.stringify(payload);
   const args = opts.noRootArg ? [HOOK] : [HOOK, root];
-  const r = spawnSync('node', args, { input, encoding: 'utf8', cwd: opts.cwd || root });
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+  const t0 = Date.now();
+  const r = spawnSync('node', args, { input, encoding: 'utf8', cwd: opts.cwd || root, timeout: opts.timeout });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, signal: r.signal, error: r.error, elapsed: Date.now() - t0 };
 }
 
 function ev(name, agentId, agentType, scratch, extra) {
@@ -471,6 +476,125 @@ test('log: .mavp that is a regular file, or owned by someone else, is refused an
     hook.appendLog(root2, 'qa', 'l4', 59, 70, new Date());
     assert.strictEqual(fs.readdirSync(path.join(root2, '.mavp')).length, 1, 'control: the same call writes when the owner matches');
   }
+});
+
+// ---- T-1032: the log append never blocks and writes only to a regular file ----
+
+const CHILD_TIMEOUT_MS = 5000;
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function waitFor(cond, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (cond()) return true; sleepMs(20); }
+  return cond();
+}
+
+// A project whose log path is a named pipe. Returns null where a pipe cannot be made.
+function makeProjectWithLogPipe() {
+  const root = makeProject();
+  fs.mkdirSync(path.join(root, '.mavp'), { mode: 0o700 });
+  let made;
+  try { made = spawnSync('mkfifo', [logPath(root)]).status === 0; } catch (e) { made = false; }
+  if (!made || !fs.lstatSync(logPath(root)).isFIFO()) return null;
+  return root;
+}
+
+// A reader process that holds the pipe open for reading (non-blocking, so it counts
+// as a reader at once) and counts every byte that arrives. It runs beside the test
+// because the hook runs under spawnSync, which blocks this process. It ends when
+// the stop file appears (or on its own after 20 s) and then writes its byte count.
+function startPipeReader(fifo, dir) {
+  const files = { ready: path.join(dir, 'ready'), stop: path.join(dir, 'stop'), result: path.join(dir, 'result') };
+  const script = `
+    const fs = require('node:fs');
+    const [fifo, ready, stop, result] = process.argv.slice(1);
+    const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    const fd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    fs.writeFileSync(ready, '1');
+    let total = 0;
+    const buf = Buffer.alloc(4096);
+    const drain = () => { for (;;) { try { const n = fs.readSync(fd, buf, 0, buf.length, null); if (n === 0) return; total += n; } catch (e) { return; } } };
+    const end = Date.now() + 20000;
+    while (!fs.existsSync(stop) && Date.now() < end) { drain(); sleep(20); }
+    drain();
+    fs.writeFileSync(result, String(total));
+  `;
+  const child = require('node:child_process').spawn('node', ['-e', script, fifo, files.ready, files.stop, files.result], { stdio: 'ignore' });
+  child.unref();
+  assert.ok(waitFor(() => fs.existsSync(files.ready), 5000), 'the pipe reader started');
+  return {
+    // Stop the reader, return the number of bytes it received. The recorded handle is
+    // the only thing ever signalled, and only when the reader failed to end on its own.
+    finish() {
+      fs.writeFileSync(files.stop, '1');
+      const ended = waitFor(() => fs.existsSync(files.result), 5000);
+      if (!ended) child.kill();
+      assert.ok(ended, 'the pipe reader reported its byte count');
+      return Number(fs.readFileSync(files.result, 'utf8'));
+    },
+  };
+}
+
+test('log: a named pipe with no reader costs no wait - exit 0 at once, the notice printed', () => {
+  const root = makeProjectWithLogPipe();
+  if (!root) { console.log('  (mkfifo unavailable: skipped)'); return; }
+  const scratch = tmp('mavp-tn-scr-');
+  seedBeforeFirstNotice(root, scratch, 'p1');
+  const r = run(root, ev('PostToolBatch', 'p1', 'qa', scratch), { timeout: CHILD_TIMEOUT_MS });
+  assert.ok(!r.error, `the hook did not return within the ${CHILD_TIMEOUT_MS} ms child timeout (${r.error && r.error.code}, signal ${r.signal}): the log open is blocking on the pipe`);
+  assert.strictEqual(r.status, 0, `exit code (signal ${r.signal})`);
+  assert.ok(r.elapsed < 2000, `the call took ${r.elapsed} ms, expected under 2000`);
+  assert.deepStrictEqual(JSON.parse(r.stdout), {
+    hookSpecificOutput: { hookEventName: 'PostToolBatch', additionalContext: noticeText(59, 70, 11) },
+  });
+  assert.ok(fs.lstatSync(logPath(root)).isFIFO(), 'the pipe is left as it was');
+  assert.strictEqual(readState(scratch, 'p1').count, 59, 'the count advanced');
+});
+
+test('log: a named pipe with a reader attached - exit 0, the notice printed, zero bytes reach the reader', () => {
+  const root = makeProjectWithLogPipe();
+  if (!root) { console.log('  (mkfifo unavailable: skipped)'); return; }
+  const scratch = tmp('mavp-tn-scr-');
+  const ctl = tmp('mavp-tn-reader-');
+  seedBeforeFirstNotice(root, scratch, 'p2');
+  const reader = startPipeReader(logPath(root), ctl);
+  let r;
+  let received;
+  try {
+    r = run(root, ev('PostToolBatch', 'p2', 'qa', scratch), { timeout: CHILD_TIMEOUT_MS });
+  } finally {
+    received = reader.finish();
+  }
+  assert.ok(!r.error, `the hook did not return within the child timeout (${r.error && r.error.code})`);
+  assert.strictEqual(r.status, 0, `exit code (signal ${r.signal})`);
+  assert.strictEqual(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, noticeText(59, 70, 11), 'notice printed');
+  assert.strictEqual(received, 0, `the reader received ${received} byte(s) from the hook, expected none`);
+  assert.ok(fs.lstatSync(logPath(root)).isFIFO(), 'the pipe is left as it was');
+});
+
+test('log: a regular file gets exactly one line in the documented format, created or appended to', () => {
+  // Written from the contract: ISO time, agent_type, agent_id, turn, cap, one space
+  // apart, key=value, newline-terminated (docs/core/BOOTSTRAP_GUIDE.md - "How it works").
+  const at = new Date('2026-01-02T03:04:05.678Z');
+  const expected = '2026-01-02T03:04:05.678Z agent_type=qa agent_id=r1 turn=59 cap=70\n';
+  const created = makeProject();
+  hook.appendLog(created, 'qa', 'r1', 59, 70, at);
+  assert.strictEqual(fs.readFileSync(logPath(created), 'utf8'), expected, 'a created log');
+  assert.ok(fs.lstatSync(logPath(created)).isFile());
+  assert.strictEqual(fs.statSync(logPath(created)).mode & 0o777, 0o600, 'a created log has mode 0600');
+  const appended = makeProject();
+  fs.mkdirSync(path.join(appended, '.mavp'));
+  fs.writeFileSync(logPath(appended), 'earlier line\n');
+  hook.appendLog(appended, 'qa', 'r1', 59, 70, at);
+  assert.strictEqual(fs.readFileSync(logPath(appended), 'utf8'), 'earlier line\n' + expected, 'an appended log');
+  // and through the real process
+  const root = makeProject();
+  const scratch = tmp('mavp-tn-scr-');
+  seedBeforeFirstNotice(root, scratch, 'r2');
+  const r = run(root, ev('PostToolBatch', 'r2', 'qa', scratch), { timeout: CHILD_TIMEOUT_MS });
+  assert.strictEqual(r.status, 0);
+  const lines = fs.readFileSync(logPath(root), 'utf8').split('\n');
+  assert.strictEqual(lines.length, 2, 'one line, newline-terminated');
+  assert.ok(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z agent_type=qa agent_id=r2 turn=59 cap=70$/.test(lines[0]) && lines[1] === '', lines[0]);
 });
 
 // ---- T-1014: stdin deadline ----

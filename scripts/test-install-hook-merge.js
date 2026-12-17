@@ -793,7 +793,163 @@ try {
   );
   console.log('Assertion 11 passed: operator-authored hook mentioning --validate in a different shape survives byte-identical');
 
-  console.log('\nAll T-404/T-430/T-435/T-488 hook-merge assertions passed.');
+  // ============================================================
+  // T-1033: an unexpected settings shape is left as written, the merge that needed
+  // it is skipped with one line naming the key, and independent merges still run.
+  // ============================================================
+  const SHAPE_BASE = { effortLevel: 'high', alwaysThinkingEnabled: true, fallbackModel: ['opus'] };
+  const shapeFixture = (prefix, local, shared) => {
+    const dir = makeScratchDir(prefix);
+    cleanupDirs.push(dir);
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+    if (local) fs.writeFileSync(path.join(dir, '.claude', 'settings.local.json'), JSON.stringify(Object.assign({}, SHAPE_BASE, local), null, 2) + '\n', 'utf8');
+    if (shared) fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), JSON.stringify(shared, null, 2) + '\n', 'utf8');
+    return dir;
+  };
+  const rawLocal = (dir) => fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8');
+  const rawShared = (dir) => fs.readFileSync(path.join(dir, '.claude', 'settings.json'), 'utf8');
+  const linesAbout = (out, needle) => out.split('\n').filter(l => l.includes(needle));
+  const hasManaged = (list) => Array.isArray(list) && list.some(e => e && Array.isArray(e.hooks) && e.hooks.some(h => h && typeof h.command === 'string' && isManagedPostToolUseCommand(h.command)));
+  const hasLifecycle = (list) => Array.isArray(list) && list.some(e => e && Array.isArray(e.hooks) && e.hooks.some(h => h && typeof h.command === 'string' && h.command.includes('mavp-operator --agent')));
+
+  // (1) hooks that is not an object: the file is byte-identical, one line names hooks.
+  for (const [label, odd] of [['an array', [{ keep: 'me' }]], ['a string', 'oops'], ['null', null]]) {
+    const dir = shapeFixture('mavp-shape-hooks-', { hooks: odd });
+    const before = rawLocal(dir);
+    const out = runUpdate(dir);
+    assert.strictEqual(rawLocal(dir), before, `FAIL: hooks as ${label}: settings.local.json is not byte-identical`);
+    const said = linesAbout(out, '(hooks is not a JSON object');
+    assert.strictEqual(said.length, 1, `FAIL: hooks as ${label}: expected exactly one line naming hooks\n${out}`);
+    assert.ok(said[0].includes('hooks merge skipped'), `FAIL: hooks as ${label}: the line must say the hooks merge was skipped\n${said[0]}`);
+  }
+  console.log('T-1033 (1) passed: hooks as an array, a string or null leaves the file byte-identical with one naming line');
+
+  // (2) an event value of the wrong type is deep-equal afterwards, one line names it, the rest is still merged.
+  const EVENT_SHAPES = [
+    ['PostToolUse', { matcher: 'Edit|Write', hooks: [] }],
+    ['SessionStart', { hooks: [] }],
+    ['PostCompact', { hooks: [] }],
+    ['PostToolUse', 'oops'],
+    ['SessionStart', null],
+  ];
+  for (const [eventName, odd] of EVENT_SHAPES) {
+    const dir = shapeFixture('mavp-shape-event-', { hooks: { Custom: [{ keep: 'me' }], [eventName]: JSON.parse(JSON.stringify(odd)) } });
+    const out = runUpdate(dir);
+    const after = readSettings(dir);
+    const where = `hooks.${eventName} as ${JSON.stringify(odd)}`;
+    assert.deepStrictEqual(after.hooks[eventName], odd, `FAIL: ${where} was changed`);
+    const said = linesAbout(out, `(hooks.${eventName} is not an array`);
+    assert.strictEqual(said.length, 1, `FAIL: ${where}: expected exactly one line naming the key\n${out}`);
+    assert.deepStrictEqual(after.hooks.Custom, [{ keep: 'me' }], `FAIL: ${where}: another hook key changed`);
+    if (eventName !== 'PostToolUse') assert.ok(hasManaged(after.hooks.PostToolUse), `FAIL: ${where}: the managed PostToolUse entry was not added`);
+    if (eventName !== 'SessionStart') assert.ok(hasLifecycle(after.hooks.SessionStart), `FAIL: ${where}: SessionStart lifecycle hook was not added`);
+    if (eventName !== 'PostCompact') assert.ok(hasLifecycle(after.hooks.PostCompact), `FAIL: ${where}: PostCompact lifecycle hook was not added`);
+  }
+  // SessionStart with --transcript-archive: no transcript entry, no ignore line for a dir nothing writes, still one line.
+  {
+    const dir = shapeFixture('mavp-shape-ts-', { hooks: { SessionStart: { hooks: [] } } });
+    const out = runUpdate(dir, ['--transcript-archive']);
+    assert.deepStrictEqual(readSettings(dir).hooks.SessionStart, { hooks: [] }, 'FAIL: SessionStart changed with --transcript-archive');
+    assert.strictEqual(linesAbout(out, '(hooks.SessionStart is not an array').length, 1, `FAIL: SessionStart named more or less than once with --transcript-archive\n${out}`);
+    const gi = fs.existsSync(path.join(dir, '.gitignore')) ? fs.readFileSync(path.join(dir, '.gitignore'), 'utf8') : '';
+    assert.ok(!gi.split('\n').includes('.mavp/transcripts/'), 'FAIL: a transcripts ignore line was added though no hook was');
+  }
+  console.log('T-1033 (2) passed: a non-array event value is left deep-equal, named once, and the other managed entries are still added');
+
+  // (4) the permissions backfill beside the defaultMode seeding.
+  for (const [label, odd] of [['a string', 'oops'], ['an array', ['x']], ['null', null], ['false', false], ['a number', 0]]) {
+    const dir = shapeFixture('mavp-shape-perm-', { hooks: {} }, { permissions: odd, keep: 'me', worktree: { baseRef: 'fresh' } });
+    const before = rawShared(dir);
+    const out = runUpdate(dir);
+    assert.strictEqual(rawShared(dir), before, `FAIL: permissions as ${label}: settings.json is not byte-identical`);
+    assert.strictEqual(linesAbout(out, 'permissions.defaultMode backfill skipped').length, 1, `FAIL: permissions as ${label}: expected exactly one naming line from the defaultMode backfill\n${out}`);
+  }
+  {
+    // the usual shapes still seed: absent permissions and an object without defaultMode
+    const absent = shapeFixture('mavp-shape-perm-ok-', { hooks: {} }, { keep: 'me' });
+    runUpdate(absent);
+    assert.strictEqual(JSON.parse(rawShared(absent)).permissions.defaultMode, 'bypassPermissions', 'FAIL: absent permissions no longer seeded');
+    const obj = shapeFixture('mavp-shape-perm-ok2-', { hooks: {} }, { permissions: { allow: ['Read'] } });
+    runUpdate(obj);
+    const seeded = JSON.parse(rawShared(obj)).permissions;
+    assert.strictEqual(seeded.defaultMode, 'bypassPermissions', 'FAIL: permissions object without defaultMode no longer seeded');
+    assert.deepStrictEqual(seeded.allow, ['Read'], 'FAIL: permissions.allow changed');
+  }
+  console.log('T-1033 (4) passed: a non-object permissions value is left byte-identical with one naming line; usual shapes still seed');
+
+  // ============================================================
+  // T-1033 follow-up (security review): no silent gaps.
+  // ============================================================
+  const runInstallRaw = (dir, args) => execFileSync('node', [INSTALL_SCRIPT, ...args, dir, '--stale-source-ok'].filter(a => a !== undefined), { encoding: 'utf8' });
+  const gitignoreOf = (dir) => (fs.existsSync(path.join(dir, '.gitignore')) ? fs.readFileSync(path.join(dir, '.gitignore'), 'utf8') : '').split('\n');
+
+  // (5) the real run says the deny entries were not added, and why; no line when opted out.
+  const DENY_NOT_ADDED = 'permissions.deny entries were not added';
+  const rawSharedText = (dir) => fs.readFileSync(path.join(dir, '.claude', 'settings.json'), 'utf8');
+  for (const [label, shared, key] of [
+    ['permissions is a string', { permissions: 'oops', worktree: { baseRef: 'fresh' } }, '(permissions is not a JSON object'],
+    ['permissions is null', { permissions: null, worktree: { baseRef: 'fresh' } }, '(permissions is not a JSON object'],
+    ['permissions.deny is an object', { permissions: { defaultMode: 'plan', deny: { a: 1 } }, worktree: { baseRef: 'fresh' } }, '(permissions.deny is not an array'],
+    ['permissions.deny is a string', { permissions: { defaultMode: 'plan', deny: 'oops' }, worktree: { baseRef: 'fresh' } }, '(permissions.deny is not an array'],
+    ['top level is an array', [{ permissions: {} }], '(file is not a valid JSON object'],
+  ]) {
+    const dir = shapeFixture('mavp-shape-deny-', { hooks: {} }, shared);
+    const before = rawSharedText(dir);
+    const out = runUpdate(dir);
+    assert.strictEqual(rawSharedText(dir), before, `FAIL: ${label}: settings.json is not byte-identical`);
+    const said = linesAbout(out, DENY_NOT_ADDED);
+    assert.strictEqual(said.length, 1, `FAIL: ${label}: expected exactly one line saying the deny entries were not added\n${out}`);
+    assert.ok(said[0].includes(key), `FAIL: ${label}: the line must name ${key}\n${said[0]}`);
+  }
+  {
+    // opted out: the record is in PROCESS_STATE.json, or --no-deny-rules is given: no such line
+    const dir = shapeFixture('mavp-shape-deny-optout-', { hooks: {} }, { permissions: 'oops' });
+    fs.writeFileSync(path.join(dir, 'PROCESS_STATE.json'), JSON.stringify({ wave: 1, installer_optouts: ['pkill-killall-deny'] }, null, 2) + '\n', 'utf8');
+    const recorded = runUpdate(dir);
+    assert.strictEqual(linesAbout(recorded, DENY_NOT_ADDED).length, 0, `FAIL: a line about added deny entries printed for an opted-out project\n${recorded}`);
+    const flagged = runUpdate(shapeFixture('mavp-shape-deny-flag-', { hooks: {} }, { permissions: 'oops' }), ['--no-deny-rules']);
+    assert.strictEqual(linesAbout(flagged, DENY_NOT_ADDED).length, 0, `FAIL: a line about added deny entries printed with --no-deny-rules\n${flagged}`);
+  }
+  console.log('T-1033 (5) passed: --update says the deny entries were not added for permissions, permissions.deny and a top-level array; silent when opted out');
+
+  // (6) the two gitignore lines are ensured on every return path of the hooks merge.
+  for (const [label, makeLocal, extra] of [
+    ['hooks is a string', () => JSON.stringify({ ...SHAPE_BASE, hooks: 'oops' }, null, 2) + '\n', []],
+    ['hooks is a string with --turn-notice', () => JSON.stringify({ ...SHAPE_BASE, hooks: 'oops' }, null, 2) + '\n', ['--turn-notice']],
+    ['malformed JSON', () => '{ "hooks": ', []],
+    ['top level is an array', () => '[1, 2]\n', []],
+  ]) {
+    for (const mode of ['--update', '--hooks-only']) {
+      const dir = makeScratchDir('mavp-shape-gi-');
+      cleanupDirs.push(dir);
+      fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.claude', 'settings.local.json'), makeLocal(), 'utf8');
+      const before = rawLocal(dir);
+      const out = mode === '--update' ? runUpdate(dir, extra) : runInstallRaw(dir, ['--hooks-only', ...extra]);
+      const where = `${label} (${mode})`;
+      assert.strictEqual(rawLocal(dir), before, `FAIL: ${where}: settings.local.json changed`);
+      const gi = gitignoreOf(dir);
+      assert.ok(gi.includes('.mavp-hook-ts'), `FAIL: ${where}: .mavp-hook-ts not in .gitignore\n${out}`);
+      assert.ok(gi.includes('HANDOFF.md'), `FAIL: ${where}: HANDOFF.md not in .gitignore\n${out}`);
+    }
+  }
+  console.log('T-1033 (6) passed: the debounce and HANDOFF.md gitignore lines are ensured on --update and --hooks-only for every early return');
+
+  // (7) a top-level array settings.local.json is left byte-identical, with no success line.
+  {
+    const dir = makeScratchDir('mavp-shape-toparr-');
+    cleanupDirs.push(dir);
+    fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.claude', 'settings.local.json'), '[ 1,   2 ]', 'utf8');
+    const out = runUpdate(dir);
+    assert.strictEqual(rawLocal(dir), '[ 1,   2 ]', 'FAIL: a top-level array settings.local.json was rewritten');
+    assert.strictEqual(linesAbout(out, 'backfilled').filter(l => l.includes('settings.local.json')).length, 0, `FAIL: a backfill success line was printed for a top-level array\n${out}`);
+    assert.strictEqual(linesAbout(out, 'fallbackModel').length, 0, `FAIL: a fallbackModel line was printed for a top-level array\n${out}`);
+  }
+  console.log('T-1033 (7) passed: a top-level array settings.local.json stays byte-identical with no backfill line');
+
+  console.log('\nAll T-404/T-430/T-435/T-488/T-1033 hook-merge assertions passed.');
 } finally {
   for (const dir of cleanupDirs) {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -2389,3 +2389,121 @@ console.log('\nAll T-1012 (promoter residual argument and echo) assertions passe
 }
 
 console.log('\nAll T-1012 follow-up (promoter) assertions passed.');
+
+// ---------------------------------------------------------------------------
+// Test 32 (T-1039) — every refusal that reads CHANGELOG.md at the edge tip
+// names the route through a new working build. A retry re-reads the same edge
+// tip, so the text must say the fix reaches edge first: fix the file in the
+// source repository, commit, publish a new working build to edge with
+// mavp-publish-build.js, wait for the mirror CI run on the new tip, then run
+// the promotion again. Five conditions, fixture mirrors only (temp dirs).
+// ---------------------------------------------------------------------------
+{
+  // The route's parts, written from the T-1039 contract, not copied from the
+  // script's constant.
+  const ROUTE_PARTS = [
+    'source repository',
+    'commit',
+    'publish a new working build to edge with mavp-publish-build.js',
+    'mirror CI run',
+    'new edge tip',
+    'run this promotion again',
+  ];
+
+  // changelog: raw CHANGELOG.md text at the edge tip; tagBase: whether the
+  // mirror already carries a stable tag v0.38.2 (decides whether a previous
+  // stable version exists for the "newer section" search).
+  function buildEdgeFixture(changelog, tagBase) {
+    const bareDir = initBareMirror();
+    const cloneDir = initWorkingClone();
+    writeFile(path.join(cloneDir, 'README.md'), 'fixture\n');
+    writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.38.2'));
+    writeFile(
+      path.join(cloneDir, 'CHANGELOG.md'),
+      changelogContent([{ version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base\n' }])
+    );
+    commitAll(cloneDir, 'fixture: base at 0.38.2');
+    git(cloneDir, ['remote', 'add', 'origin', bareDir]);
+    git(cloneDir, ['push', '-q', 'origin', 'HEAD:main']);
+    if (tagBase) {
+      git(cloneDir, ['tag', 'v0.38.2']);
+      git(cloneDir, ['push', '-q', 'origin', 'v0.38.2']);
+    }
+    git(cloneDir, ['checkout', '-q', '-b', 'edge']);
+    writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.39.0'));
+    writeFile(path.join(cloneDir, 'CHANGELOG.md'), changelog);
+    commitAll(cloneDir, 'fixture: edge tip with the CHANGELOG under test');
+    git(cloneDir, ['push', '-q', '-u', 'origin', 'edge']);
+    git(cloneDir, ['checkout', '-q', 'main']);
+    return { bareDir, cloneDir };
+  }
+
+  const cases = [
+    {
+      name: 'unterminated fence',
+      marker: /unterminated fenced code block/,
+      tagBase: true,
+      changelog:
+        '# Changelog\n\n## [Unreleased]\n\n## [0.39.0] — 2026-07-25\n\n### Added\n\nExample usage:\n```sh\necho hello\n\n' +
+        '## [0.40.0] — 2026-08-01\n\n### Added\n\n- future work\n\n## [0.38.2] — 2026-07-20\n\n### Added\n\n- base\n',
+    },
+    {
+      name: 'malformed heading',
+      marker: /heading-shaped line/,
+      tagBase: true,
+      changelog:
+        '# Changelog\n\n## [Unreleased]\n\n## [0.39.0] — 2026-07-25\n\n### Added\n\n- new stuff\n\n' +
+        '### [0.38.2] — 2026-07-20\n\n### Added\n\n- base\n',
+    },
+    {
+      name: 'non-blank Unreleased section',
+      marker: /non-blank content/,
+      tagBase: true,
+      changelog:
+        '# Changelog\n\n## [Unreleased]\n\n### Added\n\n- parked wave\n\n## [0.39.0] — 2026-07-25\n\n### Added\n\n- this release\n\n' +
+        '## [0.38.2] — 2026-07-20\n\n### Added\n\n- base\n',
+    },
+    {
+      name: 'no newer section (previous stable tag exists)',
+      marker: /nothing to release/,
+      tagBase: true,
+      changelog: changelogContent([{ version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base\n' }]),
+    },
+    {
+      name: 'no section at all (no previous stable tag)',
+      marker: /nothing to release/,
+      tagBase: false,
+      changelog: '# Changelog\n\n## [Unreleased]\n\n',
+    },
+    {
+      name: 'missing section for the tagged version',
+      marker: /has no '## \[0\.39\.0\]' section/,
+      tagBase: false,
+      changelog: changelogContent([{ version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base\n' }]),
+    },
+  ];
+
+  for (const c of cases) {
+    const { bareDir, cloneDir } = buildEdgeFixture(c.changelog, c.tagBase);
+    const refsBefore = git(bareDir, ['for-each-ref', '--format=%(refname) %(objectname)']);
+    const bodyPath = path.join(mkTempDir('mavp-release-body32-'), 'release-body.md');
+    const result = spawnSync('node', [RELEASE_SCRIPT, bareDir, cloneDir, '--body-out', bodyPath], { encoding: 'utf8' });
+
+    assert.strictEqual(result.status, 1, `Test 32 FAIL (${c.name}): expected exit 1, got ${result.status}. stderr: ${result.stderr}`);
+    assert.ok(c.marker.test(result.stderr), `Test 32 FAIL (${c.name}): expected the case's own refusal, got: ${result.stderr}`);
+    for (const part of ROUTE_PARTS) {
+      assert.ok(result.stderr.includes(part), `Test 32 FAIL (${c.name}): stderr must hold "${part}", got: ${result.stderr}`);
+    }
+    assert.ok(result.stderr.includes('mavp-publish-build.js'), `Test 32 FAIL (${c.name}): stderr must name mavp-publish-build.js`);
+    assert.ok(!/and retry/.test(result.stderr), `Test 32 FAIL (${c.name}): no bare "and retry" ending, got: ${result.stderr}`);
+    assert.strictEqual(
+      git(bareDir, ['for-each-ref', '--format=%(refname) %(objectname)']),
+      refsBefore,
+      `Test 32 FAIL (${c.name}): the mirror's main, tags and edge must not move`
+    );
+    assert.strictEqual(fs.existsSync(bodyPath), false, `Test 32 FAIL (${c.name}): no release-body file on a refused run`);
+    console.log(`Test 32 [${c.name}] stderr: ${result.stderr.split('\n').find((l) => /^ABORT: (?!no push)/.test(l))}`);
+  }
+
+  console.log('Test 32 passed (T-1039): the five edge-tip CHANGELOG refusals (six fixtures) each name the route through a new working build and move nothing on the mirror');
+}

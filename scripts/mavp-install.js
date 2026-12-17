@@ -936,6 +936,28 @@ function turnNoticeNotAddedLine(key, reason, outcome) {
 }
 
 /**
+ * Leave-and-report policy for an unexpected settings shape (T-1033), shared by every
+ * installer merge that reads a value out of a parsed settings file. Returns the
+ * container at parent[key] when it can be merged into: an absent key is created
+ * (kind 'array' or 'object'), a value of the right type is returned as it is. A value
+ * of any other type is NEVER replaced: null is returned and the caller skips the merge
+ * that needed it and reports once with settingsShapeSkippedLine().
+ */
+function containerOrNull(parent, key, kind) {
+  const value = parent[key];
+  if (value === undefined) {
+    parent[key] = kind === 'array' ? [] : {};
+    return parent[key];
+  }
+  return (kind === 'array' ? Array.isArray(value) : isPlainObject(value)) ? value : null;
+}
+
+/** The one line printed when a merge is skipped because a settings value has an unexpected type. */
+function settingsShapeSkippedLine(file, key, expected, skipped) {
+  return `  ${YELLOW}skipped${RESET}  ${file} ${DIM}(${key} is not ${expected}: ${skipped}, value left unchanged)${RESET}`;
+}
+
+/**
  * --check preview of the turn-notice entries: reads settings.local.json, writes
  * nothing, prints what --update / --hooks-only would do.
  */
@@ -1143,11 +1165,13 @@ function mergeManagedHooks(targetDir, opts = {}) {
       settingsLocal = JSON.parse(raw);
     } catch (e) {
       console.log(`  ${RED}${BOLD}WARNING:${RESET} ${RED}.claude/settings.local.json is malformed JSON — hooks merge skipped (${e.message})${RESET}`);
+      ensureHookGitignoreEntries(targetDir);
       return 0;
     }
   }
   if (!settingsLocal || typeof settingsLocal !== 'object' || Array.isArray(settingsLocal)) {
     console.log(`  ${RED}${BOLD}WARNING:${RESET} ${RED}.claude/settings.local.json is not a JSON object — hooks merge skipped${RESET}`);
+    ensureHookGitignoreEntries(targetDir);
     return 0;
   }
 
@@ -1157,68 +1181,85 @@ function mergeManagedHooks(targetDir, opts = {}) {
   // an empty object); one line says so and nothing is written.
   if (opts.turnNotice && settingsLocal.hooks !== undefined && !isPlainObject(settingsLocal.hooks)) {
     console.log(turnNoticeNotAddedLine('hooks', 'is not a JSON object', 'file left unchanged, hooks merge skipped'));
+    ensureHookGitignoreEntries(targetDir);
     return 0;
   }
-  if (!settingsLocal.hooks || typeof settingsLocal.hooks !== 'object' || Array.isArray(settingsLocal.hooks)) {
-    settingsLocal.hooks = {};
+  // T-1033: without --turn-notice the same shape gets the same leave-and-report policy.
+  if (containerOrNull(settingsLocal, 'hooks', 'object') === null) {
+    console.log(settingsShapeSkippedLine('.claude/settings.local.json', 'hooks', 'a JSON object', 'hooks merge skipped'));
+    ensureHookGitignoreEntries(targetDir);
+    return 0;
   }
+  // T-1033: an event value of the wrong type is left as written and its merges skipped;
+  // each key is named once even though SessionStart feeds two merges.
+  const reportedShapes = new Set();
+  const eventListOrNull = (eventName, skipped) => {
+    const list = containerOrNull(settingsLocal.hooks, eventName, 'array');
+    if (list === null && !reportedShapes.has(eventName)) {
+      reportedShapes.add(eventName);
+      console.log(settingsShapeSkippedLine('.claude/settings.local.json', `hooks.${eventName}`, 'an array', skipped));
+    }
+    return list;
+  };
 
   // --- PostToolUse: replace the managed entry's command, or append if absent.
   // T-488: also COLLAPSE any additional managed-identity matches (e.g. the
   // pre-T-304 seeded `--validate` hook coexisting alongside the current
   // sentinel-managed entry) into the single surviving managed entry, rather
   // than refreshing every match's command in place and leaving duplicates. ---
-  if (!Array.isArray(settingsLocal.hooks.PostToolUse)) settingsLocal.hooks.PostToolUse = [];
-  const newCommand = composePostToolUseHookCommand(targetDir);
-  let foundManaged = false;
-  const nextPostToolUse = [];
-  for (const entry of settingsLocal.hooks.PostToolUse) {
-    if (!entry || !Array.isArray(entry.hooks)) {
-      nextPostToolUse.push(entry);
-      continue;
-    }
-    const nextHooks = [];
-    for (const h of entry.hooks) {
-      if (h && isManagedPostToolUseCommand(h.command)) {
-        if (!foundManaged) {
-          foundManaged = true;
-          if (h.command !== newCommand) {
-            h.command = newCommand;
-            changeCount++;
-            console.log(`  ${YELLOW}updated${RESET}  .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook command refreshed)${RESET}`);
-          }
-          nextHooks.push(h);
-        } else {
-          // A second (or later) managed-identity match — collapse it into the
-          // one already kept above instead of leaving a duplicate entry that
-          // would fire the validator twice per edit.
-          changeCount++;
-          console.log(`  ${YELLOW}removed${RESET}  .claude/settings.local.json ${DIM}(duplicate managed PostToolUse hook collapsed into the single managed entry)${RESET}`);
-        }
-      } else {
-        nextHooks.push(h);
+  if (eventListOrNull('PostToolUse', 'managed validator hook merge skipped') !== null) {
+    const newCommand = composePostToolUseHookCommand(targetDir);
+    let foundManaged = false;
+    const nextPostToolUse = [];
+    for (const entry of settingsLocal.hooks.PostToolUse) {
+      if (!entry || !Array.isArray(entry.hooks)) {
+        nextPostToolUse.push(entry);
+        continue;
       }
+      const nextHooks = [];
+      for (const h of entry.hooks) {
+        if (h && isManagedPostToolUseCommand(h.command)) {
+          if (!foundManaged) {
+            foundManaged = true;
+            if (h.command !== newCommand) {
+              h.command = newCommand;
+              changeCount++;
+              console.log(`  ${YELLOW}updated${RESET}  .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook command refreshed)${RESET}`);
+            }
+            nextHooks.push(h);
+          } else {
+            // A second (or later) managed-identity match — collapse it into the
+            // one already kept above instead of leaving a duplicate entry that
+            // would fire the validator twice per edit.
+            changeCount++;
+            console.log(`  ${YELLOW}removed${RESET}  .claude/settings.local.json ${DIM}(duplicate managed PostToolUse hook collapsed into the single managed entry)${RESET}`);
+          }
+        } else {
+          nextHooks.push(h);
+        }
+      }
+      if (nextHooks.length > 0) {
+        entry.hooks = nextHooks;
+        nextPostToolUse.push(entry);
+      }
+      // else: every hook in this entry was a duplicate managed match that got
+      // collapsed away above — drop the now-empty entry entirely.
     }
-    if (nextHooks.length > 0) {
-      entry.hooks = nextHooks;
-      nextPostToolUse.push(entry);
+    settingsLocal.hooks.PostToolUse = nextPostToolUse;
+    if (!foundManaged) {
+      settingsLocal.hooks.PostToolUse.push({
+        matcher: 'Edit|Write',
+        hooks: [{ type: 'command', command: newCommand }],
+      });
+      changeCount++;
+      console.log(`  ${GREEN}new${RESET}     .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook appended)${RESET}`);
     }
-    // else: every hook in this entry was a duplicate managed match that got
-    // collapsed away above — drop the now-empty entry entirely.
-  }
-  settingsLocal.hooks.PostToolUse = nextPostToolUse;
-  if (!foundManaged) {
-    settingsLocal.hooks.PostToolUse.push({
-      matcher: 'Edit|Write',
-      hooks: [{ type: 'command', command: newCommand }],
-    });
-    changeCount++;
-    console.log(`  ${GREEN}new${RESET}     .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook appended)${RESET}`);
   }
 
   // --- SessionStart / PostCompact: add only if absent ---
   const ensureLifecycleHook = (hookName, command) => {
-    if (!Array.isArray(settingsLocal.hooks[hookName])) settingsLocal.hooks[hookName] = [];
+    const skipped = hookName === 'SessionStart' ? 'lifecycle and transcript-archive hook merges skipped' : 'lifecycle hook merge skipped';
+    if (eventListOrNull(hookName, skipped) === null) return;
     const present = settingsLocal.hooks[hookName].some(
       entry => entry && Array.isArray(entry.hooks) &&
         entry.hooks.some(h => h && typeof h.command === 'string' && h.command.includes(LIFECYCLE_HOOK_IDENTITY_TOKEN))
@@ -1239,10 +1280,11 @@ function mergeManagedHooks(targetDir, opts = {}) {
   // command is refreshed on every call regardless of the flag (an
   // already-opted-in project is never silently opted back out by a plain
   // `--update`).
-  if (!Array.isArray(settingsLocal.hooks.SessionStart)) settingsLocal.hooks.SessionStart = [];
+  // T-1033: a SessionStart value of the wrong type was already reported (once) by the lifecycle merge above.
+  const sessionStartList = eventListOrNull('SessionStart', 'lifecycle and transcript-archive hook merges skipped');
   const newTranscriptArchiveCommand = buildTranscriptArchiveHookCommand(targetDir);
   let foundTranscriptArchive = false;
-  for (const entry of settingsLocal.hooks.SessionStart) {
+  for (const entry of sessionStartList || []) {
     if (!entry || !Array.isArray(entry.hooks)) continue;
     for (const h of entry.hooks) {
       if (h && isManagedTranscriptArchiveCommand(h.command)) {
@@ -1255,12 +1297,12 @@ function mergeManagedHooks(targetDir, opts = {}) {
       }
     }
   }
-  if (!foundTranscriptArchive && opts.transcriptArchive) {
+  if (sessionStartList !== null && !foundTranscriptArchive && opts.transcriptArchive) {
     settingsLocal.hooks.SessionStart.push({ hooks: [{ type: 'command', command: newTranscriptArchiveCommand }] });
     changeCount++;
     console.log(`  ${GREEN}new${RESET}     .claude/settings.local.json ${DIM}(hooks.SessionStart transcript-archive sweep hook appended — --transcript-archive)${RESET}`);
   }
-  if (foundTranscriptArchive || opts.transcriptArchive) {
+  if (sessionStartList !== null && (foundTranscriptArchive || opts.transcriptArchive)) {
     const transcriptGitignoreResult = ensureGitignoreEntry(targetDir, '.mavp/transcripts/');
     if (transcriptGitignoreResult !== 'exists') {
       console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(.mavp/transcripts/ archive dir ${transcriptGitignoreResult})${RESET}`);
@@ -1284,19 +1326,26 @@ function mergeManagedHooks(targetDir, opts = {}) {
     fs.writeFileSync(settingsLocalPath, JSON.stringify(settingsLocal, null, 2) + '\n', 'utf8');
   }
 
+  ensureHookGitignoreEntries(targetDir);
+
+  return changeCount;
+}
+
+/**
+ * The two gitignore lines every mergeManagedHooks() run ensures (--update, --hooks-only):
+ * the .mavp-hook-ts debounce file and, T-809, the single-use HANDOFF.md. Neither depends
+ * on the contents of settings.local.json, so every return path of mergeManagedHooks()
+ * runs this, the early returns for an unusable settings file included (T-1033).
+ */
+function ensureHookGitignoreEntries(targetDir) {
   const gitignoreResult = ensureHookDebounceGitignoreEntry(targetDir);
   if (gitignoreResult !== 'exists') {
     console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(.mavp-hook-ts debounce file ${gitignoreResult})${RESET}`);
   }
-
-  // T-809: HANDOFF.md is single-use and never committed — ensure it is gitignored on
-  // every path that runs mergeManagedHooks (--update, --hooks-only).
   const handoffGitignoreResult = ensureGitignoreEntry(targetDir, 'HANDOFF.md');
   if (handoffGitignoreResult !== 'exists') {
     console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(HANDOFF.md single-use handoff file ${handoffGitignoreResult})${RESET}`);
   }
-
-  return changeCount;
 }
 
 // --- VS Code worktree-exclusion settings (T-577) ---
@@ -1845,7 +1894,8 @@ const DENY_RULE_ENTRIES = Object.freeze([
  *   'added'    — entries were (or, with dryRun, would be) appended; added lists them
  *   'present'  — every entry already there, nothing to do
  *   'invalid'  — not valid JSON / not a JSON object: left alone
- *   'shape'    — permissions or permissions.deny has an unexpected type: left alone
+ *   'shape'    — permissions or permissions.deny has an unexpected type: left alone;
+ *                key names which one
  *   'unwritable' — the write failed: nothing was changed
  */
 function mergeSharedDenyRules(targetDir, opts) {
@@ -1866,12 +1916,12 @@ function mergeSharedDenyRules(targetDir, opts) {
   if (!('permissions' in settings)) {
     settings.permissions = {};
   } else if (settings.permissions === null || typeof settings.permissions !== 'object' || Array.isArray(settings.permissions)) {
-    return { state: 'shape', added: [] };
+    return { state: 'shape', key: 'permissions', added: [] };
   }
   if (!('deny' in settings.permissions)) {
     settings.permissions.deny = [];
   } else if (!Array.isArray(settings.permissions.deny)) {
-    return { state: 'shape', added: [] };
+    return { state: 'shape', key: 'permissions.deny', added: [] };
   }
   const deny = settings.permissions.deny;
   const added = entries.filter(entry => !deny.includes(entry));
@@ -2063,8 +2113,114 @@ function runDenyRulesStep(targetDir, opts) {
   } else if (result.state === 'added') {
     log(`  ${GREEN}updated${RESET}  .claude/settings.json ${DIM}(permissions.deny: added ${result.added.join(', ')}; ${DENY_REMEMBER_HINT})${RESET}`);
     changed++;
+  } else if (result.state === 'shape') {
+    // T-1033: the project is left without the pkill/killall guard; say so on the real run too.
+    log(`  ${YELLOW}skipped${RESET}  .claude/settings.json ${DIM}(${result.key} is not ${result.key === 'permissions' ? 'a JSON object' : 'an array'}: permissions.deny entries were not added, value left unchanged)${RESET}`);
+  } else if (result.state === 'invalid') {
+    log(`  ${YELLOW}skipped${RESET}  .claude/settings.json ${DIM}(file is not a valid JSON object: permissions.deny entries were not added, file left unchanged)${RESET}`);
   }
   return changed;
+}
+
+/**
+ * Worktree base setting seeded into the shared .claude/settings.json (T-1037).
+ *
+ * The harness starts a sub-agent worktree from the remote default branch unless
+ * worktree.baseRef says otherwise; the value "head" starts it from the local HEAD,
+ * so a developer spawned in a session with unpushed commits sees them. Only an
+ * ABSENT key is seeded. A present value of any kind ("fresh" included, which is how
+ * a project keeps the harness default) is the project's and is never changed, so
+ * there is no opt-out flag.
+ */
+const WORKTREE_BASE_REF_VALUE = 'head';
+
+/**
+ * Add worktree.baseRef = "head" to the shared settings file when the key is absent.
+ *
+ * Same leave-and-report posture as mergeSharedDenyRules(): the other settings keep
+ * their values and their order, the new key goes at the end of its container, nothing
+ * is written when the key is present (a second run changes no byte), and a file or
+ * value of an unexpected shape is left exactly as it is. A worktree value that is
+ * an object without baseRef (the empty object included) gains only baseRef.
+ *
+ * What a write does NOT preserve is the file's text: when the key is added the whole
+ * file is parsed and written again once in the standard format (two-space indent,
+ * trailing newline), so tabs, compact JSON and CRLF line endings are reformatted, a
+ * duplicate key collapses to its last value, and a number beyond JavaScript's range
+ * loses digits. A file with duplicate keys or such numbers should be checked after
+ * the update. A present value means no write at all, so none of this applies then.
+ *
+ * opts.dryRun: compute the result without writing (the --check preview).
+ * Returns { state } with state one of:
+ *   'added'      — the key was (or, with dryRun, would be) written
+ *   'present'    — worktree.baseRef already there, value untouched
+ *   'invalid'    — file is not valid JSON / not a JSON object: left alone
+ *   'shape'      — worktree is not a JSON object: left alone
+ *   'unwritable' — the write failed: nothing was changed
+ */
+function seedWorktreeBaseRef(targetDir, opts) {
+  const dryRun = !!(opts && opts.dryRun);
+  const settingsPath = path.join(targetDir, '.claude', 'settings.json');
+  let settings = {};
+  try {
+    if (fs.existsSync(settingsPath)) settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  } catch {
+    return { state: 'invalid' };
+  }
+  if (!isPlainObject(settings)) return { state: 'invalid' };
+  const worktree = containerOrNull(settings, 'worktree', 'object');
+  if (worktree === null) return { state: 'shape' };
+  if (Object.prototype.hasOwnProperty.call(worktree, 'baseRef')) return { state: 'present' };
+  if (dryRun) return { state: 'added' };
+  worktree.baseRef = WORKTREE_BASE_REF_VALUE;
+  try {
+    const dir = path.dirname(settingsPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
+  } catch {
+    return { state: 'unwritable' };
+  }
+  return { state: 'added' };
+}
+
+const WORKTREE_BASE_REF_HINT = 'sub-agent worktrees start from the local HEAD; set "fresh" to keep the harness default';
+
+/**
+ * The worktree-base step of --update and --check as one unit (T-1037): runs
+ * seedWorktreeBaseRef() and prints one line for every outcome except a real run that
+ * finds the key already there (nothing is wrong and nothing changes, so it stays quiet
+ * like the deny step; the --check preview says the value is kept). The added case, a
+ * wrong-typed worktree, an unusable file and a failed write each print one line.
+ * Returns the number of files changed (for the update counter). opts: { dryRun, log }.
+ */
+function runWorktreeBaseRefStep(targetDir, opts) {
+  const log = (opts && opts.log) || console.log;
+  const dryRun = !!(opts && opts.dryRun);
+  const result = seedWorktreeBaseRef(targetDir, { dryRun });
+  switch (result.state) {
+    case 'added':
+      if (dryRun) {
+        log(`  ${YELLOW}would add${RESET}  .claude/settings.json worktree.baseRef ${DIM}("${WORKTREE_BASE_REF_VALUE}": ${WORKTREE_BASE_REF_HINT})${RESET}`);
+        return 0;
+      }
+      log(`  ${GREEN}updated${RESET}  .claude/settings.json ${DIM}(worktree.baseRef: added "${WORKTREE_BASE_REF_VALUE}": ${WORKTREE_BASE_REF_HINT}; the file is meant to be committed)${RESET}`);
+      return 1;
+    case 'present':
+      // Nothing is wrong and nothing changes: a real run stays quiet, as the deny step does
+      // for entries already there (test-install-deny-rules pins a silent second --update);
+      // the --check preview says the value is kept.
+      if (dryRun) log(`  ${DIM}exists${RESET}  .claude/settings.json worktree.baseRef ${DIM}(already set — value kept)${RESET}`);
+      return 0;
+    case 'shape':
+      log(settingsShapeSkippedLine('.claude/settings.json', 'worktree', 'a JSON object', 'worktree.baseRef was not added'));
+      return 0;
+    case 'unwritable':
+      log(`  ${YELLOW}skipped${RESET}  .claude/settings.json ${DIM}(file could not be written: worktree.baseRef was not added, file left unchanged)${RESET}`);
+      return 0;
+    default:
+      log(`  ${YELLOW}skipped${RESET}  .claude/settings.json ${DIM}(file is not a valid JSON object: worktree.baseRef was not added, file left unchanged)${RESET}`);
+      return 0;
+  }
 }
 
 /**
@@ -2279,6 +2435,8 @@ async function main() {
   // reported on, never recorded.
   if (checkOnly) {
     runDenyRulesStep(targetDir, { noDenyRules: noDenyRulesFlag, denyRules: denyRulesFlag, dryRun: true });
+    // T-1037: preview the worktree base setting; read-only (dryRun).
+    runWorktreeBaseRefStep(targetDir, { dryRun: true });
     // T-1008: preview the turn-notice entries; read-only.
     previewTurnNoticeHooks(targetDir, turnNoticeFlag);
   }
@@ -2465,6 +2623,8 @@ async function main() {
       if (fs.existsSync(settingsLocalPath)) {
         settingsLocal = JSON.parse(fs.readFileSync(settingsLocalPath, 'utf8'));
       }
+      // T-1033: a file whose top level is not an object is left byte-identical (the hooks merge reports it).
+      if (!isPlainObject(settingsLocal)) throw new Error('not a settings object');
       let settingsChanged = false;
       for (const [key, value] of Object.entries(REASONING_DEFAULTS)) {
         if (!(key in settingsLocal)) {
@@ -2495,6 +2655,7 @@ async function main() {
       if (fs.existsSync(settingsLocalPath)) {
         settingsLocal = JSON.parse(fs.readFileSync(settingsLocalPath, 'utf8'));
       }
+      if (!isPlainObject(settingsLocal)) throw new Error('not a settings object');
       if (!('fallbackModel' in settingsLocal)) {
         settingsLocal.fallbackModel = ['opus'];
         fs.writeFileSync(settingsLocalPath, JSON.stringify(settingsLocal, null, 2) + '\n', 'utf8');
@@ -2548,10 +2709,14 @@ async function main() {
       if (fs.existsSync(sharedSettingsPathUpdate)) {
         sharedSettings = JSON.parse(fs.readFileSync(sharedSettingsPathUpdate, 'utf8'));
       }
-      if (!sharedSettings.permissions || typeof sharedSettings.permissions !== 'object') {
-        sharedSettings.permissions = {};
-      }
-      if (!('defaultMode' in sharedSettings.permissions)) {
+      // T-1033: a permissions value that is not an object is left as written and the
+      // backfill skipped with one line, never replaced by an empty object. A file whose
+      // top level is not an object is not rewritten either; this step stays silent for
+      // it and the deny-rules step below reports it, on --update and on --check.
+      if (!isPlainObject(sharedSettings)) throw new Error('not a settings object');
+      if (containerOrNull(sharedSettings, 'permissions', 'object') === null) {
+        console.log(settingsShapeSkippedLine('.claude/settings.json', 'permissions', 'a JSON object', 'permissions.defaultMode backfill skipped'));
+      } else if (!('defaultMode' in sharedSettings.permissions)) {
         sharedSettings.permissions.defaultMode = 'bypassPermissions';
         const claudeDirShared = path.join(targetDir, '.claude');
         if (!fs.existsSync(claudeDirShared)) fs.mkdirSync(claudeDirShared, { recursive: true });
@@ -2579,6 +2744,10 @@ async function main() {
     // PROCESS_STATE.json installer_optouts and --deny-rules clears it; see
     // runDenyRulesStep(). Runs after the defaultMode backfill, which is unchanged.
     updatedCount += runDenyRulesStep(targetDir, { noDenyRules: noDenyRulesFlag, denyRules: denyRulesFlag });
+
+    // Seed worktree.baseRef = "head" into shared .claude/settings.json when the key is
+    // absent (T-1037). A present value of any kind is kept; see seedWorktreeBaseRef().
+    updatedCount += runWorktreeBaseRefStep(targetDir);
 
     // Emit deploy-ci fragment (idempotent — skip if already present)
     const fragResultUpdate = emitDeployCiFragment(targetDir);
@@ -2884,9 +3053,14 @@ async function main() {
     const sharedSettings = { permissions: { defaultMode: 'bypassPermissions' } };
     // T-998: seed the pkill/killall deny entries too, unless the project opted out (T-1011).
     if (!freshDeny.skipEntries) sharedSettings.permissions.deny = [...DENY_RULE_ENTRIES];
+    // T-1037: and the worktree base setting, so sub-agent worktrees start from the local HEAD.
+    sharedSettings.worktree = { baseRef: WORKTREE_BASE_REF_VALUE };
     fs.writeFileSync(sharedSettingsPath, JSON.stringify(sharedSettings, null, 2) + '\n', 'utf8');
-    console.log(`  ${GREEN}✓${RESET} .claude/settings.json ${DIM}(shared default: permissions.defaultMode = bypassPermissions${freshDeny.skipEntries ? '' : '; permissions.deny = pkill/killall'})${RESET}`);
+    console.log(`  ${GREEN}✓${RESET} .claude/settings.json ${DIM}(shared default: permissions.defaultMode = bypassPermissions${freshDeny.skipEntries ? '' : '; permissions.deny = pkill/killall'}; worktree.baseRef = ${WORKTREE_BASE_REF_VALUE})${RESET}`);
     artifactsCreated++;
+  } else {
+    // T-1037: a settings file that predates this install still gets the key when absent.
+    artifactsCreated += runWorktreeBaseRefStep(targetDir);
   }
   if (freshDeny.optedOut) console.log(denyOffLine(targetDir));
 
@@ -3080,4 +3254,7 @@ module.exports = {
   readInstallerOptouts,
   resolveDenyOptOut,
   runDenyRulesStep,
+  seedWorktreeBaseRef,
+  runWorktreeBaseRefStep,
+  WORKTREE_BASE_REF_VALUE,
 };

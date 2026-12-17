@@ -302,3 +302,83 @@ console.log('\nAll T-1012 assertions passed.');
 }
 
 console.log('\nAll T-1012 follow-up assertions passed.');
+
+// ---------------------------------------------------------------------------
+// T-1038: a refused names entry is never printed, the refusal gives its
+// position and states the true reason. 1: the scanner's own command line, for a
+// dot-led entry and for an entry whose first character is a non-ASCII letter.
+// 2: the pre-commit guard, run through its own entry point, whose fail-open
+// warning carries the parser's message on every commit. Every fixture name is
+// built at runtime, so no non-ASCII or name-like literal sits in this file.
+// ---------------------------------------------------------------------------
+{
+  const nonAsciiOnly = String.fromCharCode(0x44f, 0x434, 0x440, 0x43e);
+  const nonAsciiLed = nonAsciiOnly + ['ab', 'c'].join('');
+  const goodName = ['zzT1038', 'Good'].join('');
+  const dotLed = '.' + ['zzT1038', 'Dot'].join('');
+  const cleanDir = mkTempDir('mavp-scan-t1038-clean-');
+  writeFile(path.join(cleanDir, 'fixture.txt'), 'nothing to see here\n');
+
+  function scanWithNames(value) {
+    const env = { ...process.env };
+    delete env.MAVP_PRIVATE_NAMES;
+    return spawnSync(process.execPath, [SCAN_SCRIPT, cleanDir, '--private-names', value], { encoding: 'utf8', env });
+  }
+  function assertNoEcho(result, refused, label) {
+    const all = result.stdout + result.stderr;
+    for (const r of refused) {
+      assert.ok(!all.includes(r), `Test T-1038 (${label}) FAIL: the refused entry must not be printed, got: ${all}`);
+    }
+  }
+
+  // (4) a dot-led entry: parser accepts, the entry rule refuses by position
+  const dot = scanWithNames(dotLed);
+  assert.strictEqual(dot.status, 1, `Test T-1038 (dot-led) FAIL: expected exit 1, got ${dot.status}:\n${dot.stderr}`);
+  assert.ok(dot.stderr.includes('entry 1'), `Test T-1038 (dot-led) FAIL: expected entry 1 named, got: ${dot.stderr}`);
+  assert.ok(!/could never match|never match/.test(dot.stderr), `Test T-1038 (dot-led) FAIL: the false claim must be gone, got: ${dot.stderr}`);
+  assert.ok(dot.stderr.includes('ASCII letter, digit or underscore'), `Test T-1038 (dot-led) FAIL: expected the true reason, got: ${dot.stderr}`);
+  assertNoEcho(dot, [dotLed], 'dot-led');
+
+  // (4) first character a non-ASCII letter, later ASCII letters: the same refusal
+  const led = scanWithNames(`${goodName},${nonAsciiLed}`);
+  assert.strictEqual(led.status, 1, `Test T-1038 (non-ASCII-led) FAIL: expected exit 1, got ${led.status}:\n${led.stderr}`);
+  assert.ok(led.stderr.includes('entry 2'), `Test T-1038 (non-ASCII-led) FAIL: expected entry 2 named, got: ${led.stderr}`);
+  assert.ok(!/could never match|never match/.test(led.stderr), `Test T-1038 (non-ASCII-led) FAIL: the false claim must be gone, got: ${led.stderr}`);
+  assert.ok(led.stderr.includes('ASCII letter, digit or underscore'), `Test T-1038 (non-ASCII-led) FAIL: expected the true reason, got: ${led.stderr}`);
+  assertNoEcho(led, [nonAsciiLed, nonAsciiOnly, goodName], 'non-ASCII-led');
+
+  // (2) a list refused by the parser itself, through the scanner: positions, no echo
+  const parsed = scanWithNames([goodName, nonAsciiOnly, '***'].join(','));
+  assert.strictEqual(parsed.status, 1, `Test T-1038 (parser) FAIL: expected exit 1, got ${parsed.status}`);
+  assert.ok(/positions 2 and 3\b/.test(parsed.stderr), `Test T-1038 (parser) FAIL: expected positions 2 and 3, got: ${parsed.stderr}`);
+  assertNoEcho(parsed, [nonAsciiOnly, '***', goodName], 'parser');
+
+  // (5) the guard through its own entry point, in a fixture repository
+  const guardRoot = mkTempDir('mavp-guard-t1038-');
+  fs.mkdirSync(path.join(guardRoot, 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(guardRoot, '.mavp'), { recursive: true });
+  for (const f of ['mavp-private-names-guard.js', 'mavp-publish-scan.js']) {
+    fs.copyFileSync(path.join(__dirname, f), path.join(guardRoot, 'scripts', f));
+  }
+  writeFile(path.join(guardRoot, 'scripts', 'publish-manifest.json'), JSON.stringify({ ship: ['README.md'], exclude: {} }));
+  writeFile(path.join(guardRoot, 'README.md'), 'hello\n');
+  const git = (args) => spawnSync('git', args, { cwd: guardRoot, encoding: 'utf8' });
+  assert.strictEqual(git(['init', '-q', '-b', 'main']).status, 0, 'Test T-1038 (guard) FAIL: fixture git init');
+  assert.strictEqual(git(['add', 'README.md']).status, 0, 'Test T-1038 (guard) FAIL: fixture git add');
+  writeFile(path.join(guardRoot, '.mavp', 'private-names'), `${goodName},${nonAsciiOnly}\n`);
+  const guardEnv = { ...process.env };
+  delete guardEnv.MAVP_PRIVATE_NAMES;
+  const guard = spawnSync(process.execPath, [path.join(guardRoot, 'scripts', 'mavp-private-names-guard.js')], {
+    cwd: guardRoot,
+    encoding: 'utf8',
+    env: guardEnv,
+  });
+  assert.strictEqual(guard.status, 0, `Test T-1038 (guard) FAIL: the guard must still fail open (exit 0), got ${guard.status}:\n${guard.stderr}`);
+  assert.ok(/failing open/.test(guard.stderr), `Test T-1038 (guard) FAIL: the fail-open warning must still print, got: ${guard.stderr}`);
+  assert.ok(/position 2\b/.test(guard.stderr), `Test T-1038 (guard) FAIL: expected the position in the warning, got: ${guard.stderr}`);
+  assertNoEcho(guard, [nonAsciiOnly, goodName], 'guard');
+
+  console.log('Test T-1038 passed: the scanner refuses a dot-led and a non-ASCII-led entry by position with the true reason, the parser refusal reports positions 2 and 3, and the guard run through its own entry point still fails open without printing the entry');
+}
+
+console.log('\nAll T-1038 assertions passed.');

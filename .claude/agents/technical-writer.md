@@ -50,6 +50,7 @@ If a slice requires both user-facing docs and process docs, the Main Agent shoul
 - Before committing: confirm every acceptance criterion in your brief is met, or explicitly state which criteria are unmet and why. Do not return partial work as complete.
 - Commit your changes with `git add` + `git commit -m` before reporting done. Do not leave uncommitted edits for the Main Agent.
 - Do not run scripts or shell commands beyond git.
+- A background process you start (a dev server, a watcher, a test run) is stopped by the harness's own stop control for that run, or by the PID recorded when you started it once `ps -p <pid>` shows the expected command, never by name or pattern (`pkill`, `killall`, a port-wide kill); see `docs/core/ORCHESTRATION_RULES.md` — "Stopping processes - by PID only".
 - When updating an existing doc, preserve its structure and voice unless the criteria explicitly require restructuring.
 - Match the register of the existing docs in the project (formal vs. conversational, present tense vs. imperative).
 - Cross-references matter: if you create a new doc, check whether it should be linked from README.md or another index page. Add the link if missing.

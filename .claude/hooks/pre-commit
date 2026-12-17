@@ -1,12 +1,38 @@
 #!/usr/bin/env bash
 # Mavericks pre-commit hook — validates artifact sync before each commit.
 #
-# Exit codes from mavp-validator.js:
+# Exit codes from mavp-validator.js, and what the hook does with each. A status
+# counts as a VERDICT only when the first line of the validator's stdout is also
+# the report header (see "Header invariant" below); otherwise it is no verdict.
 #   0 = healthy   → silent, commit proceeds
 #   1 = drifting  → warning printed, commit proceeds
 #   2 = repair required → commit BLOCKED
+#   any other status (3.., 127 node not on PATH, 128+n killed by a signal), or
+#   0/1/2 without the header on line 1 (node itself exits 1 when the validator
+#   throws or cannot load, which is also the validator's code for drifting)
+#                     = NO VERDICT → commit BLOCKED, "the validator did not run"
+#                       (T-1049; it used to be read as drifting or let through).
+#   Validator file not found = unchanged and deliberate: WARNING, commit proceeds
+#   (the hook cannot check what it cannot find; the one-line fix is MAVERICKS_HOME).
+# The way out of a block is repair: run ./scripts/mavp-operator --validate. Git's
+# own bypass of every pre-commit check is a human decision documented in
+# docs/core/BOOTSTRAP_GUIDE.md (DR-007), and this hook does not advertise it.
+#
+# Header invariant: the validator, run as a command, prints a report whose first
+# line is exactly REPORT_HEADER below whenever it reached a verdict; a run that
+# threw or failed to load prints no such line. Under today's validator that makes
+# "status 0/1/2 AND first line == header" equivalent to "gave a verdict" — an
+# equivalence under today's validator, not a guarantee. It is the same rule as
+# classifyValidatorResult() and VALIDATOR_REPORT_HEADER in mavp-operator-lib.js
+# (T-1046), and the line is renderValidatorReport()'s in the validator. This file
+# is COPIED into projects by the installer, so a hook can be older or newer than
+# the framework checkout it finds: if a later validator changes that line, every
+# project whose hook predates the change blocks all commits until the installer's
+# --update refreshes the hook. A cross-version contract; change the three together.
 
 set -euo pipefail
+
+REPORT_HEADER='# MavP Validator Report'
 
 # Locate the validator: prefer THIS repo's own scripts/ when it contains
 # mavp-validator.js (T-430 — a self-hosting mavericks checkout must run its
@@ -35,10 +61,41 @@ if [[ ! -f "$VALIDATOR" ]]; then
   exit 0
 fi
 
+# Capture stdout (stderr passes through). Command substitution strips trailing
+# newlines, so a sentinel is printed inside it and removed afterwards, and the
+# validator's status is carried out through the substitution's own exit status.
+# Bash 3.2 compatible: builtins only on the captured text (it can be megabytes),
+# no here-string (a temp file before bash 5.1), no ANSI-C quoting inside a
+# double-quoted expansion (the newline and CR sit in variables first).
 EXIT_CODE=0
-node "$VALIDATOR" "$(pwd)" || EXIT_CODE=$?
+VALIDATOR_OUT="$(VALIDATOR_STATUS=0; node "$VALIDATOR" "$(pwd)" || VALIDATOR_STATUS=$?; printf x; exit "$VALIDATOR_STATUS")" || EXIT_CODE=$?
+VALIDATOR_OUT="${VALIDATOR_OUT%x}"
+printf '%s' "$VALIDATOR_OUT"
 
-if [[ $EXIT_CODE -eq 2 ]]; then
+# First line, as classifyValidatorResult() takes it: up to the first newline, and
+# a CR directly before that newline is dropped (only when there is a newline).
+NL=$'\n'
+CR=$'\r'
+FIRST_LINE="${VALIDATOR_OUT%%"$NL"*}"
+if [[ "$VALIDATOR_OUT" == *"$NL"* ]]; then
+  FIRST_LINE="${FIRST_LINE%"$CR"}"
+fi
+
+# Both sides of every comparison on the captured text are quoted: an unquoted
+# right side in [[ == ]] is a glob pattern. The text is only ever printed with
+# '%s', never as a format and never evaluated.
+NOT_RUN_REASON=""
+if [[ $EXIT_CODE -ne 0 && $EXIT_CODE -ne 1 && $EXIT_CODE -ne 2 ]]; then
+  NOT_RUN_REASON="ended with exit status $EXIT_CODE, which is not a validator verdict"
+elif [[ "$FIRST_LINE" != "$REPORT_HEADER" ]]; then
+  NOT_RUN_REASON="ended with exit status $EXIT_CODE but did not print the validator report header"
+fi
+
+if [[ -n "$NOT_RUN_REASON" ]]; then
+  echo ""
+  echo "COMMIT BLOCKED: the validator did not run ($NOT_RUN_REASON) — nothing was checked. Run: ./scripts/mavp-operator --validate"
+  exit 1
+elif [[ $EXIT_CODE -eq 2 ]]; then
   echo ""
   echo "COMMIT BLOCKED: artifact repair required. Run: ./scripts/mavp-operator --validate"
   exit 1

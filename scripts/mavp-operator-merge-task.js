@@ -15,7 +15,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const { execSync } = require('node:child_process');
 const {
   resolveCommitHash,
   printRepoIdentityHeader,
@@ -25,15 +24,18 @@ const {
   handleHelpFlag,
   findMergedEvidenceOffender,
   formatMergedEvidenceRefusal,
+  VALIDATOR_PATH,
+  runValidatorCommand,
+  VALIDATOR_VERDICT,
+  formatValidatorNotRunAfterWrite,
+  validatorCombinedText,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
-const VALIDATOR = path.join(
-  process.env.MAVERICKS_SCRIPTS || path.join(require('node:os').homedir(), 'Documents', 'mavericks', 'scripts'),
-  'mavp-validator.js'
-);
+// T-1045: the validator beside the lib this script loaded.
+const VALIDATOR = VALIDATOR_PATH;
 
 const RESET = '\x1b[0m';
 const BOLD = '\x1b[1m';
@@ -303,22 +305,26 @@ async function main() {
     console.log(`${YELLOW}⚠ TASK_STATUS.md — ${taskId} Status/Evidence unchanged (moved to Recently completed tasks)${RESET}`);
   }
 
-  // Run validator
-  try {
-    const output = execSync(`node "${VALIDATOR}" "${ROOT}"`, { stdio: 'pipe', encoding: 'utf8' });
+  // Run validator. T-1046: the verdict comes from the shared runner. Healthy
+  // continues; drifting and repair required abort (as before); a validator that
+  // gave no verdict aborts too, and the abort line names why it did not run.
+  const validatorRun = runValidatorCommand({ root: ROOT, validatorPath: VALIDATOR });
+  if (validatorRun.verdict === VALIDATOR_VERDICT.HEALTHY) {
+    const output = validatorRun.stdout;
     if (output && output.trim()) {
       console.log(output.trim());
     }
     console.log(`${GREEN}✓ Validator passed${RESET}`);
-  } catch (err) {
-    const code = err.status;
-    const stdout = err.stdout || '';
-    const stderr = err.stderr || '';
-    const validatorOutput = (stdout + stderr).trim();
+  } else {
+    const validatorOutput = validatorCombinedText(validatorRun);
     if (validatorOutput) {
       console.error(validatorOutput);
     }
-    console.error(`\n${RED}✗ Validator exited ${code} — merge aborted. Fix artifacts and retry.${RESET}\n`);
+    if (validatorRun.verdict === VALIDATOR_VERDICT.NOT_RUN) {
+      console.error(`\n${RED}✗ ${formatValidatorNotRunAfterWrite(validatorRun)} Merge aborted.${RESET}\n`);
+    } else {
+      console.error(`\n${RED}✗ Validator exited ${validatorRun.code} — merge aborted. Fix artifacts and retry.${RESET}\n`);
+    }
     process.exitCode = 1;
     return;
   }

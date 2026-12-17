@@ -38,3 +38,7 @@ At session end, when `--close-session` lists any notes or drafts, draft each ite
 Submit only the approved drafts with `--feedback --file <draft>` and leave the rest as drafts; when nothing was noted, raise no modal.
 The approval covers local-inbox submission only: GitHub publication additionally needs `--operator-confirmed "<statement>"`, and the modal answer, quoted verbatim, may be that statement.
 Headless runs keep the drafts for the next interactive session.
+Push question, the last session-end step, after the feedback modal: when the close printed a `PUSH_QUESTION` block, recount with `git log <upstream>..HEAD` if commits were made since, then raise ONE question with the harness question tool (never free text), answers `Push` and `Leave local`.
+Push only on `Push`; the answer covers that one push and is never standing permission.
+After the push write no tracked file (no log entry, no handoff refresh); on `Leave local` write nothing, since the next brief lists the unpushed commits.
+Never write push state into handoff notes. Headless runs raise no question.

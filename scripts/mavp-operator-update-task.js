@@ -18,17 +18,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const { execSync } = require('node:child_process');
-const { writeContextBundle, updateTaskField, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag, findMergedEvidenceOffender, formatMergedEvidenceRefusal } = require('./mavp-operator-lib.js');
+const { writeContextBundle, updateTaskField, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag, findMergedEvidenceOffender, formatMergedEvidenceRefusal, VALIDATOR_PATH, runValidatorCommand, VALIDATOR_VERDICT, VALIDATOR_NOT_RUN_EXIT_CODE, formatValidatorNotRunAfterWrite, validatorCombinedText } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
-const VALIDATOR = path.join(
-  process.env.MAVERICKS_SCRIPTS || path.join(require('node:os').homedir(), 'Documents', 'mavericks', 'scripts'),
-  'mavp-validator.js'
-);
+// T-1045: the validator beside the lib this script loaded.
+const VALIDATOR = VALIDATOR_PATH;
 
 const RESET = '\x1b[0m';
 const BOLD = '\x1b[1m';
@@ -266,12 +263,18 @@ async function main() {
     console.log(`\n${GREEN}✓ ${taskId} → ${newStatus}${ownerNote}${RESET}`);
   }
 
-  // Run validator
-  try {
-    execSync(`node "${VALIDATOR}" "${ROOT}"`, { stdio: 'pipe' });
+  // Run validator. T-1046: the verdict comes from the shared runner; a validator
+  // that gave no verdict says so and sets a non-zero exit code (the writes are made).
+  const validatorRun = runValidatorCommand({ root: ROOT, validatorPath: VALIDATOR });
+  if (validatorRun.verdict === VALIDATOR_VERDICT.HEALTHY) {
     console.log(`${GREEN}✓ Validator passed${RESET}\n`);
-  } catch (err) {
-    console.log(`${YELLOW}⚠ Validator exit ${err.status} — check artifacts${RESET}\n`);
+  } else if (validatorRun.verdict === VALIDATOR_VERDICT.NOT_RUN) {
+    const text = validatorCombinedText(validatorRun);
+    if (text) console.log(text);
+    console.log(`${RED}✗ ${formatValidatorNotRunAfterWrite(validatorRun)}${RESET}\n`);
+    process.exitCode = VALIDATOR_NOT_RUN_EXIT_CODE;
+  } else {
+    console.log(`${YELLOW}⚠ Validator exit ${validatorRun.code} — check artifacts${RESET}\n`);
   }
 }
 

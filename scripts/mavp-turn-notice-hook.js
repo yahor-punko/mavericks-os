@@ -40,7 +40,9 @@
  *     is deliberately no fallback to a shared temp directory.
  *   - the printed text is built from fixed constants and three integers that this
  *     script computed (turn, cap, turns left). No string from the payload, the
- *     spec or the filesystem reaches stdout, the state file or the log line.
+ *     spec or the filesystem reaches stdout or the state file. The log line carries
+ *     the two validated identifiers (agent_type and agent_id, each matched against
+ *     the pattern above) beside the integers, and nothing else from the payload.
  *
  * Failure policy: every failure path exits 0 with no output. The script never
  * exits 2, so it can never block a tool call or a stop. It reads the payload
@@ -193,7 +195,15 @@ function writeCount(file, count) {
  * created non-recursively with mode 0700 when absent (the project root exists),
  * and refused when it is a symbolic link, not a directory, or owned by someone
  * else, so a linked .mavp can never redirect the write. The log file itself is
- * opened with O_NOFOLLOW.
+ * opened with O_NOFOLLOW and O_NONBLOCK, and is written only when the opened
+ * descriptor is a regular file (T-1032). Without O_NONBLOCK, opening a named pipe
+ * that has no reader would hold the call until the harness's entry timeout, and the
+ * first notice of the run would be lost. With it that open fails at once (ENXIO) and
+ * the failure is swallowed. A pipe that does have a reader opens, so the type is
+ * checked with fstat on the descriptor that was opened, not with a path check
+ * beforehand: nothing can swap the path between that check and the write. The
+ * directory check above stays a check-then-open window (accepted boundary: a
+ * directory owned by the running user can only be changed by that user).
  */
 function appendLog(projectRoot, agentType, agentId, turn, cap, now) {
   try {
@@ -204,8 +214,11 @@ function appendLog(projectRoot, agentType, agentId, turn, cap, now) {
     if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return;
     const file = path.join(dir, LOG_FILE_NAME);
     const line = `${now.toISOString()} agent_type=${agentType} agent_id=${agentId} turn=${turn} cap=${cap}\n`;
-    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), 0o600);
-    try { fs.writeSync(fd, line); } finally { fs.closeSync(fd); }
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0), 0o600);
+    try {
+      if (!fs.fstatSync(fd).isFile()) return; // a pipe, socket or device is never written to
+      fs.writeSync(fd, line);
+    } finally { fs.closeSync(fd); }
   } catch (e) { /* the log is evidence, not a dependency */ }
 }
 

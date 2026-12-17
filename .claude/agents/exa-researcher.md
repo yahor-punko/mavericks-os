@@ -133,6 +133,7 @@ If a vertical returned no useful results, note it briefly and move on — do not
 - Use `highlights` for quick scans; request `text` content only if highlights are insufficient.
 - Keep cost low: `numResults` ≤ 10 per call unless the brief explicitly requires more.
 - When done, summarize which categories were searched, how many results were returned per category, and any categories that returned empty.
+- A background process you start (a dev server, a watcher, a test run) is stopped by the harness's own stop control for that run, or by the PID recorded when you started it once `ps -p <pid>` shows the expected command, never by name or pattern (`pkill`, `killall`, a port-wide kill); see `docs/core/ORCHESTRATION_RULES.md` — "Stopping processes - by PID only".
 
 ## Model selection
 

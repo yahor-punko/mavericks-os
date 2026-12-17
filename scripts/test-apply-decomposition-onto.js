@@ -498,4 +498,140 @@ const block = (doc, id) => lib.locateTaskBlock(doc, id).rawBlock;
   console.log('Test T-957 passed: output_doc under --onto (replace / add / absent / empty / new), TASK_STATUS.md never gains it');
 }
 
+// ---------------------------------------------------------------------------
+// T-1022: depends_on resolves titles that hold commas (longest run of
+// comma-separated fragments first) and an entry that resolves to nothing
+// refuses the whole run before any write, in the plain path and under --onto.
+// ---------------------------------------------------------------------------
+{
+  const mk = (title, dep) => `title: ${title}\nowner_role: developer\nverification_type: unit${dep === undefined ? '' : `\ndepends_on: ${dep}`}`;
+  const dependsOf = (root, id) => lib.extractBlockField(block(read(root, 'BACKLOG.md'), id), 'Depends on');
+  const ARTIFACTS = ['BACKLOG.md', 'TASK_STATUS.md', 'PROCESS_STATE.json'];
+
+  // (1) a comma title inside a list resolves to ids, no title text left.
+  {
+    const root = makeRoot('t1022-1');
+    const res = run(root, wrap(
+      mk('Core rules, mask application'),
+      mk('Plain second'),
+      mk('Third', 'Core rules, mask application, Plain second'),
+    ), []);
+    assert.strictEqual(res.status, 0, `T-1022 (1) FAIL: ${res.stdout}\n${res.stderr}`);
+    assert.strictEqual(dependsOf(root, 'T-009'), 'T-007, T-008', 'T-1022 (1) FAIL: Depends on must hold exactly the two assigned ids');
+    assert.ok(!res.stderr.includes('written verbatim'), `T-1022 (1) FAIL: no verbatim warning expected:\n${res.stderr}`);
+    // Order inside the list does not matter, and a leading plain title resolves as before.
+    const root2 = makeRoot('t1022-1b');
+    const res2 = run(root2, wrap(
+      mk('Core rules, mask application'),
+      mk('Plain second'),
+      mk('Third', 'Plain second,Core rules,   mask application'),
+    ), []);
+    assert.strictEqual(res2.status, 0, `T-1022 (1b) FAIL: ${res2.stdout}\n${res2.stderr}`);
+    assert.strictEqual(dependsOf(root2, 'T-009'), 'T-008, T-007', 'T-1022 (1b) FAIL: spacing around commas must not matter');
+    console.log('Test T-1022 (1) passed: comma title inside a list -> "T-007, T-008"');
+  }
+
+  // Mixed ids and titles on one line, as real blocks write them.
+  {
+    const root = makeRoot('t1022-mixed');
+    const res = run(root, wrap(
+      mk('Core rules, mask application'),
+      mk('Third', 'Core rules, mask application, T-1022, T-1025'),
+      mk('Fourth', 'T-1022, Core rules, mask application'),
+      mk('Fifth', 'T-4, Third, T-1025'),
+    ), []);
+    assert.strictEqual(res.status, 0, `T-1022 mixed FAIL: ${res.stdout}\n${res.stderr}`);
+    assert.strictEqual(dependsOf(root, 'T-008'), 'T-007, T-1022, T-1025', 'T-1022 mixed FAIL: title then ids');
+    assert.strictEqual(dependsOf(root, 'T-009'), 'T-1022, T-007', 'T-1022 mixed FAIL: id then comma title');
+    assert.strictEqual(dependsOf(root, 'T-010'), 'T-4, T-008, T-1025', 'T-1022 mixed FAIL: id, title, id');
+    console.log('Test T-1022 mixed passed: titles and ids on one line keep working');
+  }
+
+  // Longest run first: a title that starts another title, or equals a fragment of one.
+  {
+    const root = makeRoot('t1022-longest');
+    const res = run(root, wrap(
+      mk('Core rules'),
+      mk('Core rules, mask application'),
+      mk('Dependent', 'Core rules, mask application'),
+      mk('Both', 'Core rules, mask application, Core rules'),
+    ), []);
+    assert.strictEqual(res.status, 0, `T-1022 longest FAIL: ${res.stdout}\n${res.stderr}`);
+    assert.strictEqual(dependsOf(root, 'T-009'), 'T-008', 'T-1022 longest FAIL: a title that starts another title still resolves to the longer one');
+    assert.strictEqual(dependsOf(root, 'T-010'), 'T-008, T-007', 'T-1022 longest FAIL: the longer title then the shorter one');
+    const root2 = makeRoot('t1022-fragment');
+    const res2 = run(root2, wrap(
+      mk('Core rules, mask application'),
+      mk('mask application'),
+      mk('Fragment title', 'mask application'),
+      mk('Full title', 'Core rules, mask application'),
+    ), []);
+    assert.strictEqual(res2.status, 0, `T-1022 fragment FAIL: ${res2.stdout}\n${res2.stderr}`);
+    assert.strictEqual(dependsOf(root2, 'T-009'), 'T-008', 'T-1022 longest FAIL: a title equal to a fragment of another resolves on its own');
+    assert.strictEqual(dependsOf(root2, 'T-010'), 'T-007', 'T-1022 longest FAIL: the full title is not split into its fragments');
+    console.log('Test T-1022 longest passed: longest run first');
+  }
+
+  // (2) under --onto: id, new, id, id, new; the first block renames its task to a comma title.
+  {
+    const root = makeRoot('t1022-2');
+    const res = run(root, wrap(
+      mk('Renamed, with comma'),
+      mk('Second new'),
+      mk('Plain rescope'),
+      mk('Fourth rescope', 'Renamed, with comma, Second new, Fifth new'),
+      mk('Fifth new'),
+    ), ['--onto', 'T-5,new,T-6,T-4,new']);
+    assert.strictEqual(res.status, 0, `T-1022 (2) FAIL: ${res.stdout}\n${res.stderr}`);
+    assert.strictEqual(dependsOf(root, 'T-4'), 'T-5, T-007, T-008', 'T-1022 (2) FAIL: exactly three ids');
+    assert.ok(block(read(root, 'BACKLOG.md'), 'T-5').startsWith('### T-5 — Renamed, with comma\n'), 'T-1022 (2) FAIL: rename applied');
+    console.log('Test T-1022 (2) passed: --onto id,new,id,id,new -> "T-5, T-007, T-008"');
+  }
+
+  // (3) refusals: no match, ambiguous, self, ambiguous reading; plain and onto; nothing written.
+  {
+    const cases = [
+      ['no-match', [mk('Alpha'), mk('Beta', 'Gamma, Alpha')], 'depends_on "Gamma" matches no task id and no title in this block', 'task "Beta"'],
+      ['no-match-sole', [mk('Alpha'), mk('Beta', 'Some other thing')], 'depends_on "Some other thing" matches no task id', 'task "Beta"'],
+      ['ambiguous-title', [mk('Twin'), mk('twin'), mk('Beta', 'Twin')], 'depends_on "Twin" is ambiguous', 'task "Beta"'],
+      ['self', [mk('Alpha'), mk('Beta, with comma', 'Alpha, Beta, with comma')], 'depends_on "Beta, with comma" names the task itself', 'task "Beta, with comma"'],
+      ['ambiguous-reading', [mk('A'), mk('B'), mk('A, B'), mk('Dep', 'A, B')], 'depends_on "A, B" can be read as different sets of tasks', 'task "Dep"'],
+    ];
+    for (const [name, tasks, expected, taskPart] of cases) {
+      for (const mode of ['plain', 'onto']) {
+        const root = makeRoot(`t1022-3-${name}-${mode}`);
+        const before = ARTIFACTS.map((f) => sha(path.join(root, f)));
+        const args = mode === 'plain' ? [] : ['--onto', tasks.map((_, i) => (i === 0 ? 'T-5' : 'new')).join(',')];
+        const res = run(root, wrap(...tasks), args);
+        const label = `T-1022 (3) ${name}/${mode}`;
+        assert.strictEqual(res.status, 1, `${label} FAIL: expected exit 1, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+        const lines = res.stderr.split('\n').filter((l) => l.includes('depends_on'));
+        assert.strictEqual(lines.length, 1, `${label} FAIL: exactly one offending-entry line, got:\n${res.stderr}`);
+        assert.ok(lines[0].includes(taskPart) && lines[0].includes(expected), `${label} FAIL: line must name the task and the text:\n${lines[0]}`);
+        assert.ok(lines[0].includes('a task id (T-NNN)') && lines[0].includes('the exact title of another task in this block') && lines[0].includes('em-dash'), `${label} FAIL: the three accepted forms must be named:\n${lines[0]}`);
+        assert.ok(res.stderr.includes('nothing written'), `${label} FAIL: closing refusal line missing:\n${res.stderr}`);
+        assert.deepStrictEqual(ARTIFACTS.map((f) => sha(path.join(root, f))), before, `${label} FAIL: BACKLOG.md, TASK_STATUS.md and PROCESS_STATE.json must be byte-identical`);
+        assert.ok(!fs.existsSync(path.join(root, '.mavp')), `${label} FAIL: no context bundle may be written`);
+      }
+    }
+    // One line per offending entry.
+    const root = makeRoot('t1022-3-two-lines');
+    const res = run(root, wrap(mk('Alpha'), mk('Beta', 'Nope one, Alpha, Nope two')), []);
+    assert.strictEqual(res.status, 1);
+    assert.strictEqual(res.stderr.split('\n').filter((l) => l.includes('depends_on')).length, 2, `T-1022 (3) FAIL: two offending entries, two lines:\n${res.stderr}`);
+    console.log('Test T-1022 (3) passed: no match / ambiguous title / self / ambiguous reading refuse with exit 1, one line per entry, artifacts byte-identical (plain and --onto)');
+  }
+
+  // (4) ids, em-dashes and comma-free titles give the same lines as before.
+  {
+    const tasks = [{ title: 'First task title' }, { title: 'Second', depends_on: 'First task title' }, { title: 'Third', depends_on: 'T-123, first task title' },
+      { title: 'Fourth', depends_on: '—' }, { title: 'Fifth', depends_on: '-' }, { title: 'Sixth', depends_on: 'T-9' }, { title: 'Seventh' }];
+    const ids = tasks.map((_, i) => `T-90${i + 1}`);
+    const out = apply.resolveDependsOnTitles(tasks, ids);
+    assert.deepStrictEqual(out.refusals, [], 'T-1022 (4) FAIL: no refusal');
+    assert.deepStrictEqual(out.tasks.map((t) => t.depends_on), [undefined, 'T-901', 'T-123, T-901', '—', '-', 'T-9', undefined], 'T-1022 (4) FAIL: Depends on values');
+    console.log('Test T-1022 (4) passed: ids, em-dashes and comma-free titles resolve as before');
+  }
+}
+
 console.log('apply-decomposition --onto: all tests passed');

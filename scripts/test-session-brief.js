@@ -17,6 +17,12 @@
 //   6. First-run prompt only when firstRun and next_action is null.
 //   7. `--agent --brief` end to end on a fixture project, and plain `--agent`
 //      still prints parseable JSON.
+//   8. The stored directive the computed next action did not use (T-924).
+//   9. The validator line (T-1025): built from the validator's findings, with
+//      the count per check name and the --validate route; never the old fixed
+//      out-of-sync sentence and never a --close-session instruction.
+//  10. Unpushed commits (T-1028): the additive unpushed_commits key and one
+//      brief line, counted from local refs; the validator line repeats no counts.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -206,6 +212,172 @@ const base = {
   const without = renderSessionBrief(base, { firstRun: false });
   assert.ok(!without.includes('Stored next action not used'), 'Test 8 FAIL: line must be absent without the field');
   console.log('Test 8 passed: displaced stored directive prints right after the Next action line');
+}
+
+// 9 (T-1025). The validator line is derived from the findings, not a constant.
+// Expected values below come from the T-1025 acceptance criteria.
+{
+  const scratchRoot = fs.mkdtempSync(path.join(process.env.CLAUDE_SCRATCHPAD || os.tmpdir(), 'test-session-brief-validator-'));
+  process.on('exit', () => fs.rmSync(scratchRoot, { recursive: true, force: true }));
+  const agent = path.join(__dirname, 'mavp-operator-agent.js');
+
+  // tasks: [id, status, verification type, extra BACKLOG bullets, TASK_STATUS evidence]
+  function makeFixture(name, tasks) {
+    const dir = path.join(scratchRoot, name);
+    fs.mkdirSync(dir, { recursive: true });
+    const backlog = tasks.map(([id, status, vt, extra]) =>
+      `### ${id} — Fixture ${id}\n- **Status:** ${status}\n- **Owner role:** developer\n- **Verification type:** ${vt}\n- **Repo:** fixture\n${extra || ''}\n`).join('\n');
+    const taskStatus = tasks.map(([id, status, vt, , evidence]) =>
+      `### ${id} — Fixture ${id}\n- **Status:** ${status}\n- **Owner role:** developer\n- **Verification type:** ${vt}\n- **Evidence:** ${evidence || '—'}\n`).join('\n');
+    fs.writeFileSync(path.join(dir, 'BACKLOG.md'), '# BACKLOG\n\n## Active Wave\n\n' + backlog, 'utf8');
+    fs.writeFileSync(path.join(dir, 'TASK_STATUS.md'), '# TASK_STATUS\n\n## Active tasks\n\n' + taskStatus, 'utf8');
+    fs.writeFileSync(path.join(dir, 'PROCESS_STATE.json'), JSON.stringify({
+      initiative: 'Fixture initiative', stage: 'execution', wave: 1, wave_session: 1, wave_goal: null,
+      active_slices: [], next_action: 'Open next wave', blocker: null, stage_owner: 'main_agent',
+      last_task_id: 900 + tasks.length, last_updated: '2026-01-01', deploy_contours: 0, rechecks: [],
+    }, null, 2) + '\n', 'utf8');
+    return dir;
+  }
+  function runAgent(dir, extraArgs) {
+    const env = {
+      ...process.env,
+      MAVERICKS_PROJECT_ROOT: dir,
+      MAVERICKS_USER_GLOBAL_SETTINGS_PATH: path.join(scratchRoot, 'no-such-user-settings.json'),
+    };
+    return execFileSync('node', [agent, ...extraArgs], { cwd: dir, env, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] });
+  }
+
+  // (a) exit 1: two dev_done_without_qa warnings and one verified_at_missing warning, nothing else.
+  const warnDir = makeFixture('warn', [
+    ['T-901', 'dev_done', 'runtime'],
+    ['T-902', 'dev_done', 'runtime'],
+    ['T-903', 'qa_passed', 'visual', '- **Requires UX review:** true', 'ux: pass frames: a viewed: 1 img/0 txt/0 unopened'],
+  ]);
+  const warnJson = JSON.parse(runAgent(warnDir, []));
+  const w = warnJson.WARNING;
+  assert.strictEqual(typeof w, 'string', `Test 9a FAIL: WARNING missing: ${JSON.stringify(warnJson.WARNING)}`);
+  for (const want of ['3', '2 dev_done_without_qa', '1 verified_at_missing', '--validate']) {
+    assert.ok(w.includes(want), `Test 9a FAIL: WARNING lacks ${JSON.stringify(want)}: ${w}`);
+  }
+  for (const banned of ['out of sync', '--close-session']) {
+    assert.ok(!w.includes(banned), `Test 9a FAIL: WARNING must not contain ${JSON.stringify(banned)}: ${w}`);
+  }
+  const d = warnJson.WARNING_DETAIL;
+  for (const key of ['state', 'failures', 'warnings', 'divergences', 'next_action']) {
+    assert.ok(key in d, `Test 9a FAIL: WARNING_DETAIL lost key ${key}: ${JSON.stringify(d)}`);
+  }
+  assert.deepStrictEqual(d.by_check, { dev_done_without_qa: 2, verified_at_missing: 1 }, `Test 9a FAIL: by_check: ${JSON.stringify(d.by_check)}`);
+  assert.strictEqual(d.warnings, 3, 'Test 9a FAIL: warnings count');
+  assert.strictEqual(d.divergences.length, 3, 'Test 9a FAIL: divergences length');
+  assert.ok(d.next_action.includes('--validate') && !d.next_action.includes('--close-session') && !d.next_action.includes('out of sync'), `Test 9a FAIL: next_action: ${d.next_action}`);
+  const warnBrief = runAgent(warnDir, ['--brief']);
+  assert.ok(warnBrief.includes(w), `Test 9a FAIL: brief does not carry the WARNING text:\n${warnBrief}`);
+  assert.ok(!warnBrief.includes('out of sync') && !warnBrief.includes('--close-session'), `Test 9a FAIL: brief names the old text:\n${warnBrief}`);
+
+  // (b) exit 2: one failure-severity finding (a merged task with no commit evidence).
+  const failDir = makeFixture('fail', [['T-901', 'merged', 'runtime']]);
+  const failJson = JSON.parse(runAgent(failDir, []));
+  const f = failJson.WARNING;
+  assert.strictEqual(typeof f, 'string', 'Test 9b FAIL: WARNING missing');
+  for (const want of ['REPAIR REQUIRED', '1', 'merged_missing_commit_field', '--validate']) {
+    assert.ok(f.includes(want), `Test 9b FAIL: WARNING lacks ${JSON.stringify(want)}: ${f}`);
+  }
+  assert.ok(!f.includes('--close-session') && !f.includes('out of sync'), `Test 9b FAIL: WARNING names the old text: ${f}`);
+  assert.strictEqual(failJson.blocker, 'PROCESS_STATE_WARNING', 'Test 9b FAIL: exit 2 must still latch the blocker');
+
+  // (c) healthy: no warning.
+  const okDir = makeFixture('ok', []);
+  const okJson = JSON.parse(runAgent(okDir, []));
+  assert.ok(!('WARNING' in okJson) && !('WARNING_DETAIL' in okJson), `Test 9c FAIL: healthy fixture carries a warning: ${JSON.stringify(okJson.WARNING)}`);
+  console.log('Test 9 passed: validator line carries the total, the count per check and --validate; no out-of-sync or --close-session text; healthy stays silent');
+}
+
+// 10 (T-1028). Unpushed commits: the additive unpushed_commits key and one brief line, counted from local refs.
+// Expected values come from the T-1028 acceptance criteria (6) and the T-1025 follow-up note on the validator suffix.
+{
+  // (a) the validator line no longer repeats the counts the WARNING text already carries; the pointer stays.
+  const text = '2 issue(s) found: 2 dev_done_without_qa (run ./scripts/mavp-operator --validate)';
+  const warned = renderSessionBrief({ ...base, WARNING: text, WARNING_DETAIL: { failures: 0, warnings: 2 } }, { firstRun: false });
+  assert.ok(lines(warned).includes(`⚠ ${text} (per-task detail in ./scripts/mavp-operator --agent)`), `Test 10a FAIL: the WARNING line must be the text plus the pointer only:\n${warned}`);
+  assert.ok(!/failure\(s\)|warning\(s\)/.test(warned), `Test 10a FAIL: the counts must not be repeated in a suffix:\n${warned}`);
+
+  // (b) the line from the JSON key; absent at zero and when the key is absent.
+  const some = renderSessionBrief({ ...base, unpushed_commits: { branch: 'main', upstream: 'origin/main', count: 3 } }, { firstRun: false });
+  const line = lines(some).find((l) => l.includes('Unpushed commits'));
+  assert.ok(line && line.includes('3 on main') && line.includes('upstream origin/main') && line.includes('as of the last fetch'), `Test 10b FAIL: unpushed line: ${line}`);
+  for (const absent of [undefined, { branch: 'main', upstream: 'origin/main', count: 0 }]) {
+    assert.ok(!renderSessionBrief({ ...base, unpushed_commits: absent }, { firstRun: false }).includes('Unpushed'), `Test 10b FAIL: no line for ${JSON.stringify(absent)}`);
+  }
+  const hostile = renderSessionBrief({ ...base, unpushed_commits: { branch: 'a\u001b[2Jb\rc', upstream: 'o/x', count: 1 } }, { firstRun: false });
+  assert.ok(!/[\u0000-\u0009\u000b-\u001f]/.test(hostile), 'Test 10b FAIL: a control character reached the brief');
+
+  // (c) end to end on a fixture repository with a bare remote in a temp directory.
+  const root = fs.mkdtempSync(path.join(process.env.CLAUDE_SCRATCHPAD || os.tmpdir(), 'test-session-brief-unpushed-'));
+  process.on('exit', () => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'work');
+  const bare = path.join(root, 'remote.git');
+  fs.mkdirSync(dir);
+  fs.mkdirSync(bare);
+  const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim();
+  git(bare, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'user.email', 'fixture@example.invalid');
+  git(dir, 'config', 'user.name', 'Fixture');
+  fs.writeFileSync(path.join(dir, 'BACKLOG.md'), '# BACKLOG\n\n## Active Wave\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'TASK_STATUS.md'), '# TASK_STATUS\n\n## Active tasks\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'PROCESS_STATE.json'), JSON.stringify({
+    initiative: 'Fixture initiative', stage: 'execution', wave: 1, wave_session: 1, wave_goal: null,
+    active_slices: [], next_action: 'Open next wave', blocker: null, stage_owner: 'main_agent',
+    last_task_id: 1, last_updated: '2026-01-01', deploy_contours: 0, rechecks: [],
+  }, null, 2) + '\n', 'utf8');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'fixture: base');
+  git(dir, 'remote', 'add', 'origin', bare);
+  git(dir, 'push', '-q', '-u', 'origin', 'main');
+  const agent = path.join(__dirname, 'mavp-operator-agent.js');
+  const env = {
+    ...process.env,
+    MAVERICKS_PROJECT_ROOT: dir,
+    MAVERICKS_USER_GLOBAL_SETTINGS_PATH: path.join(root, 'no-such-user-settings.json'),
+  };
+  const run = (...extra) => execFileSync('node', [agent, ...extra], { cwd: dir, env, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] });
+  const snapshot = () => {
+    const out = {};
+    for (const f of fs.readdirSync(dir)) {
+      if (f === '.git') continue;
+      const full = path.join(dir, f);
+      out[f] = fs.statSync(full).isFile() ? fs.readFileSync(full, 'utf8') : 'dir';
+    }
+    return JSON.stringify({ files: out, refs: git(dir, 'for-each-ref'), head: git(dir, 'rev-parse', 'HEAD') });
+  };
+
+  const zero = JSON.parse(run());
+  assert.ok(!('unpushed_commits' in zero), `Test 10c FAIL: the key must be absent at zero: ${JSON.stringify(zero.unpushed_commits)}`);
+  assert.ok(!run('--brief').includes('Unpushed'), 'Test 10c FAIL: no brief line at zero');
+
+  for (const n of ['first', 'second', 'third']) git(dir, 'commit', '-q', '--allow-empty', '-m', `T-9100: ${n} local commit`);
+  const settled = snapshot(); // the first run above already wrote what the surface writes (PROCESS_STATE.md)
+  const three = JSON.parse(run());
+  assert.deepStrictEqual(three.unpushed_commits, { branch: 'main', upstream: 'origin/main', count: 3 }, `Test 10c FAIL: unpushed_commits: ${JSON.stringify(three.unpushed_commits)}`);
+  const brief = run('--brief');
+  const briefLine = lines(brief).find((l) => l.includes('Unpushed commits'));
+  assert.ok(briefLine && briefLine.includes('3 on main') && briefLine.includes('upstream origin/main') && briefLine.includes('as of the last fetch'), `Test 10c FAIL: brief line: ${briefLine}`);
+  assert.strictEqual(snapshot(), settled, 'Test 10c FAIL: the reporting surface wrote a file, moved a ref or moved HEAD');
+
+  // The figure is local: a commit pushed from elsewhere does not change it until a fetch, and the brief never fetches.
+  const other = path.join(root, 'other');
+  git(root, 'clone', '-q', bare, other);
+  git(other, 'config', 'user.email', 'fixture@example.invalid');
+  git(other, 'config', 'user.name', 'Fixture');
+  git(other, 'commit', '-q', '--allow-empty', '-m', 'elsewhere');
+  git(other, 'push', '-q', 'origin', 'main');
+  assert.strictEqual(JSON.parse(run()).unpushed_commits.count, 3, 'Test 10c FAIL: the count must come from local refs, with no fetch');
+  assert.strictEqual(git(dir, 'rev-parse', 'refs/remotes/origin/main'), git(dir, 'rev-parse', 'HEAD~3'), 'Test 10c FAIL: the brief must not have fetched');
+
+  git(dir, 'push', '-q', 'origin', 'HEAD:refs/heads/side'); // a push of this branch elsewhere leaves origin/main alone
+  const noUpstream = JSON.parse((git(dir, 'checkout', '-q', '-b', 'loose'), run()));
+  assert.ok(!('unpushed_commits' in noUpstream), 'Test 10c FAIL: no upstream, no key');
+  console.log('Test 10 passed: suffix repeats nothing; unpushed_commits {main, origin/main, 3} and its brief line appear at three ahead, absent at zero and without an upstream; nothing written; no fetch');
 }
 
 console.log('\nAll T-888 session-brief assertions passed.');

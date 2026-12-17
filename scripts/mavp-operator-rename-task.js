@@ -21,14 +21,12 @@
 'use strict';
 
 const path = require('node:path');
-const { execSync } = require('node:child_process');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
-const VALIDATOR = path.join(__dirname, 'mavp-validator.js');
 
-const { renameTask, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag, exitCodeAfterWrite } = require('./mavp-operator-lib.js');
+const { renameTask, printRepoIdentityHeader, guardMutatingRoot, handleHelpFlag, runValidatorCommand, reportValidatorAfterWrite } = require('./mavp-operator-lib.js');
 
 const RESET = '\x1b[0m';
 const BOLD = '\x1b[1m';
@@ -101,36 +99,9 @@ function main() {
     console.log(`${GREEN}Updated: ${changedFiles.join(', ')}${RESET}`);
   }
 
-  // Run validator
+  // Run validator (T-1046: the verdict comes from the shared runner)
   console.log('');
-  let validatorExitCode = 0;
-  try {
-    const output = execSync(`node "${VALIDATOR}" "${ROOT}"`, {
-      encoding: 'utf8',
-      stdio: 'pipe',
-    });
-    if (output && output.trim()) {
-      console.log(output.trim());
-    }
-    console.log(`${GREEN}Validator: healthy (exit 0)${RESET}`);
-  } catch (err) {
-    validatorExitCode = err.status || 2;
-    const stdout = (err.stdout || '').trim();
-    const stderr = (err.stderr || '').trim();
-    const combined = [stdout, stderr].filter(Boolean).join('\n');
-    if (combined) {
-      console.log(combined);
-    }
-    if (validatorExitCode === 1) {
-      console.log(`${YELLOW}Validator: drifting (exit 1) — review warnings above${RESET}`);
-    } else {
-      console.error(
-        `${RED}Validator: repair required (exit ${validatorExitCode}) — fix artifacts before proceeding${RESET}`
-      );
-    }
-  }
-
-  process.exitCode = exitCodeAfterWrite(validatorExitCode);
+  process.exitCode = reportValidatorAfterWrite(runValidatorCommand({ root: ROOT }), { green: GREEN, yellow: YELLOW, red: RED, reset: RESET });
 }
 
 main();

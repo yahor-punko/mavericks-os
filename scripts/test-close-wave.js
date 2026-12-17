@@ -60,9 +60,16 @@ fs.mkdirSync(TMP_ROOT, { recursive: true });
 let scriptsDirOverride = null;
 function makeFakeValidatorDir(exitCode) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mavp-fake-validator-'));
+  // T-1045: the validator is taken from the directory the lib was loaded from,
+  // so the fake dir is a COPY of the framework scripts with the fake validator.
+  for (const f of fs.readdirSync(__dirname)) {
+    if (f.endsWith('.js') && !f.startsWith('test-')) fs.copyFileSync(path.join(__dirname, f), path.join(dir, f));
+  }
   fs.writeFileSync(
     path.join(dir, 'mavp-validator.js'),
-    `process.stdout.write('fake validator exit ${exitCode}\\n');\nprocess.exit(${exitCode});\n`
+    // T-1046: a verdict needs the report header as well as the exit status, so the fake
+    // prints the header line the real validator prints first.
+    `process.stdout.write('# MavP Validator Report\\n\\nfake validator exit ${exitCode}\\n');\nprocess.exit(${exitCode});\n`
   );
   return dir;
 }

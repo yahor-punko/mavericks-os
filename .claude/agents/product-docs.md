@@ -33,6 +33,7 @@ Task registration is never delegated to this role — if a brief asks you to reg
 
 - Read the slice entry in BACKLOG.md. The acceptance criteria define exactly what must exist and what it must contain.
 - Before your first edit, read `.claude/rules/docs.md` in full: archive-not-delete (check with `./scripts/mavp-operator --check-archive --staged` before committing), publish-manifest registration (via the `MANIFEST_REGISTRATION_NEEDED` token), the frozen-changelog rule (canonical repo only), and private-name discipline (canonical repo only).
+- A background process you start (a dev server, a watcher, a test run) is stopped by the harness's own stop control for that run, or by the PID recorded when you started it once `ps -p <pid>` shows the expected command, never by name or pattern (`pkill`, `killall`, a port-wide kill); see `docs/core/ORCHESTRATION_RULES.md` — "Stopping processes - by PID only".
 
 <!-- protected -->
 - Write to `docs/`, `templates/`, `.claude/rules/`, root-level markdown files, or `.claude/agents/` only. Do not touch scripts or configuration.

@@ -758,8 +758,7 @@ function driveInteractive(dir, steps, timeoutMs = 10000) {
 //       ""   -> "Next action [...]:" prompt: skip (wave is complete anyway)
 //       ""   -> "Enter wave goal ...:" prompt: skip (leave wave_goal null,
 //               not the preset value — this IS the T-648 fix under test)
-//       "n"  -> "Run git push? [Y/n]:" prompt: decline (fixture isn't a real
-//               git remote; declining keeps the test hermetic)
+//       (T-1028: no "Run git push?" prompt - the fixture is not a git repository)
 const INTERACTIVE_DIR = path.join(os.tmpdir(), 't367-interactive-test-' + Date.now());
 fs.mkdirSync(INTERACTIVE_DIR, { recursive: true });
 
@@ -835,10 +834,10 @@ fs.writeFileSync(
 
 // T-820: the preset goal is no longer replaced by an interactive
 // --close-session (no "Enter wave goal" prompt when a goal exists), so only
-// "Next action" and "Run git push?" fire.
+// "Next action" fires. T-1028: this fixture is not a git repository, so the push
+// question is not raised and there is no "Run git push?" prompt to answer.
 await driveInteractive(INTERACTIVE_DIR, [
   { waitFor: 'Next action', send: '\n' },
-  { waitFor: 'Run git push?', send: 'n\n' },
 ]);
 
 const interactiveState = JSON.parse(fs.readFileSync(path.join(INTERACTIVE_DIR, 'PROCESS_STATE.json'), 'utf8'));

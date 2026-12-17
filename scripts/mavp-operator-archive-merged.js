@@ -36,15 +36,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execSync } = require('node:child_process');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
-const VALIDATOR = path.join(__dirname, 'mavp-validator.js');
 
-const { archiveMergedTasksFromActiveWave, printRepoIdentityHeader, guardMutatingRoot, pruneStaleActiveSlices, handleHelpFlag, exitCodeAfterWrite } = require('./mavp-operator-lib.js');
+const { archiveMergedTasksFromActiveWave, printRepoIdentityHeader, guardMutatingRoot, pruneStaleActiveSlices, handleHelpFlag, runValidatorCommand, reportValidatorAfterWrite } = require('./mavp-operator-lib.js');
 const { moveTaskToCompleted } = require('./mavp-operator-close-session.js');
 
 const RESET = '\x1b[0m';
@@ -66,26 +64,11 @@ function readCurrentWave() {
   return 1;
 }
 
+// T-1046: returns the command's exit code (0 healthy or drifting, 2 repair required
+// or validator did not run), through the shared runner and printer in the lib.
 function runValidatorOnce() {
   console.log('');
-  let validatorExitCode = 0;
-  try {
-    const output = execSync(`node "${VALIDATOR}" "${ROOT}"`, { encoding: 'utf8', stdio: 'pipe' });
-    if (output && output.trim()) console.log(output.trim());
-    console.log(`${GREEN}Validator: healthy (exit 0)${RESET}`);
-  } catch (err) {
-    validatorExitCode = err.status || 2;
-    const stdout = (err.stdout || '').trim();
-    const stderr = (err.stderr || '').trim();
-    const combined = [stdout, stderr].filter(Boolean).join('\n');
-    if (combined) console.log(combined);
-    if (validatorExitCode === 1) {
-      console.log(`${YELLOW}Validator: drifting (exit 1) — review warnings above${RESET}`);
-    } else {
-      console.error(`${RED}Validator: repair required (exit ${validatorExitCode}) — fix artifacts before proceeding${RESET}`);
-    }
-  }
-  return validatorExitCode;
+  return reportValidatorAfterWrite(runValidatorCommand({ root: ROOT }), { green: GREEN, yellow: YELLOW, red: RED, reset: RESET });
 }
 
 const ARCHIVE_MERGED_USAGE = [
@@ -157,8 +140,7 @@ function main() {
     console.log(`${GREEN}✓ PROCESS_STATE.json — pruned stale active_slices: ${pruneResult.activeSlices.length ? pruneResult.activeSlices.join(', ') : '(none remaining)'}${RESET}`);
   }
 
-  const validatorExitCode = runValidatorOnce();
-  process.exitCode = exitCodeAfterWrite(validatorExitCode);
+  process.exitCode = runValidatorOnce();
 }
 
 main();

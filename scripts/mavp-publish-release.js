@@ -214,6 +214,16 @@ process.on('exit', () => {
 process.on('SIGINT', () => process.exit(130));
 process.on('SIGTERM', () => process.exit(143));
 
+// T-1039: the route every refusal on edge-tip CHANGELOG.md content must name.
+// Each of those refusals reads the file at the edge tip, so running the same
+// promotion again re-reads the same tip and refuses the same way — only a new
+// working build on edge changes what is read. Same route the mirror CI gate
+// names for a red tip. One constant, so no refusal can end on a bare retry.
+const EDGE_TIP_FIX_ROUTE =
+  'A retry alone cannot help, because it reads the same edge tip. Fix the file in the source repository, ' +
+  'commit it, publish a new working build to edge with mavp-publish-build.js, wait for the mirror CI run ' +
+  'on the new edge tip to go green, then run this promotion again.';
+
 function abort(message) {
   console.error(`\nABORT: ${message}`);
   if (mainPushed) {
@@ -1393,7 +1403,7 @@ async function main() {
       `CHANGELOG.md at the edge tip (${edgeRef.sha}) has an unterminated fenced code block opened at line ` +
         `${unterminatedFenceLine} (a \`\`\` or ~~~ with no matching closer before end of file) — refusing, ` +
         'because every line after an unclosed fence is silently treated as fenced content, including any ' +
-        'real CHANGELOG section heading that comes after it. Close the fence and retry.'
+        'real CHANGELOG section heading that comes after it. Close the fence in CHANGELOG.md. ' + EDGE_TIP_FIX_ROUTE
     );
   }
 
@@ -1403,7 +1413,8 @@ async function main() {
     abort(
       `CHANGELOG.md at the edge tip (${edgeRef.sha}) contains ${malformedHeadings.length} heading-shaped line(s) ` +
         `that do not match the expected '## [x.y.z]' section format (e.g. line ${first.line}: ${JSON.stringify(first.text)}) ` +
-        '— refusing rather than risk silently merging misfiled content into an adjacent section. Fix the CHANGELOG heading and retry.'
+        '— refusing rather than risk silently merging misfiled content into an adjacent section. Fix the CHANGELOG heading. ' +
+        EDGE_TIP_FIX_ROUTE
     );
   }
 
@@ -1423,7 +1434,8 @@ async function main() {
       `CHANGELOG.md at the edge tip (${edgeRef.sha}) has non-blank content in ${suppressedSections.length} ` +
         `section(s) that would be silently dropped from the ${tagName} release body — ${names} — because each ` +
         `is either the Unreleased section or newer than the version being tagged (${version}). Fold the content ` +
-        `into the '## [${version}]' section (or remove it if premature) and retry.`
+        `into the '## [${version}]' section (or remove it if premature). ` +
+        EDGE_TIP_FIX_ROUTE
     );
   }
 
@@ -1439,15 +1451,19 @@ async function main() {
     abort(
       previousStableVersion
         ? `no CHANGELOG.md section newer than the previous stable tag v${previousStableVersion} (and no newer ` +
-          `than the tagged version ${version}) was found at the edge tip (${edgeRef.sha}) — nothing to release.`
-        : `no CHANGELOG.md section was found at the edge tip (${edgeRef.sha}) — nothing to release.`
+          `than the tagged version ${version}) was found at the edge tip (${edgeRef.sha}) — nothing to release. ` +
+          EDGE_TIP_FIX_ROUTE
+        : `no CHANGELOG.md section was found at the edge tip (${edgeRef.sha}) — nothing to release. ` +
+          EDGE_TIP_FIX_ROUTE
     );
   }
   if (!sections.some((s) => s.version === version)) {
     abort(
       `CHANGELOG.md at the edge tip (${edgeRef.sha}) has no '## [${version}]' section — the version-bump ` +
         'changelog ritual (CLAUDE.md "Version bump" / PUBLIC_RELEASE_STRATEGY.md §5) appears to have been ' +
-        'skipped for this version. Refusing to tag it without a matching changelog entry.'
+        'skipped for this version. Refusing to tag it without a matching changelog entry. Add the ' +
+        `'## [${version}]' section to CHANGELOG.md. ` +
+        EDGE_TIP_FIX_ROUTE
     );
   }
   log(`Extracted ${sections.length} section(s) for the release body: ${sections.map((s) => s.version).join(', ')}`);

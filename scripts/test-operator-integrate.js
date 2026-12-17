@@ -788,23 +788,21 @@ const NO_CONFLICT_WORDING = /CONFLICT|abort|continue/i;
 }
 
 // Part 17 (g) — a pick that fails with no pick in progress prints git's stderr
-// verbatim with no conflict wording (a merge commit picked without -m).
+// verbatim with no conflict wording. T-1024: a merge commit can no longer reach
+// the pick (it is refused or left out of the plan first), so the failure is
+// produced by an unstaged local change in the root to a file the pick edits.
 {
   const PRIMARY = initPrimary();
   const LINKED = addLinkedWorktree(PRIMARY, 't970-branch-17');
-  const baseHash = runGit(['rev-parse', 'HEAD'], LINKED);
-  commitFile(LINKED, 'a.txt', 'a\n', 'merge fixture main side');
-  runGit(['checkout', '-q', '-b', 't970-side-17', baseHash], LINKED);
-  commitFile(LINKED, 'side.txt', 's\n', 'merge fixture side');
-  runGit(['checkout', '-q', 't970-branch-17'], LINKED);
-  runGit(['merge', '-q', '--no-ff', '-m', 'merge fixture', 't970-side-17'], LINKED);
-  const mergeHash = runGit(['rev-parse', 'HEAD'], LINKED);
+  const hashA = commitFile(LINKED, 'seed.txt', 'seed changed on the branch\n', 'failing pick fixture');
+  writeUtf8(path.join(PRIMARY, 'seed.txt'), 'unstaged local change in the root\n');
 
-  const r = runIntegrate([mergeHash], PRIMARY, baseEnv(PRIMARY));
-  assert.notStrictEqual(r.status, 0, 'Test 17 FAIL: picking a merge commit without -m must fail');
+  const r = runIntegrate([hashA], PRIMARY, baseEnv(PRIMARY));
+  assert.notStrictEqual(r.status, 0, 'Test 17 FAIL: a pick over an unstaged local change must fail');
   assert.ok(!fs.existsSync(path.join(PRIMARY, '.git', 'CHERRY_PICK_HEAD')), 'Test 17 FAIL: fixture must leave no pick in progress');
-  assert.ok(/is a merge but no -m option was given/.test(r.stderr), `Test 17 FAIL: git's stderr must appear verbatim. stderr:\n${r.stderr}`);
-  assert.ok(!NO_CONFLICT_WORDING.test(r.stdout + r.stderr), `Test 17 FAIL: no conflict, abort or continue wording when no pick is in progress. output:\n${r.stdout}${r.stderr}`);
+  assert.ok(/would be overwritten/.test(r.stderr), `Test 17 FAIL: git's stderr must appear verbatim. stderr:\n${r.stderr}`);
+  // Git's own text for this failure ends with the word "Aborting", so the check names the script's wording, not that word.
+  assert.ok(!/CONFLICT|Resolve the conflict|cherry-pick --(abort|continue)/.test(r.stdout + r.stderr), `Test 17 FAIL: no conflict, abort or continue wording when no pick is in progress. output:\n${r.stdout}${r.stderr}`);
   console.log('Test 17 passed: a failed pick with none in progress prints git stderr verbatim without the conflict wording');
   cleanupWorktree(PRIMARY, LINKED);
 }
@@ -877,4 +875,633 @@ const NO_CONFLICT_WORDING = /CONFLICT|abort|continue/i;
     assert.ok(section.includes(needle), `Test 20 FAIL: the ### --integrate section must mention ${needle}`);
   }
   console.log('Test 20 passed: the usage text, both wrapper helps and the command doc state the new forms and refusals');
+}
+
+// ===========================================================================
+// T-1024 — a plan leaves out commits already landed (whole-line origin record
+// in HEAD's history, carried by a commit with the same author time and subject)
+// and never holds a merge commit that is not the automatic merge, so a re-run
+// after a resolved conflict resumes. Parts 21 to 33. Every hash is produced at
+// runtime. The verdicts come from the script's own output and exit code, not
+// from git alone: git only builds the fixtures.
+// ===========================================================================
+
+function originRecordCount(dir) {
+  return runGit(['log', '--format=%B', 'HEAD'], dir).split('\n').filter((l) => l.startsWith('(cherry picked from commit ')).length;
+}
+
+// A branch holding c1, a merge of main, then c2. withContent adds a file in
+// the merge commit that neither parent holds.
+function mergeFixture(tag, withContent, mergeSubject) {
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, tag);
+  const c1 = commitFile(LINKED, 'a.txt', 'a\n', 'merge fixture c1');
+  commitFile(PRIMARY, 'main-only.txt', 'main side\n', 'merge fixture main commit');
+  let merge;
+  if (withContent) {
+    runGit(['merge', '--no-commit', '--no-ff', 'main'], LINKED);
+    writeUtf8(path.join(LINKED, 'evil.txt'), 'only in the merge\n');
+    runGit(['add', 'evil.txt'], LINKED);
+    runGit(['commit', '-q', '-m', mergeSubject || 'merge main with its own content'], LINKED);
+    merge = runGit(['rev-parse', 'HEAD'], LINKED);
+  } else {
+    runGit(['merge', '--no-ff', '-q', '-m', mergeSubject || 'merge main without content', 'main'], LINKED);
+    merge = runGit(['rev-parse', 'HEAD'], LINKED);
+  }
+  const c2 = commitFile(LINKED, 'b.txt', 'b\n', 'merge fixture c2');
+  return { PRIMARY, LINKED, c1, merge, c2 };
+}
+
+// Part 21 (1) — resume after a resolved conflict: the second run of the same
+// --branch command lists c1 and c2 as already landed, lands only c3, exits 0,
+// and HEAD's history holds exactly one commit per branch commit.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't1024-branch-21');
+  const c1 = commitFile(LINKED, 'a.txt', 'a\n', 'resume c1');
+  const c2 = commitFile(LINKED, 'conflict.txt', 'linked version\n', 'resume c2');
+  const c3 = commitFile(LINKED, 'c.txt', 'c\n', 'resume c3');
+  commitFile(PRIMARY, 'conflict.txt', 'primary version\n', 'main side of the conflict');
+  const env = baseEnv(PRIMARY);
+
+  const first = runIntegrate(['--branch', 't1024-branch-21'], PRIMARY, env);
+  assert.strictEqual(first.status, 1, `Test 21 FAIL: the first run must stop on the conflict. stdout:\n${first.stdout}\nstderr:\n${first.stderr}`);
+  assert.ok(/CONFLICT/.test(first.stderr), `Test 21 FAIL: conflict expected. stderr:\n${first.stderr}`);
+  assert.ok(
+    /run the same --integrate command again/.test(first.stderr) && /already landed are skipped/.test(first.stderr),
+    `Test 21 FAIL: the conflict output must say the same command is run again after --continue and landed commits are skipped. stderr:\n${first.stderr}`
+  );
+  writeUtf8(path.join(PRIMARY, 'conflict.txt'), 'resolved version\n');
+  runGit(['add', 'conflict.txt'], PRIMARY);
+  runGit(['-c', 'core.editor=true', 'cherry-pick', '--continue'], PRIMARY);
+  const headAfterResolve = runGit(['rev-parse', 'HEAD'], PRIMARY);
+
+  const second = runIntegrate(['--branch', 't1024-branch-21'], PRIMARY, env);
+  assert.strictEqual(second.status, 0, `Test 21 FAIL: the resumed run must exit 0. stdout:\n${second.stdout}\nstderr:\n${second.stderr}`);
+  const landedLines = second.stdout.split('\n').filter((l) => /^already landed: /.test(l));
+  assert.strictEqual(landedLines.length, 2, `Test 21 FAIL: one already-landed line each for c1 and c2. stdout:\n${second.stdout}`);
+  const shortOf = (h) => runGit(['rev-parse', '--short', h], LINKED);
+  assert.ok(landedLines[0].includes(shortOf(c1)) && landedLines[0].includes('resume c1'), `Test 21 FAIL: first line must name c1. line: ${landedLines[0]}`);
+  assert.ok(landedLines[1].includes(shortOf(c2)) && landedLines[1].includes('resume c2'), `Test 21 FAIL: second line must name c2. line: ${landedLines[1]}`);
+  const carrierOf = (h) => runGit(['log', '-1', '--format=%h', '--fixed-strings', `--grep=(cherry picked from commit ${h})`, 'HEAD'], PRIMARY);
+  assert.ok(landedLines[0].includes(carrierOf(c1)), `Test 21 FAIL: c1's line must name the landed commit carrying the record (${carrierOf(c1)}). line: ${landedLines[0]}`);
+  assert.ok(landedLines[1].includes(carrierOf(c2)), `Test 21 FAIL: c2's line must name the landed commit carrying the record (${carrierOf(c2)}). line: ${landedLines[1]}`);
+  assert.ok(/^Integrating 1 commit\(s\)/m.test(second.stdout), `Test 21 FAIL: the plan must count only c3. stdout:\n${second.stdout}`);
+  assert.strictEqual(extractIntegratedHashes(second.stdout).length, 1, `Test 21 FAIL: one integrated line (c3). stdout:\n${second.stdout}`);
+  assert.notStrictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), headAfterResolve, 'Test 21 FAIL: c3 must have landed');
+  assert.strictEqual(runGit(['log', '-1', '--format=%B', 'HEAD'], PRIMARY).split('\n').filter((l) => l === `(cherry picked from commit ${c3})`).length, 1, 'Test 21 FAIL: HEAD must be c3 with its record');
+  for (const h of [c1, c2, c3]) {
+    const n = runGit(['log', '--format=%B', 'HEAD'], PRIMARY).split('\n').filter((l) => l === `(cherry picked from commit ${h})`).length;
+    assert.strictEqual(n, 1, `Test 21 FAIL: exactly one landed commit per branch commit (${h} found ${n})`);
+  }
+  assert.strictEqual(originRecordCount(PRIMARY), 3, 'Test 21 FAIL: three records in total');
+  assert.strictEqual(runGit(['rev-list', '--count', 'main'], PRIMARY), '5', 'Test 21 FAIL: init, the main commit and three landed commits');
+  console.log('Test 21 passed: after a resolved conflict the same --branch command skips c1 and c2 (naming their carriers), lands c3 and exits 0; one commit per branch commit');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 22 (2) — a merge of main with no content of its own is listed as not
+// picked; c1 and c2 land; exit 0; no merge commit lands.
+{
+  const { PRIMARY, LINKED, c1, merge, c2 } = mergeFixture('t1024-branch-22', false);
+  const r = runIntegrate(['--branch', 't1024-branch-22'], PRIMARY, baseEnv(PRIMARY));
+  assert.strictEqual(r.status, 0, `Test 22 FAIL: expected exit 0. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  const notPicked = r.stdout.split('\n').filter((l) => /^not picked: /.test(l));
+  assert.strictEqual(notPicked.length, 1, `Test 22 FAIL: one not-picked line for the merge. stdout:\n${r.stdout}`);
+  assert.ok(notPicked[0].includes(runGit(['rev-parse', '--short', merge], LINKED)), `Test 22 FAIL: the line must name the merge. line: ${notPicked[0]}`);
+  assert.ok(/^Integrating 2 commit\(s\)/m.test(r.stdout), `Test 22 FAIL: the plan counts c1 and c2 only. stdout:\n${r.stdout}`);
+  assert.strictEqual(extractIntegratedHashes(r.stdout).length, 2, `Test 22 FAIL: two integrated lines. stdout:\n${r.stdout}`);
+  assert.strictEqual(runGit(['rev-list', '--merges', '--count', 'main'], PRIMARY), '0', 'Test 22 FAIL: no merge commit may land');
+  assert.ok(runGit(['log', '-1', '--format=%B', 'HEAD~1'], PRIMARY).includes(`(cherry picked from commit ${c1})`), 'Test 22 FAIL: c1 lands');
+  assert.ok(runGit(['log', '-1', '--format=%B', 'HEAD'], PRIMARY).includes(`(cherry picked from commit ${c2})`), 'Test 22 FAIL: c2 lands');
+  console.log('Test 22 passed: a merge with no content of its own is listed as not picked; c1 and c2 land; exit 0');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+const integrateModule = require('./mavp-operator-integrate.js');
+const { execFileSync } = require('node:child_process');
+
+const DATE_1 = '2024-03-01T10:00:00+0000';
+const DATE_2 = '2024-03-02T11:30:00+0000';
+
+// A git runner for the exported predicates: throws on a non-zero exit, with the
+// error carrying status, stdout and stderr, like the script's own runner.
+function runnerFor(dir) {
+  return (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 30 });
+}
+
+// Commit with an explicit author and committer date and a message read from stdin.
+function commitAt(dir, name, content, message, isoDate) {
+  writeUtf8(path.join(dir, name), content);
+  runGit(['add', name], dir);
+  const r = spawnSync('git', ['commit', '-q', '-F', '-'], {
+    cwd: dir,
+    input: message,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_DATE: isoDate, GIT_COMMITTER_DATE: isoDate },
+  });
+  assert.strictEqual(r.status, 0, `fixture commit failed: ${r.stderr}`);
+  return runGit(['rev-parse', 'HEAD'], dir);
+}
+
+const READY_COMMAND = /--integrate\s+[0-9a-f]{7,}|mavp-operator/;
+
+// A primary with f.txt in its base commit plus a linked worktree on `tag`.
+function shapeBase(tag) {
+  const PRIMARY = initPrimary();
+  commitFile(PRIMARY, 'f.txt', 'one\ntwo\nthree\n', 'shape base with f.txt');
+  const LINKED = addLinkedWorktree(PRIMARY, tag);
+  return { PRIMARY, LINKED };
+}
+
+// The common assertions for a merge that must be refused: exit 1, HEAD unmoved,
+// no pick in progress, nothing integrated, the merge named with its short hash
+// and subject, no ready-to-run command, and the plan's non-merge commits listed
+// for information with the sentence that picking them does not reproduce the tip.
+function assertMergeRefused(label, r, PRIMARY, headBefore, spec) {
+  const out = r.stdout + r.stderr;
+  assert.strictEqual(r.status, 1, `${label} FAIL: expected exit 1. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), headBefore, `${label} FAIL: HEAD must not move`);
+  assert.ok(!fs.existsSync(path.join(PRIMARY, '.git', 'CHERRY_PICK_HEAD')), `${label} FAIL: no pick may be in progress`);
+  assert.strictEqual(extractIntegratedHashes(r.stdout).length, 0, `${label} FAIL: nothing may be picked`);
+  assert.ok(/^REFUSED: /m.test(r.stderr), `${label} FAIL: a REFUSED line expected. stderr:\n${r.stderr}`);
+  assert.ok(out.includes(spec.mergeLine), `${label} FAIL: the merge must be named by short hash and subject (${spec.mergeLine}). output:\n${out}`);
+  assert.ok(spec.reason.test(out), `${label} FAIL: the reason must match ${spec.reason}. output:\n${out}`);
+  for (const p of spec.paths || []) assert.ok(out.includes(p), `${label} FAIL: the output must name ${p}. output:\n${out}`);
+  for (const l of spec.listed || []) assert.ok(out.includes(l), `${label} FAIL: the plan's non-merge commit "${l}" must be listed. output:\n${out}`);
+  if ((spec.listed || []).length > 0) {
+    assert.ok(/does not reproduce the branch tip/.test(out), `${label} FAIL: must say picking them one by one does not reproduce the branch tip. output:\n${out}`);
+  }
+  assert.ok(!READY_COMMAND.test(out), `${label} FAIL: no line may be a ready-to-run command. output:\n${out}`);
+}
+
+// Part 23 (3a to 3e) — a merge in a branch plan that is not the automatic
+// merge is refused before any pick, naming the merge, the reason and the paths,
+// with no ready-to-run command. The verdict is the script's own.
+{
+  // 3a — the merge of main keeps main's f.txt and so drops c1's edit.
+  {
+    const { PRIMARY, LINKED } = shapeBase('t1024-branch-23a');
+    commitFile(LINKED, 'f.txt', 'one\ntwo-branch\nthree\n', 'shape 3a c1 edits f.txt');
+    commitFile(PRIMARY, 'other.txt', 'other\n', 'shape 3a main adds other.txt');
+    runGit(['merge', '--no-commit', '--no-ff', 'main'], LINKED);
+    runGit(['checkout', 'main', '--', 'f.txt'], LINKED);
+    runGit(['commit', '-q', '-m', 'shape 3a merge keeping main f.txt'], LINKED);
+    const merge = runGit(['rev-parse', 'HEAD'], LINKED);
+    commitFile(LINKED, 'b.txt', 'b\n', 'shape 3a c2');
+    const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    const r = runIntegrate(['--branch', 't1024-branch-23a'], PRIMARY, baseEnv(PRIMARY));
+    assertMergeRefused('Test 23 (3a)', r, PRIMARY, before, {
+      mergeLine: `${runGit(['rev-parse', '--short', merge], LINKED)} shape 3a merge keeping main f.txt`,
+      reason: /differs from the automatic merge/,
+      paths: ['f.txt'],
+      listed: ['shape 3a c1 edits f.txt', 'shape 3a c2'],
+    });
+    assert.strictEqual(readUtf8(path.join(PRIMARY, 'f.txt')), 'one\ntwo\nthree\n', "Test 23 (3a) FAIL: the target's f.txt must be unchanged");
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  // 3b — an ours-strategy merge of a branch whose commit adds x.txt.
+  {
+    const { PRIMARY, LINKED } = shapeBase('t1024-branch-23b');
+    const base = runGit(['rev-parse', 'HEAD'], LINKED);
+    commitFile(LINKED, 'a.txt', 'a\n', 'shape 3b c1');
+    runGit(['checkout', '-q', '-b', 't1024-x-23b', base], LINKED);
+    commitFile(LINKED, 'x.txt', 'x\n', 'shape 3b x commit adds x.txt');
+    runGit(['checkout', '-q', 't1024-branch-23b'], LINKED);
+    runGit(['merge', '-s', 'ours', '--no-ff', '-q', '-m', 'shape 3b ours merge of x', 't1024-x-23b'], LINKED);
+    const merge = runGit(['rev-parse', 'HEAD'], LINKED);
+    commitFile(LINKED, 'b.txt', 'b\n', 'shape 3b c2');
+    const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    const r = runIntegrate(['--branch', 't1024-branch-23b'], PRIMARY, baseEnv(PRIMARY));
+    assertMergeRefused('Test 23 (3b)', r, PRIMARY, before, {
+      mergeLine: `${runGit(['rev-parse', '--short', merge], LINKED)} shape 3b ours merge of x`,
+      reason: /differs from the automatic merge/,
+      paths: ['x.txt'],
+      listed: ['shape 3b c1', 'shape 3b c2'],
+    });
+    assert.ok(!fs.existsSync(path.join(PRIMARY, 'x.txt')), 'Test 23 (3b) FAIL: x.txt must be absent from the target');
+    tryGit(['branch', '-D', 't1024-x-23b'], PRIMARY);
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  // 3c — both parents change the same line and the merge was resolved by hand.
+  {
+    const { PRIMARY, LINKED } = shapeBase('t1024-branch-23c');
+    commitFile(LINKED, 'f.txt', 'one\ntwo-branch\nthree\n', 'shape 3c c1 edits line 2');
+    commitFile(PRIMARY, 'f.txt', 'one\ntwo-main\nthree\n', 'shape 3c main edits line 2');
+    const merging = tryGit(['merge', '--no-edit', 'main'], LINKED);
+    assert.notStrictEqual(merging.status, 0, 'Test 23 (3c) FIXTURE: the merge must conflict');
+    writeUtf8(path.join(LINKED, 'f.txt'), 'one\ntwo-resolved\nthree\n');
+    runGit(['add', 'f.txt'], LINKED);
+    runGit(['commit', '-q', '-m', 'shape 3c merge resolved by hand'], LINKED);
+    const merge = runGit(['rev-parse', 'HEAD'], LINKED);
+    commitFile(LINKED, 'b.txt', 'b\n', 'shape 3c c2');
+    const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    const r = runIntegrate(['--branch', 't1024-branch-23c'], PRIMARY, baseEnv(PRIMARY));
+    assertMergeRefused('Test 23 (3c)', r, PRIMARY, before, {
+      mergeLine: `${runGit(['rev-parse', '--short', merge], LINKED)} shape 3c merge resolved by hand`,
+      reason: /parents conflict/,
+      paths: ['f.txt'],
+      listed: ['shape 3c c1 edits line 2', 'shape 3c c2'],
+    });
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  // 3d — the merge adds a file neither parent holds.
+  {
+    const { PRIMARY, LINKED, merge } = mergeFixture('t1024-branch-23d', true);
+    const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    const r = runIntegrate(['--branch', 't1024-branch-23d'], PRIMARY, baseEnv(PRIMARY));
+    assertMergeRefused('Test 23 (3d)', r, PRIMARY, before, {
+      mergeLine: `${runGit(['rev-parse', '--short', merge], LINKED)} merge main with its own content`,
+      reason: /differs from the automatic merge/,
+      paths: ['evil.txt'],
+      listed: ['merge fixture c1', 'merge fixture c2'],
+    });
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  // 3e — a merge with three parents.
+  {
+    const { PRIMARY, LINKED } = shapeBase('t1024-branch-23e');
+    const base = runGit(['rev-parse', 'HEAD'], LINKED);
+    commitFile(LINKED, 'a.txt', 'a\n', 'shape 3e c1');
+    commitFile(PRIMARY, 'other.txt', 'other\n', 'shape 3e main commit');
+    runGit(['checkout', '-q', '-b', 't1024-y-23e', base], LINKED);
+    commitFile(LINKED, 'y.txt', 'y\n', 'shape 3e y commit');
+    runGit(['checkout', '-q', 't1024-branch-23e'], LINKED);
+    runGit(['merge', '--no-ff', '-q', '-m', 'shape 3e octopus', 'main', 't1024-y-23e'], LINKED);
+    const merge = runGit(['rev-parse', 'HEAD'], LINKED);
+    assert.strictEqual(runGit(['rev-list', '--parents', '-n1', merge], LINKED).split(' ').length - 1, 3, 'Test 23 (3e) FIXTURE: three parents');
+    commitFile(LINKED, 'b.txt', 'b\n', 'shape 3e c2');
+    const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    const r = runIntegrate(['--branch', 't1024-branch-23e'], PRIMARY, baseEnv(PRIMARY));
+    assertMergeRefused('Test 23 (3e)', r, PRIMARY, before, {
+      mergeLine: `${runGit(['rev-parse', '--short', merge], LINKED)} shape 3e octopus`,
+      reason: /3 parents/,
+      listed: ['shape 3e c1', 'shape 3e c2'],
+    });
+    tryGit(['branch', '-D', 't1024-y-23e'], PRIMARY);
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  // The range form is refused the same way.
+  {
+    const { PRIMARY, LINKED, merge, c2 } = mergeFixture('t1024-branch-23r', true);
+    const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    const base = runGit(['merge-base', 'main', c2], PRIMARY);
+    const r = runIntegrate([`${base}..${c2}`], PRIMARY, baseEnv(PRIMARY));
+    assertMergeRefused('Test 23 (range)', r, PRIMARY, before, {
+      mergeLine: `${runGit(['rev-parse', '--short', merge], LINKED)} merge main with its own content`,
+      reason: /differs from the automatic merge/,
+      paths: ['evil.txt'],
+      listed: ['merge fixture c1', 'merge fixture c2'],
+    });
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  console.log('Test 23 passed: a merge that is not the automatic merge (3a to 3e, range form) is refused before any pick, naming the merge, reason and paths, with no ready-to-run command');
+}
+
+// Part 24 (4) — a merge commit named positionally is refused before any pick,
+// whether or not it is an automatic merge, with no ready-to-run command.
+{
+  for (const withContent of [false, true]) {
+    const { PRIMARY, LINKED, c1, merge } = mergeFixture(`t1024-branch-24-${withContent ? 'c' : 'e'}`, withContent);
+    const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    const r = runIntegrate([c1, merge], PRIMARY, baseEnv(PRIMARY));
+    assert.strictEqual(r.status, 1, `Test 24 FAIL: expected exit 1 (withContent=${withContent}). stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, 'Test 24 FAIL: HEAD must not move');
+    assert.ok(/^REFUSED: /m.test(r.stderr) && r.stderr.includes(runGit(['rev-parse', '--short', merge], LINKED)), `Test 24 FAIL: refusal naming the merge. stderr:\n${r.stderr}`);
+    assert.ok(/named positionally/.test(r.stderr), `Test 24 FAIL: the reason must say it was named positionally. stderr:\n${r.stderr}`);
+    assert.ok(!/is a merge but no -m/.test(r.stderr), 'Test 24 FAIL: the refusal must come from the script, not from git');
+    assert.ok(!READY_COMMAND.test(r.stdout + r.stderr), `Test 24 FAIL: no ready-to-run command. output:\n${r.stdout}${r.stderr}`);
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  console.log('Test 24 passed: a merge commit named positionally is refused before any pick, with no ready-to-run command');
+}
+
+// Part 25 (5) — a branch, a range and positional commits that are all already
+// landed exit 0 with the nothing-to-integrate line, directly followed by the
+// line saying a later-reverted pick still counts as landed.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't1024-branch-25');
+  const base = runGit(['rev-parse', 'HEAD'], LINKED);
+  const a = commitFile(LINKED, 'a.txt', 'a\n', 'landed A');
+  const b = commitFile(LINKED, 'b.txt', 'b\n', 'landed B');
+  const env = baseEnv(PRIMARY);
+  assert.strictEqual(runIntegrate(['--branch', 't1024-branch-25'], PRIMARY, env).status, 0, 'Test 25 FAIL: setup run must land');
+  const head = runGit(['rev-parse', 'HEAD'], PRIMARY);
+  for (const args of [['--branch', 't1024-branch-25'], [`${base}..${b}`], [a, b]]) {
+    const r = runIntegrate(args, PRIMARY, env);
+    assert.strictEqual(r.status, 0, `Test 25 FAIL: ${args.join(' ')} must exit 0. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = r.stdout.split('\n');
+    const idx = lines.findIndex((l) => /nothing to integrate/.test(l));
+    assert.ok(idx >= 0 && /already landed/.test(lines[idx]), `Test 25 FAIL: nothing-to-integrate line saying all were already landed. stdout:\n${r.stdout}`);
+    assert.strictEqual(lines[idx + 1], 'A pick that was later reverted still counts as landed; reverting the revert re-lands it.', `Test 25 FAIL: the revert line must follow directly. stdout:\n${r.stdout}`);
+    assert.strictEqual(lines[idx + 2], 'A commit with the same subject and author time as the commit, plus a record naming it, counts as its pick.', `Test 25 FAIL (T-1047 item 9): the same-subject-and-time line must follow the revert line. stdout:\n${r.stdout}`);
+    assert.strictEqual(lines.filter((l) => /^already landed: /.test(l)).length, 2, `Test 25 FAIL: one line per dropped commit (${args.join(' ')}). stdout:\n${r.stdout}`);
+    const landedLine = lines.find((l) => /^already landed: /.test(l));
+    assert.ok(/\(carried by [0-9a-f]+ landed A\)/.test(landedLine), `Test 25 FAIL: the line names the carrier by short hash and subject. line: ${landedLine}`);
+    assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), head, 'Test 25 FAIL: HEAD must not move');
+  }
+  console.log('Test 25 passed: branch, range and positional forms with everything landed exit 0 with the nothing-to-integrate line and the revert line directly after it');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 26 (security) — only a whole-line origin record naming the FULL hash
+// counts: a record inside a longer line, a shortened hash or a prose mention
+// leaves the commit in the plan; a whole line with the same subject and author
+// time counts. Every decoy has the target's subject and author time, so only
+// the shape of the record differs.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't1024-branch-26');
+  const t = {};
+  for (const [name, file] of [['loose', 'loose.txt'], ['short', 'short.txt'], ['prefixed', 'prefixed.txt'], ['exact', 'exact.txt']]) {
+    t[name] = commitAt(LINKED, file, `${name}\n`, `${name} target subject`, DATE_1);
+  }
+  const decoys = [
+    ['loose', `see (cherry picked from commit ${t.loose}) for background`],
+    ['short', `(cherry picked from commit ${t.short.slice(0, 12)})`],
+    ['prefixed', `note: (cherry picked from commit ${t.prefixed})`],
+    ['exact', `(cherry picked from commit ${t.exact})`],
+  ];
+  for (const [name, record] of decoys) {
+    commitAt(PRIMARY, `decoy-${name}.txt`, 'd\n', `${name} target subject\n\n${record}`, DATE_1);
+  }
+  const r = runIntegrate(['--branch', 't1024-branch-26'], PRIMARY, baseEnv(PRIMARY));
+  assert.strictEqual(r.status, 0, `Test 26 FAIL: expected exit 0. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  const landedLines = r.stdout.split('\n').filter((l) => /^already landed: /.test(l));
+  assert.strictEqual(landedLines.length, 1, `Test 26 FAIL: only the whole-line full-hash record counts. stdout:\n${r.stdout}`);
+  assert.ok(landedLines[0].includes('exact target subject'), `Test 26 FAIL: the exact-line commit is the landed one. line: ${landedLines[0]}`);
+  assert.strictEqual(extractIntegratedHashes(r.stdout).length, 3, `Test 26 FAIL: the three look-alikes must still be picked. stdout:\n${r.stdout}`);
+  assert.strictEqual(r.stdout.split('\n').filter((l) => /^record ignored: /.test(l)).length, 0, 'Test 26 FAIL: a non-record line is not an ignored record');
+  console.log('Test 26 passed: a record inside a longer line, a shortened hash or a prose mention does not count; a whole-line full-hash record with the same subject and author time does');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 27 (10a) — a whole-line record on a commit with a different subject and
+// author time is ignored: the commit is picked, with one line saying so.
+{
+  const PRIMARY = initPrimary();
+  const LINKED_B = addLinkedWorktree(PRIMARY, 't1024-branch-27b');
+  const LINKED_A = addLinkedWorktree(PRIMARY, 't1024-branch-27a');
+  const b1 = commitAt(LINKED_B, 'b.txt', 'b\n', 'b1 subject adds b.txt', DATE_1);
+  commitAt(LINKED_A, 'a.txt', 'a\n', `a1 subject unrelated\n\nsome body text\n\n(cherry picked from commit ${b1})`, DATE_2);
+  const env = baseEnv(PRIMARY);
+  const first = runIntegrate(['--branch', 't1024-branch-27a'], PRIMARY, env);
+  assert.strictEqual(first.status, 0, `Test 27 FAIL: integrating A must succeed. stderr:\n${first.stderr}`);
+  const r = runIntegrate(['--branch', 't1024-branch-27b'], PRIMARY, env);
+  assert.strictEqual(r.status, 0, `Test 27 FAIL: expected exit 0. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.ok(fs.existsSync(path.join(PRIMARY, 'b.txt')), `Test 27 FAIL: b1 must be picked so b.txt is on the target. stdout:\n${r.stdout}`);
+  assert.strictEqual(extractIntegratedHashes(r.stdout).length, 1, `Test 27 FAIL: one integrated line. stdout:\n${r.stdout}`);
+  assert.strictEqual(r.stdout.split('\n').filter((l) => /^already landed: /.test(l)).length, 0, 'Test 27 FAIL: nothing is landed');
+  const ignored = r.stdout.split('\n').filter((l) => /^record ignored: /.test(l));
+  assert.strictEqual(ignored.length, 1, `Test 27 FAIL: one record-ignored line. stdout:\n${r.stdout}`);
+  assert.ok(/a1 subject unrelated/.test(ignored[0]) && /subject or author time differ/.test(ignored[0]), `Test 27 FAIL: the line names the carrier and the cause. line: ${ignored[0]}`);
+  console.log('Test 27 passed: a record on a commit with another subject and author time is ignored; the commit is picked, with one line saying so');
+  cleanupExtra(PRIMARY, LINKED_A);
+  cleanupWorktree(PRIMARY, LINKED_B);
+}
+
+// Part 28 (10b) — through the exported landed test: same subject with another
+// author time is not landed; another subject with the same author time is not
+// landed; both together are.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't1024-branch-28');
+  const x = commitAt(LINKED, 'x.txt', 'x\n', 'predicate subject', DATE_1);
+  const git = runnerFor(PRIMARY);
+  const status = () => integrateModule.landedStatuses([x], git).get(x);
+  assert.strictEqual(status().landed, null, 'Test 28 FAIL: nothing names x yet');
+  const sameSubjectOtherTime = commitAt(PRIMARY, 'c1.txt', 'c\n', `predicate subject\n\n(cherry picked from commit ${x})`, DATE_2);
+  assert.strictEqual(status().landed, null, 'Test 28 FAIL: same subject, different author time must not be landed');
+  assert.deepStrictEqual(status().ignored.map((c) => c.carrier), [sameSubjectOtherTime], 'Test 28 FAIL: that carrier is reported as ignored');
+  commitAt(PRIMARY, 'c2.txt', 'c\n', `another subject\n\n(cherry picked from commit ${x})`, DATE_1);
+  assert.strictEqual(status().landed, null, 'Test 28 FAIL: different subject, same author time must not be landed');
+  assert.strictEqual(status().ignored.length, 2, 'Test 28 FAIL: both carriers are reported as ignored');
+  const both = commitAt(PRIMARY, 'c3.txt', 'c\n', `predicate subject\n\n(cherry picked from commit ${x})`, DATE_1);
+  assert.strictEqual(status().landed && status().landed.carrier, both, 'Test 28 FAIL: same subject and same author time is landed');
+  console.log('Test 28 passed: the landed test needs the whole-line record, the same author time and the same subject');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 29 (11) — the left-endpoint refusal keeps its message and place, and its
+// recorded-as-a-pick-origin condition is the landed test: a mention inside a
+// sentence, or a whole-line record on a commit with another subject, does not
+// excuse it; a left endpoint this command landed still does.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't1024-branch-29');
+  const c1 = commitAt(LINKED, 'a.txt', 'a\n', 'endpoint c1', DATE_1);
+  const c2 = commitAt(LINKED, 'b.txt', 'b\n', 'endpoint c2', DATE_2);
+  commitAt(PRIMARY, 'mention.txt', 'm\n', `mention only\n\nsee (cherry picked from commit ${c1}) in passing`, DATE_1);
+  const env = baseEnv(PRIMARY);
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+  const refused = runIntegrate([`${c1}..${c2}`], PRIMARY, env);
+  assert.strictEqual(refused.status, 1, `Test 29 FAIL: expected exit 1. stdout:\n${refused.stdout}\nstderr:\n${refused.stderr}`);
+  assert.ok(/^REFUSED: range ".*" excludes its left endpoint, which is neither an ancestor of HEAD nor recorded as a pick origin in HEAD's history\./m.test(refused.stderr), `Test 29 FAIL: the existing REFUSED line expected. stderr:\n${refused.stderr}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, 'Test 29 FAIL: HEAD must not move');
+  commitAt(PRIMARY, 'other-subject.txt', 'o\n', `some other subject\n\n(cherry picked from commit ${c1})`, DATE_1);
+  const refusedAgain = runIntegrate([`${c1}..${c2}`], PRIMARY, env);
+  assert.strictEqual(refusedAgain.status, 1, `Test 29 FAIL: a record on a commit with another subject must not excuse the endpoint. stderr:\n${refusedAgain.stderr}`);
+  const landedFirst = runIntegrate([c1], PRIMARY, env);
+  assert.strictEqual(landedFirst.status, 0, `Test 29 FAIL: landing c1 positionally. stderr:\n${landedFirst.stderr}`);
+  const accepted = runIntegrate([`${c1}..${c2}`], PRIMARY, env);
+  assert.strictEqual(accepted.status, 0, `Test 29 FAIL: a left endpoint this command landed is accepted as before. stdout:\n${accepted.stdout}\nstderr:\n${accepted.stderr}`);
+  assert.strictEqual(extractIntegratedHashes(accepted.stdout).length, 1, `Test 29 FAIL: c2 lands. stdout:\n${accepted.stdout}`);
+  console.log('Test 29 passed: the left-endpoint refusal keeps its message and uses the landed test; a left endpoint this command landed is accepted');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 30 (12) — with --branch the source-worktree check runs before every exit
+// that picks nothing.
+{
+  const PRIMARY = initPrimary();
+  const env = baseEnv(PRIMARY);
+  // 12a — everything landed, then an untracked file appears in the source worktree.
+  const LINKED = addLinkedWorktree(PRIMARY, 't1024-branch-30a');
+  commitFile(LINKED, 'a.txt', 'a\n', 'dirty source c1');
+  assert.strictEqual(runIntegrate(['--branch', 't1024-branch-30a'], PRIMARY, env).status, 0, 'Test 30 FIXTURE: first run lands');
+  const head = runGit(['rev-parse', 'HEAD'], PRIMARY);
+  const clean = runIntegrate(['--branch', 't1024-branch-30a'], PRIMARY, env);
+  assert.strictEqual(clean.status, 0, `Test 30 (12c) FAIL: a clean worktree exits 0 as before. stderr:\n${clean.stderr}`);
+  assert.ok(/nothing to integrate/.test(clean.stdout), `Test 30 (12c) FAIL: nothing-to-integrate line. stdout:\n${clean.stdout}`);
+  writeUtf8(path.join(LINKED, 'untracked-notes.txt'), 'not committed\n');
+  const a = runIntegrate(['--branch', 't1024-branch-30a'], PRIMARY, env);
+  assert.strictEqual(a.status, 1, `Test 30 (12a) FAIL: expected exit 1. stdout:\n${a.stdout}\nstderr:\n${a.stderr}`);
+  assert.ok(/^REFUSED: /m.test(a.stderr) && a.stderr.includes(path.basename(LINKED)) && a.stderr.includes('untracked-notes.txt'), `Test 30 (12a) FAIL: REFUSED naming the worktree and the file. stderr:\n${a.stderr}`);
+  assert.ok(/nothing is left to pick/i.test(a.stderr) && /not on the target/.test(a.stderr), `Test 30 (12a) FAIL: must say nothing is left to pick but the file is not on the target. stderr:\n${a.stderr}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), head, 'Test 30 (12a) FAIL: HEAD must not move');
+  // 12b — a branch zero commits ahead whose worktree holds an untracked file.
+  const EMPTY = addLinkedWorktree(PRIMARY, 't1024-branch-30b');
+  const cleanEmpty = runIntegrate(['--branch', 't1024-branch-30b'], PRIMARY, env);
+  assert.strictEqual(cleanEmpty.status, 0, `Test 30 (12c) FAIL: a clean zero-ahead worktree exits 0 as before. stderr:\n${cleanEmpty.stderr}`);
+  assert.ok(/nothing to integrate/.test(cleanEmpty.stdout), `Test 30 (12c) FAIL: nothing-to-integrate wording. stdout:\n${cleanEmpty.stdout}`);
+  writeUtf8(path.join(EMPTY, 'scratch-notes.txt'), 'not committed\n');
+  const b = runIntegrate(['--branch', 't1024-branch-30b'], PRIMARY, env);
+  assert.strictEqual(b.status, 1, `Test 30 (12b) FAIL: expected exit 1. stdout:\n${b.stdout}\nstderr:\n${b.stderr}`);
+  assert.ok(/^REFUSED: /m.test(b.stderr) && b.stderr.includes(path.basename(EMPTY)) && b.stderr.includes('scratch-notes.txt') && /nothing is left to pick/i.test(b.stderr), `Test 30 (12b) FAIL: same refusal. stderr:\n${b.stderr}`);
+  console.log('Test 30 passed: with --branch a dirty source worktree is refused even when nothing is left to pick (all landed, zero ahead); a clean one exits 0 as before');
+  cleanupExtra(PRIMARY, EMPTY);
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 31 (13) — control characters in a printed subject become visible
+// escapes, on the plan line, the already-landed line, the not-picked line and
+// a refusal line; no raw carriage return, bell or escape-sequence byte survives.
+{
+  const EVIL = 'evil\rintegrated: 1234567\x1b]0;PWNED\x07 tail';
+  const assertSafe = (label, out) => {
+    assert.ok(!out.includes('\r'), `${label} FAIL: no raw carriage return. output:\n${JSON.stringify(out)}`);
+    assert.ok(!out.includes('\x07'), `${label} FAIL: no raw bell byte`);
+    assert.ok(!out.includes('\x1b]'), `${label} FAIL: no raw escape-sequence introducer from the subject`);
+    assert.ok(out.includes('\\x0d') && out.includes('\\x1b') && out.includes('\\x07'), `${label} FAIL: visible escapes expected. output:\n${out}`);
+    assert.strictEqual(out.split('\n').filter((l) => /^integrated: 1234567/.test(l)).length, 0, `${label} FAIL: no forged integrated line`);
+  };
+  {
+    const PRIMARY = initPrimary();
+    const LINKED = addLinkedWorktree(PRIMARY, 't1024-branch-31');
+    commitAt(LINKED, 'e.txt', 'e\n', EVIL, DATE_1);
+    const env = baseEnv(PRIMARY);
+    const r = runIntegrate(['--branch', 't1024-branch-31'], PRIMARY, env);
+    assert.strictEqual(r.status, 0, `Test 31 FAIL: plan run. stderr:\n${r.stderr}`);
+    assertSafe('Test 31 (plan line)', r.stdout);
+    const again = runIntegrate(['--branch', 't1024-branch-31'], PRIMARY, env);
+    assert.strictEqual(again.status, 0, 'Test 31 FAIL: re-run');
+    assert.ok(/^already landed: /m.test(again.stdout), 'Test 31 FIXTURE: an already-landed line is printed');
+    assertSafe('Test 31 (already-landed line)', again.stdout);
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  {
+    const { PRIMARY, LINKED } = mergeFixture('t1024-branch-31m', false, EVIL);
+    const r = runIntegrate(['--branch', 't1024-branch-31m'], PRIMARY, baseEnv(PRIMARY));
+    assert.strictEqual(r.status, 0, `Test 31 FAIL: automatic merge run. stderr:\n${r.stderr}`);
+    assert.ok(/^not picked: /m.test(r.stdout), 'Test 31 FIXTURE: a not-picked line is printed');
+    assertSafe('Test 31 (not-picked line)', r.stdout);
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  {
+    const { PRIMARY, LINKED } = mergeFixture('t1024-branch-31r', true, EVIL);
+    const r = runIntegrate(['--branch', 't1024-branch-31r'], PRIMARY, baseEnv(PRIMARY));
+    assert.strictEqual(r.status, 1, 'Test 31 FAIL: refusal run');
+    assertSafe('Test 31 (refusal line)', r.stderr);
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  assert.strictEqual(integrateModule.safeText('a\u0000b\u007fc\u0085d\u009fe'), 'a\\x00b\\x7fc\\x85d\\x9fe', 'Test 31 FAIL: safeText covers U+0000, U+007F, U+0085 and U+009F');
+  assert.strictEqual(integrateModule.safeText('plain subject é'), 'plain subject é', 'Test 31 FAIL: safeText leaves printable text alone');
+  console.log('Test 31 passed: control characters in printed subjects become visible escapes on the plan, already-landed, not-picked and refusal lines');
+}
+
+// Part 31b (T-1047 item 8) — the escape also covers U+2028, U+2029, U+200E,
+// U+200F, U+202A to U+202E and U+2066 to U+2069, shown by a fixture subject
+// carrying every one of them, on the plan line and the already-landed line.
+{
+  const MARKS = ['\u2028', '\u2029', '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069'];
+  const SUBJECT = `bidi ${MARKS.join('|')} end`;
+  const assertEscaped = (label, out) => {
+    for (const m of MARKS) {
+      assert.ok(!out.includes(m), `${label} FAIL: raw U+${m.charCodeAt(0).toString(16)} must not reach the output`);
+      const esc = `\\u${m.charCodeAt(0).toString(16).padStart(4, '0')}`;
+      assert.ok(out.includes(esc), `${label} FAIL: visible escape ${esc} expected. output:\n${JSON.stringify(out)}`);
+    }
+  };
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 't1047-branch-31b');
+  commitAt(LINKED, 'bidi.txt', 'x\n', SUBJECT, DATE_1);
+  const env = baseEnv(PRIMARY);
+  const r = runIntegrate(['--branch', 't1047-branch-31b'], PRIMARY, env);
+  assert.strictEqual(r.status, 0, `Test 31b FAIL: plan run. stderr:\n${r.stderr}`);
+  assertEscaped('Test 31b (plan line)', r.stdout);
+  const again = runIntegrate(['--branch', 't1047-branch-31b'], PRIMARY, env);
+  assert.ok(/^already landed: /m.test(again.stdout), 'Test 31b FIXTURE: an already-landed line is printed');
+  assertEscaped('Test 31b (already-landed line)', again.stdout);
+  assert.strictEqual(integrateModule.safeText('a\u202eb\u2028c'), 'a\\u202eb\\u2028c', 'Test 31b FAIL: safeText form for characters above U+00FF');
+  assert.strictEqual(integrateModule.safeText('caf\u00e9 \u2013 dash and accent stay'), 'caf\u00e9 \u2013 dash and accent stay', 'Test 31b FAIL: characters outside the set are left alone');
+  // T-1028 (criterion 14): invisible characters are shown as visible escapes, astral ones as \u{...}.
+  assert.strictEqual(integrateModule.safeText('a\u200bb\u200cc\u200dd\u2060e\u2064f\ufeffg\ufe0fh'), 'a\\u200bb\\u200cc\\u200dd\\u2060e\\u2064f\\ufeffg\\ufe0fh', 'Test 31c FAIL: zero-width, word-joiner, BOM and variation-selector characters are escaped');
+  assert.strictEqual(integrateModule.safeText('t' + String.fromCodePoint(0xe0041) + String.fromCodePoint(0xe007f) + 'x'), 't\\u{e0041}\\u{e007f}x', 'Test 31c FAIL: Unicode tag characters are escaped in the braced form');
+  assert.strictEqual(integrateModule.safeText('\u2063x'), '\\u2063x', 'Test 31c FAIL: U+2063 is inside the U+2060 to U+2064 range');
+  console.log('Test 31b passed: line and paragraph separators and bidirectional marks in a printed subject become visible escapes');
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 31c (T-1047 criterion 4) — scripts/mavp-operator-integrate.js holds no
+// second copy of the landed test: it imports the library's function, and its
+// source carries neither a definition of it nor the record pattern.
+{
+  const lib = require('./mavp-operator-lib.js');
+  assert.strictEqual(integrateModule.landedStatuses, lib.landedStatuses, 'Test 31c FAIL: the integrate module must expose the library function itself');
+  const src = readUtf8(INTEGRATE_PATH);
+  assert.ok(!/function\s+landedStatuses\s*\(/.test(src), 'Test 31c FAIL: no definition of landedStatuses in the integrate script');
+  assert.ok(!/\^\\\(cherry picked from commit/.test(src), 'Test 31c FAIL: no whole-line record pattern in the integrate script');
+  assert.ok(!/%at%n%s/.test(src), 'Test 31c FAIL: no author-time-and-subject format string in the integrate script');
+  console.log('Test 31c passed: the integrate script imports the one landed test from the library');
+}
+
+// Part 32 (3f) — when git cannot produce the automatic merge, the merge
+// predicate returns cannot-check and the plan is refused naming that reason.
+// Through the predicate with an injected runner, and end to end with a git shim
+// on PATH whose merge-tree call fails.
+{
+  const { PRIMARY, LINKED, c1, merge, c2 } = mergeFixture('t1024-branch-32', false);
+  const real = runnerFor(PRIMARY);
+  const failing = (args) => {
+    if (args[0] === 'merge-tree') throw new Error('merge-tree is unavailable');
+    return real(args);
+  };
+  assert.strictEqual(integrateModule.mergeVerdict(merge, real).kind, 'automatic', 'Test 32 FIXTURE: the real runner sees an automatic merge');
+  const verdict = integrateModule.mergeVerdict(merge, failing);
+  assert.strictEqual(verdict.kind, 'cannot-check', `Test 32 FAIL: a failing merge-tree must give cannot-check, got ${JSON.stringify(verdict)}`);
+  assert.ok(/cannot check/.test(verdict.reason) && /2\.38/.test(verdict.reason), `Test 32 FAIL: the reason names the cause and git 2.38. reason: ${verdict.reason}`);
+  const plan = integrateModule.classifyPlan([c1, merge, c2], new Set(), failing);
+  assert.strictEqual(plan.mergesNotPicked.length, 0, 'Test 32 FAIL: an unchecked merge is never "not picked"');
+  assert.strictEqual(plan.mergeRefusals.length, 1, 'Test 32 FAIL: the plan refuses the unchecked merge');
+  assert.ok(integrateModule.mergeRefusalLines(plan, failing).join('\n').includes('cannot check'), 'Test 32 FAIL: the refusal names the reason');
+
+  const SHIM = fs.mkdtempSync(path.join(os.tmpdir(), 't1024-shim-'));
+  const realGit = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  writeUtf8(path.join(SHIM, 'git'), `#!/bin/sh\nif [ "$1" = "merge-tree" ]; then echo "shim: merge-tree unavailable" >&2; exit 129; fi\nexec "${realGit}" "$@"\n`);
+  fs.chmodSync(path.join(SHIM, 'git'), 0o755);
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+  const env = { ...baseEnv(PRIMARY), PATH: `${SHIM}${path.delimiter}${process.env.PATH}` };
+  const r = runIntegrate(['--branch', 't1024-branch-32'], PRIMARY, env);
+  assert.strictEqual(r.status, 1, `Test 32 FAIL: end to end must exit 1. stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.ok(/cannot check it/.test(r.stderr) && /2\.38/.test(r.stderr), `Test 32 FAIL: the refusal names the reason. stderr:\n${r.stderr}`);
+  assert.strictEqual(runGit(['rev-parse', 'HEAD'], PRIMARY), before, 'Test 32 FAIL: HEAD must not move');
+  console.log('Test 32 passed: a failing merge-tree gives a cannot-check verdict and the plan is refused naming that reason (predicate and end to end)');
+  fs.rmSync(SHIM, { recursive: true, force: true });
+  cleanupWorktree(PRIMARY, LINKED);
+}
+
+// Part 33 (8) — the script header, the usage text and the command doc state the
+// landed test, the automatic-merge test with its git floor, that the merge
+// refusal offers no ready command, the source-worktree check on a run that
+// picks nothing, and the four limits; the combined-diff wording is gone.
+{
+  const REPO = path.resolve(SCRIPTS_DIR, '..');
+  const doc = readUtf8(path.join(REPO, 'docs', 'core', 'OPERATOR_COMMANDS.md'));
+  const start = doc.indexOf('### --integrate');
+  const section = doc.slice(start, doc.indexOf('\n### ', start + 5));
+  const header = readUtf8(INTEGRATE_PATH).split('*/')[0];
+  const usage = spawnSync(NODE_BIN, [INTEGRATE_PATH, '--help'], { encoding: 'utf8' }).stdout;
+  const flat = (t) => t.replace(/\n\s*\*?\s*/g, ' ').replace(/\s+/g, ' ');
+  for (const [label, raw] of [['doc section', section], ['script header', header], ['usage text', usage]]) {
+    const text = flat(raw);
+    for (const [name, re] of [
+      ['landed test: record', /whole-line/i],
+      ['landed test: author timestamp', /author timestamp/i],
+      ['landed test: subject', /same subject/i],
+      ['automatic-merge test', /merge-tree --write-tree/],
+      ['git floor', /2\.38/],
+      ['no ready command', /no ready-to-run command/i],
+      ['source worktree when nothing is left', /even when nothing is left to pick/i],
+      ['limit: reverted', /later reverted still counts as landed/i],
+      ['limit: borrowed subject and time', /another commit's subject and author time/i],
+      ['limit: edited subject', /subject was edited/i],
+      ['limit: non-default merge', /non-default options/i],
+      ['re-run route', /cherry-pick --continue/],
+    ]) {
+      assert.ok(re.test(text), `Test 33 FAIL: the ${label} must state ${name} (${re})`);
+    }
+    assert.ok(!/combined diff/i.test(text), `Test 33 FAIL: the ${label} must no longer mention the combined diff`);
+  }
+  console.log('Test 33 passed: the doc section, the script header and the usage text state the landed test, the automatic-merge test, the no-command refusal, the worktree check and the four limits');
 }

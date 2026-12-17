@@ -60,6 +60,22 @@ const VERIFY_PROVENANCE_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts', 'mavp-publ
 // consumer even though the rule itself is shared.
 const { validateManifestShape } = require(VERIFY_PROVENANCE_SCRIPT_PATH);
 
+// T-1040 — every git invocation of this script is about REPO_ROOT and nothing
+// else. An inherited GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR (or any other
+// GIT_-prefixed variable, e.g. an index file or an object directory) steers
+// git to a different repository, so the protected roots, the preflight's
+// tracked-file list and the HEAD archive would all describe someone else's
+// repository while the output directory is checked against the wrong roots.
+// Each git call therefore runs with every GIT_-prefixed variable removed and
+// with cwd at REPO_ROOT.
+function cleanGitEnv() {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith('GIT_')) env[key] = value;
+  }
+  return env;
+}
+
 function fail(message) {
   console.error(`ERROR: ${message}`);
   process.exit(1);
@@ -101,7 +117,7 @@ function runPreflightCompletenessCheck() {
   const result = require('node:child_process').spawnSync(
     process.execPath,
     [CHECK_SCRIPT_PATH, '--if-canonical'],
-    { cwd: REPO_ROOT, encoding: 'utf8' }
+    { cwd: REPO_ROOT, encoding: 'utf8', env: cleanGitEnv() }
   );
 
   if (result.error) {
@@ -129,6 +145,7 @@ function extractHeadTreeToTemp() {
 
   execFileSync('git', ['archive', '--format=tar', 'HEAD', '-o', tarPath], {
     cwd: REPO_ROOT,
+    env: cleanGitEnv(),
   });
   execFileSync('tar', ['-xf', tarPath, '-C', tempExtractDir]);
   fs.unlinkSync(tarPath);
@@ -215,18 +232,215 @@ function listFilesRecursive(dir) {
   return results;
 }
 
+// T-1040 — resolve a path through its nearest existing ancestor, symlinks
+// included. Walks the raw segments left to right: an existing segment is
+// replaced by its realpath (so a symlinked spelling is seen as what it is,
+// and a ".." after a symlink steps up from the link's TARGET, as the kernel
+// does, not from the link's own parent). A segment that does not exist is
+// held PENDING: later segments pile up behind it, and a ".." pops the newest
+// pending one — so "D/missing/../link/repo" is back on the existing directory
+// D after the parent step and "link" is resolved like any other segment,
+// instead of being appended lexically behind the first missing name (the
+// bypass the second security review found). Whatever is still pending at the
+// end does not exist yet and so cannot be a symlink. A dangling symlink or
+// any error other than "does not exist" cannot be resolved, so it throws and
+// the caller refuses (fail closed).
+//
+// `endsViaSymlink` names the symlink when the path, after trailing separators
+// and "." segments are dropped, ends on a symlink — the spelling whose target
+// the recursive removal would empty while leaving the link in place. A path
+// that merely passes through a symlink higher up (os.tmpdir() goes through
+// /var on macOS) does not set it.
+function resolveDetailed(p) {
+  const raw = path.isAbsolute(p) ? p : `${process.cwd()}${path.sep}${p}`;
+  const segments = raw.split(path.sep).filter((seg) => seg !== '' && seg !== '.');
+  let current = path.parse(raw).root;
+  const pending = [];
+  let endsViaSymlink = null;
+  for (const seg of segments) {
+    if (seg === '..') {
+      if (pending.length > 0) {
+        endsViaSymlink = pending.pop().flagBefore;
+      } else {
+        current = path.dirname(current);
+        endsViaSymlink = null;
+      }
+      continue;
+    }
+    if (pending.length > 0) {
+      pending.push({ seg, flagBefore: endsViaSymlink });
+      endsViaSymlink = null;
+      continue;
+    }
+    const next = path.join(current, seg);
+    let st = null;
+    try {
+      st = fs.lstatSync(next);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    if (st === null) {
+      pending.push({ seg, flagBefore: endsViaSymlink });
+      endsViaSymlink = null;
+      continue;
+    }
+    // Existing entry: realpath throws ENOENT for a dangling symlink, which
+    // propagates — it must not be treated as "does not exist yet".
+    const real = fs.realpathSync.native(next);
+    endsViaSymlink = st.isSymbolicLink() ? next : null;
+    current = real;
+  }
+  const resolved = pending.length > 0 ? path.join(current, ...pending.map((e) => e.seg)) : current;
+  return { resolved, endsViaSymlink };
+}
+
+function resolveThroughNearestAncestor(p) {
+  return resolveDetailed(p).resolved;
+}
+
+function isSameOrInside(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+const SOURCE_REPO_LABEL = 'the source repository';
+
+// T-1040 — the roots that must survive the recursive removal besides
+// REPO_ROOT itself. Run from a LINKED worktree, REPO_ROOT is only that
+// worktree: the primary checkout and the shared git directory (which holds
+// every worktree's history) live elsewhere and are just as destroyable.
+// Asked of git, never guessed from paths; when git cannot name them the
+// caller refuses. In an ordinary checkout both answers land on REPO_ROOT or
+// inside it, so they add no new refusal there.
+function discoverProtectedRoots(repoRoot) {
+  const run = (args) =>
+    execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: cleanGitEnv() });
+  try {
+    const common = path.resolve(repoRoot, run(['rev-parse', '--git-common-dir']).trim());
+    const ownGitDir = path.resolve(repoRoot, run(['rev-parse', '--git-dir']).trim());
+    // The first entry of the porcelain listing is the primary worktree.
+    const firstEntry = run(['worktree', 'list', '--porcelain']).split('\n\n')[0].split('\n');
+    const named = firstEntry.find((line) => line.startsWith('worktree '));
+    if (!common || !named || named.length <= 'worktree '.length) {
+      return { ok: false, reason: 'git could not name the primary checkout and the shared git directory (empty answer)' };
+    }
+    const primary = named.slice('worktree '.length);
+    const isBare = firstEntry.includes('bare');
+    const linked = fs.realpathSync.native(ownGitDir) !== fs.realpathSync.native(common);
+    // A repository whose git directory lives apart from its checkout is
+    // listed under the git directory's own path: git names no checkout at
+    // all, so from a linked worktree the primary cannot be protected.
+    if (linked && !isBare && fs.realpathSync.native(primary) === fs.realpathSync.native(common)) {
+      return {
+        ok: false,
+        reason:
+          'git could not name the primary checkout and the shared git directory ' +
+          `(it lists the git directory ${primary} where the primary checkout should be)`,
+      };
+    }
+    return {
+      ok: true,
+      roots: [
+        { label: 'the primary checkout of the source repository', path: primary },
+        { label: 'the shared git directory of the source repository', path: common },
+      ],
+    };
+  } catch (err) {
+    return { ok: false, reason: `git could not name the primary checkout and the shared git directory: ${err.message}` };
+  }
+}
+
+// T-1040 — THE output-directory check. main() empties the output directory
+// recursively, so the output path must never be a protected root (the source
+// repository, plus whatever extraRoots names), lie inside one, or CONTAIN one
+// (an ancestor passes a startsWith check and would be emptied with the
+// repository in it). All paths are resolved through their nearest existing
+// ancestor with realpath first, so a symlinked spelling of any of those
+// relations is recognised too. An output path whose LAST component is itself
+// a symlink is refused outright: the removal would empty the link's target
+// and leave the link, which no relation above describes. Returns
+// { ok: true, ... } or { ok: false, relation, ... } where relation is
+// 'equals' | 'inside' | 'contains' | 'symlink' | 'unresolvable'; never exits,
+// so the test can drive it against throwaway paths.
+function checkOutputDir(outPath, repoRoot, extraRoots = []) {
+  const roots = [{ label: SOURCE_REPO_LABEL, path: repoRoot }, ...extraRoots];
+  let out;
+  let resolvedRoots;
+  try {
+    resolvedRoots = roots.map((r) => ({ label: r.label, resolved: resolveThroughNearestAncestor(r.path) }));
+    out = resolveDetailed(outPath);
+  } catch (err) {
+    return { ok: false, relation: 'unresolvable', detail: err.message };
+  }
+  const resolvedOut = out.resolved;
+  // Every root is tested; when several refuse, the most specific relation is
+  // reported (equals, then inside, then contains), earlier roots first.
+  const rank = { equals: 0, inside: 1, contains: 2 };
+  let refusal = null;
+  for (const root of resolvedRoots) {
+    const base = { resolvedOut, resolvedRoot: root.resolved, label: root.label };
+    let relation = null;
+    if (resolvedOut === root.resolved) relation = 'equals';
+    else if (isSameOrInside(resolvedOut, root.resolved)) relation = 'inside';
+    else if (isSameOrInside(root.resolved, resolvedOut)) relation = 'contains';
+    if (relation && (refusal === null || rank[relation] < rank[refusal.relation])) {
+      refusal = { ok: false, relation, ...base };
+    }
+  }
+  if (refusal) return refusal;
+  if (out.endsViaSymlink) {
+    return { ok: false, relation: 'symlink', resolvedOut, link: out.endsViaSymlink };
+  }
+  return { ok: true, resolvedOut, resolvedRoot: resolvedRoots[0].resolved };
+}
+
+function outputDirRefusalMessage(outPath, check) {
+  const shown = check.resolvedOut && check.resolvedOut !== outPath ? `${outPath} (resolves to ${check.resolvedOut})` : outPath;
+  switch (check.relation) {
+    case 'equals':
+      return `refusing to assemble into ${check.label}: ${shown}`;
+    case 'inside':
+      return `refusing to assemble into a path inside ${check.label}: ${shown}`;
+    case 'contains':
+      return (
+        `refusing to assemble into a path that contains ${check.label}: ${shown}. ` +
+        'The output directory is emptied recursively before assembling, so it would be deleted with it.'
+      );
+    case 'symlink':
+      return (
+        `refusing to assemble into a symbolic link: ${check.link} (resolves to ${check.resolvedOut}). ` +
+        'The output directory is emptied recursively, which would empty the link target and leave the link. ' +
+        'Pass the real directory instead.'
+      );
+    default:
+      return `refusing to assemble: could not resolve the output path ${outPath} (${check.detail}).`;
+  }
+}
+
 function main() {
   const outDirArg = process.argv[2];
   if (!outDirArg) {
     console.error('Usage: node scripts/mavp-publish-assemble.js <out-dir>');
     process.exit(1);
   }
-  const outDir = path.resolve(outDirArg);
+  const outArgResolved = path.resolve(outDirArg);
 
-  // Guardrail: never assemble into the mavericks repo itself.
-  if (outDir === REPO_ROOT || outDir.startsWith(REPO_ROOT + path.sep)) {
-    fail(`refusing to assemble into a path inside the source repo: ${outDir}`);
+  // Guardrail (T-1040): never assemble into the repo itself, a path inside it,
+  // or a path that contains it — realpath-resolved, symlinks included — nor
+  // into the primary checkout or shared git directory when run from a linked
+  // worktree, nor into a symlink. Runs before anything is read, run or deleted.
+  const protectedRoots = discoverProtectedRoots(REPO_ROOT);
+  if (!protectedRoots.ok) {
+    fail(`refusing to assemble: ${protectedRoots.reason}. Without them the output directory cannot be proven safe to empty.`);
   }
+  const outCheck = checkOutputDir(outDirArg, REPO_ROOT, protectedRoots.roots);
+  if (!outCheck.ok) {
+    fail(outputDirRefusalMessage(outArgResolved, outCheck));
+  }
+  // Everything below empties, creates and fills THIS path — the realpath the
+  // check just validated, never the lexical spelling (a ".." after a symlink
+  // means a different directory lexically than it does on disk).
+  const outDir = outCheck.resolvedOut;
 
   // T-550 — loadManifest() already refused above (via validateManifestShape)
   // on any malformed shape, so `manifest.ship`/`manifest.reset` are read
@@ -246,6 +460,19 @@ function main() {
   try {
     // Fresh output directory — remove any stale prior contents so the
     // post-assembly completeness check reflects only this run's output.
+    // T-1040: the check repeated on the final path, directly before the
+    // recursive removal — nothing between the first check and here may have
+    // changed what this path is.
+    const finalCheck = checkOutputDir(outDir, REPO_ROOT, protectedRoots.roots);
+    if (!finalCheck.ok) {
+      fail(outputDirRefusalMessage(outDir, finalCheck));
+    }
+    if (finalCheck.resolvedOut !== outDir) {
+      fail(
+        `refusing to assemble: the output path ${outDir} changed while the run was in progress ` +
+          `and now resolves to ${finalCheck.resolvedOut}. Nothing was removed.`
+      );
+    }
     fs.rmSync(outDir, { recursive: true, force: true });
     fs.mkdirSync(outDir, { recursive: true });
 
@@ -253,7 +480,11 @@ function main() {
     for (const shipPath of ship) {
       const srcPath = resolveContained(tempExtractDir, shipPath, 'ship source path');
       if (!pathExists(srcPath)) {
-        fail(`ship path "${shipPath}" not found in HEAD tree extraction — manifest/index mismatch.`);
+        fail(
+          `ship path "${shipPath}" is registered in the manifest but is not in the committed HEAD tree. ` +
+            'The assembler reads committed content only (git archive HEAD), so a file that is only staged or only on disk is invisible to it. ' +
+            'Commit the file together with its manifest entry, or remove the entry from the manifest.'
+        );
       }
       const destPath = resolveContained(outDir, shipPath, 'ship destination path');
       copyFile(srcPath, destPath);
@@ -266,7 +497,9 @@ function main() {
       const srcPath = resolveContained(tempExtractDir, starterPath, 'reset starter path');
       if (!pathExists(srcPath)) {
         fail(
-          `reset starter "${starterPath}" (for destination "${destPath}") not found in HEAD tree extraction.`
+          `reset starter "${starterPath}" (for destination "${destPath}") is not in the committed HEAD tree. ` +
+            'The assembler reads committed content only (git archive HEAD), so a starter that is only staged or only on disk is invisible to it. ' +
+            'Commit the starter together with its manifest entry, or remove the entry from the manifest.'
         );
       }
       const resolvedDestPath = resolveContained(outDir, destPath, 'reset destination path');
@@ -316,7 +549,7 @@ function main() {
 // check-publish-manifest.js. CLI behavior (`node scripts/mavp-publish-assemble.js
 // <out-dir>`) is unchanged: main() still runs unconditionally when this file
 // is executed directly.
-module.exports = { resolveContained, pathExists, copyFile, listFilesRecursive };
+module.exports = { resolveContained, pathExists, copyFile, listFilesRecursive, checkOutputDir, resolveThroughNearestAncestor, discoverProtectedRoots };
 
 if (require.main === module) {
   main();

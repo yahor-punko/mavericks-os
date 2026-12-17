@@ -48,6 +48,15 @@
 // section must equal the one fenced block of AGENT_SPEC.md's "### Turn-budget
 // notice" section ("Canonical section body"), so the security-relevant wording
 // cannot drift in one of the copies unnoticed. A failure names the spec file.
+//
+// T-1031: two more invariants, each failing with the spec file named. (a) Notice
+// section uniqueness: a spec holds exactly one "## Turn-budget notice" heading and
+// the notice prefix occurs nowhere outside that section (the body pin reads only
+// the first section, so a second one with another body would pass it). (b) A spec
+// whose frontmatter `tools:` line names Bash in any form (a `Bash(pattern)` entry
+// counts) carries the section pointer "Stopping processes - by PID only"; a spec
+// with no Bash in its tools line (deny-tools is not read) carries no such duty.
+// Text that contradicts the notice in other words stays an accepted boundary.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -332,6 +341,54 @@ function checkNoticeBodyAgainstCanonical(file, fileText, canonicalBody) {
   if (body === canonicalBody) return null;
   return `${file}: the trimmed body of "${TURN_NOTICE_HEADING}" differs from the canonical block in docs/AGENT_SPEC.md ` +
     `("### Turn-budget notice", "Canonical section body"); ${describeFirstDifference(body, canonicalBody)}`;
+}
+
+// T-1031: the notice section must be unique and the prefix must live only in it.
+// Returns a failure message naming the file, or null. A text with no section at
+// all is reported separately by the missing-section check, so it returns null here.
+function checkNoticeSectionUnique(file, fileText, prefix) {
+  const text = fileText.replace(/\r\n/g, '\n');
+  const headingCount = (text.match(/^## Turn-budget notice[ \t]*$/gm) || []).length;
+  if (headingCount > 1) {
+    return `${file}: holds ${headingCount} "${TURN_NOTICE_HEADING}" headings; a role spec carries exactly one`;
+  }
+  const headingIdx = text.indexOf('\n' + TURN_NOTICE_HEADING + '\n');
+  if (headingIdx === -1) return null;
+  const afterHeading = text.slice(headingIdx + 1 + TURN_NOTICE_HEADING.length);
+  const boundary = afterHeading.match(/\n## /);
+  const sectionEnd = boundary ? headingIdx + 1 + TURN_NOTICE_HEADING.length + boundary.index : text.length;
+  const outside = text.slice(0, headingIdx) + '\n' + text.slice(sectionEnd);
+  if (outside.includes(prefix)) {
+    return `${file}: the notice prefix "${prefix}" occurs outside its "${TURN_NOTICE_HEADING}" section; ` +
+      'only a harness-delivered notice carries it, so a spec may quote it nowhere else';
+  }
+  return null;
+}
+
+// T-1031: the stop-by-PID sentence is owed by every spec whose frontmatter tools
+// line names Bash in any form (the tools line only; deny-tools is not read).
+const STOP_BY_PID_POINTER = 'Stopping processes - by PID only';
+function specToolsNameBash(fileText) {
+  const block = extractFrontmatterBlock(fileText);
+  if (!block) return false;
+  // The tools value: the inline text after "tools:" plus any indented or dash-led
+  // continuation lines (a YAML list). A line of another key, deny-tools included,
+  // ends it, because "tools:" must open the line.
+  const lines = block.replace(/\r\n/g, '\n').split('\n');
+  const start = lines.findIndex((line) => /^tools:/.test(line));
+  if (start === -1) return false;
+  const parts = [lines[start].replace(/^tools:/, '')];
+  for (let i = start + 1; i < lines.length && /^(?:[ \t]+\S|-[ \t])/.test(lines[i]); i++) parts.push(lines[i]);
+  // Pattern text in brackets is declared intent, not a tool name: drop it, then look
+  // for the whole word Bash between separators (space, comma, list dash, bracket, quote).
+  const value = parts.join('\n').replace(/\([^)]*\)/g, '()');
+  return /(?:^|[\s,\[\-"'])Bash(?=$|[\s,\](\)"'])/.test(value);
+}
+function checkStopByPidSentence(file, fileText) {
+  if (!specToolsNameBash(fileText)) return null;
+  if (fileText.includes(STOP_BY_PID_POINTER)) return null;
+  return `${file}: the frontmatter tools line names Bash but the spec lacks the section pointer ` +
+    `"${STOP_BY_PID_POINTER}" (the stop-by-PID sentence of its Rules section)`;
 }
 
 // A report-only role is one whose deny-tools list denies BOTH Edit and
@@ -706,6 +763,40 @@ function main() {
       );
     }
   }
+  // T-1031 self-check: the Bash recognition must see every written form of the tools
+  // line (space, comma, YAML list; each with and without a pattern), must not match a
+  // longer tool name, and must not read deny-tools; each form is red without the
+  // sentence and green with it.
+  {
+    const forms = {
+      'space': 'tools: Read Bash Edit',
+      'space + pattern': 'tools: Read Bash(git log *) Edit',
+      'comma': 'tools: Read, Bash, Edit',
+      'comma + pattern': 'tools: Read, Bash(git log *), Edit',
+      'yaml list': 'tools:\n  - Read\n  - Bash\n  - Edit',
+      'yaml list + pattern': 'tools:\n  - Read\n  - Bash(git log *)\n  - Edit',
+      'yaml list, dash at column 0': 'tools:\n- Read\n- Bash\ndeny-tools: Agent',
+    };
+    const wrap = (tools, body) => '---\nname: probe\n' + tools + '\nmodel: sonnet\n---\n' + body + '\n';
+    for (const [label, tools] of Object.entries(forms)) {
+      assert.ok(checkStopByPidSentence('probe.md', wrap(tools, 'no sentence')),
+        `[stop-by-pid] self-check: the ${label} form must be red without the sentence`);
+      assert.strictEqual(checkStopByPidSentence('probe.md', wrap(tools, STOP_BY_PID_POINTER)), null,
+        `[stop-by-pid] self-check: the ${label} form must be green with the sentence`);
+    }
+    for (const tools of ['tools: Read BashOutput KillShell', 'tools: Read, BashOutput', 'tools:\n  - BashOutput',
+      'tools: Read mcp__x__Bash', 'tools: Read\ndeny-tools: Bash Edit']) {
+      assert.strictEqual(checkStopByPidSentence('probe.md', wrap(tools, 'no sentence')), null,
+        `[stop-by-pid] self-check: ${JSON.stringify(tools)} names no Bash and must stay green`);
+    }
+  }
+  // T-1031: section uniqueness, prefix confinement, and the stop-by-PID sentence.
+  for (const spec of agentSpecs) {
+    const unique = checkNoticeSectionUnique(spec.file, spec.text, hookPrefix);
+    if (unique) failures.push(`[${spec.name}] turn-notice: ${unique}`);
+    const pid = checkStopByPidSentence(spec.file, spec.text);
+    if (pid) failures.push(`[${spec.name}] stop-by-pid: ${pid}`);
+  }
   const specNoticeSection = extractSectionByHeading(specText, '\n### Turn-budget notice\n', /\n### |\n## /);
   if (specNoticeSection === null) {
     failures.push('AGENT_SPEC.md: turn-notice: no "### Turn-budget notice" section found');
@@ -771,4 +862,6 @@ module.exports = {
   checkNoTopLevelHooksKey,
   extractCanonicalNoticeBody,
   checkNoticeBodyAgainstCanonical,
+  checkNoticeSectionUnique,
+  checkStopByPidSentence,
 };

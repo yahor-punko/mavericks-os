@@ -7,13 +7,14 @@
 // hook is made inert without editing it:
 //   - the validator: the fixture has no scripts/mavp-validator.js, so the hook
 //     falls through to MAVERICKS_HOME, pinned to a stub whose
-//     scripts/mavp-validator.js exits 0 (silent);
+//     scripts/mavp-validator.js prints the report header and exits 0 (T-1049: a
+//     validator that prints no header gave no verdict and the hook now blocks);
 //   - the manifest, frozen-changelog and private-names stanzas are each gated
 //     on a scripts/<checker>.js that the fixture does not contain, so they are
 //     no-ops.
 // The only variable is therefore .claude/hooks/pre-commit.local.
 //
-// Cases: (a) absent -> exit 0, no output; (b) present+executable, exits 0 ->
+// Cases: (a) absent -> exit 0, the hook adds nothing to the stand-in's output; (b) present+executable, exits 0 ->
 // exit 0; (c) present+executable, exits 1 -> exit 1 and the COMMIT BLOCKED
 // line; (d) present, not executable -> exit 0 plus a chmod warning.
 //
@@ -26,12 +27,14 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const HOOK = path.resolve(__dirname, '..', '.claude', 'hooks', 'pre-commit');
+const { VALIDATOR_REPORT_HEADER } = require('./mavp-operator-lib.js');
+const STAND_IN_OUTPUT = `${VALIDATOR_REPORT_HEADER}\n`;
 const BLOCKED_LINE = 'COMMIT BLOCKED: project pre-commit.local failed (see message above)';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mavp-t788-hook-'));
 const stubHome = path.join(root, 'stub-framework');
 fs.mkdirSync(path.join(stubHome, 'scripts'), { recursive: true });
-fs.writeFileSync(path.join(stubHome, 'scripts', 'mavp-validator.js'), 'process.exit(0);\n');
+fs.writeFileSync(path.join(stubHome, 'scripts', 'mavp-validator.js'), `process.stdout.write(${JSON.stringify(STAND_IN_OUTPUT)});\nprocess.exit(0);\n`);
 
 function makeFixture(name, localBody, mode) {
   const dir = path.join(root, name);
@@ -54,12 +57,12 @@ function runHook(dir) {
 }
 
 try {
-  // (a) absent: no behaviour change, no output.
+  // (a) absent: no behaviour change, nothing added to the stand-in's output.
   {
     const r = runHook(makeFixture('absent', null, 0));
     assert.strictEqual(r.code, 0, `(a) expected exit 0, got ${r.code}: ${r.out}`);
-    assert.strictEqual(r.out, '', `(a) expected no output when pre-commit.local is absent, got: ${JSON.stringify(r.out)}`);
-    console.log('Test (a) passed: absent pre-commit.local -> exit 0, no output');
+    assert.strictEqual(r.out, STAND_IN_OUTPUT, `(a) expected only the stand-in's output when pre-commit.local is absent, got: ${JSON.stringify(r.out)}`);
+    console.log("Test (a) passed: absent pre-commit.local -> exit 0, the hook adds nothing to the stand-in's output");
   }
 
   // (b) executable, exits 0: the file really ran (marker) and the hook exits 0.

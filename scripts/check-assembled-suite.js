@@ -57,6 +57,11 @@
 //      receipt written from a tree that matches no commit would be a claim
 //      about content that was never assembled; the disk manifest the assembler
 //      reads would also differ from HEAD's).
+//   1b. Removes any receipt left by an earlier run (T-1041), after the checks
+//      above and before anything below can fail: a receipt earned by an
+//      earlier green run at this commit must not survive a later run at the
+//      same commit that is red, vacuous, unreadable, crashed or killed. From
+//      here on, no receipt exists until step 7 writes a fresh one.
 //   2. Assembles the mirror-shaped tree via scripts/mavp-publish-assemble.js
 //      (which sources every byte from HEAD, never from the working disk).
 //   3. `git init` + one commit inside that tree, so the inner suite runs in a
@@ -120,6 +125,16 @@ function log(message) {
 function fail(message) {
   console.error(`\nFAIL: ${message}`);
   process.exit(1);
+}
+
+// Stated by every non-green exit that comes after the previous receipt was
+// removed (T-1041), so the operator never reads a red run as "the old receipt
+// is still good".
+const NO_RECEIPT_NOW =
+  'No receipt exists now: the previous one was removed when this run started and none was written.';
+
+function failNoReceipt(message) {
+  fail(`${message} ${NO_RECEIPT_NOW}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -375,10 +390,39 @@ function assertCleanSourceRepo() {
     console.error(status);
     fail(
       'the receipt this script writes names a COMMIT, so it must be produced from a tree that matches ' +
-        'one — commit or stash first. (mavp-publish-build.js refuses on a dirty source repo for the same ' +
-        'reason, so a receipt earned here would be unusable there anyway.)'
+        'one. Clear the changes above first: commit them, or stash them with untracked files included ' +
+        '(git stash push --include-untracked; a plain git stash leaves untracked files behind, and the ' +
+        'porcelain check counts them). (mavp-publish-build.js refuses on a dirty source repo for the same ' +
+        'reason, so a receipt earned here would be unusable there anyway.) The existing receipt, if any, ' +
+        'was left untouched by this refusal.'
     );
   }
+}
+
+/**
+ * Removes the receipt an earlier run left (T-1041). Called after the clean-tree
+ * and HEAD checks and before the assemble step: a run that is refused up front
+ * leaves the receipt alone, and any run that gets past this point and does not
+ * end green leaves none, so a receipt earned by an earlier green run at the
+ * same commit cannot outlive a later run that did not finish green.
+ * Exported for the test; main() is the only caller.
+ */
+function removePreviousReceipt(repoRoot) {
+  const receiptPath = receiptPathFor(repoRoot);
+  try {
+    fs.rmSync(receiptPath, { force: true });
+  } catch (err) {
+    fail(
+      `could not remove the previous receipt at ${receiptPath} (${err.code || err.message}) — a run that ` +
+        'cannot invalidate the old receipt must not go on, so it is refused. The old receipt may still be there.'
+    );
+    return false;
+  }
+  if (fs.existsSync(receiptPath)) {
+    fail(`the previous receipt at ${receiptPath} is still present after removal — refusing to run.`);
+    return false;
+  }
+  return true;
 }
 
 function main() {
@@ -399,6 +443,9 @@ function main() {
   }
   log(`Source HEAD: ${head}`);
 
+  removePreviousReceipt(REPO_ROOT);
+  log('Previous receipt removed (if there was one); a new one is written only by a green run.');
+
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mavp-assembled-suite-'));
   tempRootForCleanup = tempRoot;
   const assembledDir = path.join(tempRoot, 'tree');
@@ -413,16 +460,16 @@ function main() {
     stdio: 'inherit',
   });
   if (assembleResult.error || assembleResult.status !== 0) {
-    fail(`assemble step failed (${assembleResult.error ? assembleResult.error.message : `exit ${assembleResult.status}`}).`);
+    failNoReceipt(`assemble step failed (${assembleResult.error ? assembleResult.error.message : `exit ${assembleResult.status}`}).`);
   }
 
   const assembledFileCount = countFilesRecursive(assembledDir);
   const assembledTestFiles = countAssembledTestFiles(assembledDir);
   log(`\nAssembled tree: ${assembledFileCount} file(s), ${assembledTestFiles} scripts/test-*.js file(s).`);
   if (assembledTestFiles === 0) {
-    fail(
+    failNoReceipt(
       'the assembled tree contains ZERO scripts/test-*.js files — there is no suite to run there, so a ' +
-        'green result would certify nothing. Refusing to write a receipt.'
+        'green result would certify nothing.'
     );
   }
 
@@ -436,7 +483,7 @@ function main() {
     gitInTree(assembledDir, ['add', '-A']);
     gitInTree(assembledDir, ['commit', '-q', '-m', 'assembled tree under test']);
   } catch (err) {
-    fail(`could not initialise a git repo in the assembled tree: ${err.stderr || err.message}`);
+    failNoReceipt(`could not initialise a git repo in the assembled tree: ${err.stderr || err.message}`);
   }
   const innerHead = headCommitOf(assembledDir);
   log(`Assembled tree committed at ${innerHead}.`);
@@ -444,7 +491,7 @@ function main() {
   log('\n=== Step 3/5: run the ASSEMBLED tree\'s own scripts/run-tests.js ===');
   const innerRunTests = path.join(assembledDir, 'scripts', 'run-tests.js');
   if (!fs.existsSync(innerRunTests)) {
-    fail(`the assembled tree has no scripts/run-tests.js at ${innerRunTests} — nothing to run.`);
+    failNoReceipt(`the assembled tree has no scripts/run-tests.js at ${innerRunTests} — nothing to run.`);
   }
   log(`This takes several minutes. Live output: tail -f ${logPath}`);
   const logFd = fs.openSync(logPath, 'w');
@@ -462,13 +509,13 @@ function main() {
   log(innerOutput.trimEnd());
   log('--- end inner suite output ---');
   if (innerResult.error) {
-    fail(`could not run the assembled tree's run-tests.js: ${innerResult.error.message}`);
+    failNoReceipt(`could not run the assembled tree's run-tests.js: ${innerResult.error.message}`);
   }
 
   log('\n=== Step 4/5: parse the summary + anti-vacuity assertions ===');
   const parsed = parseSuiteSummary(innerOutput);
   if (!parsed.ok) {
-    fail(
+    failNoReceipt(
       `${parsed.reason} (runner exit ${innerResult.status}). The full inner output is above and at ` +
         `${logPath}. A run whose summary cannot be read is a RED, never a pass.`
     );
@@ -481,10 +528,10 @@ function main() {
   // runner reports is checked against the test files actually present in the
   // tree — not merely trusted.
   if (parsed.total < assembledTestFiles) {
-    fail(
+    failNoReceipt(
       `ANTI-VACUITY: the inner suite reported ${parsed.total} test file(s) but the assembled tree contains ` +
         `${assembledTestFiles} scripts/test-*.js file(s) — the run did not cover the shipped suite ` +
-        '(a filter, a discovery regression, or a truncated run). Refusing to write a receipt.'
+        '(a filter, a discovery regression, or a truncated run).'
     );
   }
   log(`Anti-vacuity OK: reported total ${parsed.total} >= ${assembledTestFiles} assembled test file(s).`);
@@ -500,10 +547,10 @@ function main() {
     console.error(`\nAssembled tree kept for inspection: ${assembledDir}`);
     console.error(`Inner suite log: ${logPath}`);
     keepTempRoot = true; // never delete the evidence of a red run
-    fail(
+    failNoReceipt(
       `${parsed.summaryLine} — this is exactly what the public mirror's CI would report after a push. ` +
         'Fix the failing test(s) so they hold in BOTH environment classes (canonical repo AND ' +
-        'mirror-shaped assembled tree), then re-run this script. No receipt was written.'
+        'mirror-shaped assembled tree), then re-run this script.'
     );
     return;
   }
@@ -539,6 +586,8 @@ module.exports = {
   writeReceipt,
   writeReceiptForHead,
   headCommitOf,
+  removePreviousReceipt,
+  NO_RECEIPT_NOW,
   parseSuiteSummary,
   countAssembledTestFiles,
 };

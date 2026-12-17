@@ -57,6 +57,13 @@ HANDOFF.md
 # untracked AND ignored so `git status --porcelain` stays clean.
 .mavp/push-journal.jsonl
 
+# Saved report of the last --close-session (T-1027) — the printed output of the
+# last real close, bound to its close commit by its first line and shown again
+# by a re-run with nothing changed. Untracked AND ignored so `git status
+# --porcelain` stays clean (the already-closed check reads tracked files only,
+# and the publish scripts require a clean status).
+.mavp/close-session-report.txt
+
 # Session-transcript archive (opt-in, --transcript-archive) — privacy-sensitive
 # full session content, local-disk only, never git-tracked
 .mavp/transcripts/

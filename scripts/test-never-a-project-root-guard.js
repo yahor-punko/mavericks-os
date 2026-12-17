@@ -840,4 +840,96 @@ function envFor(root, extra) {
   fs.rmSync(target, { recursive: true, force: true });
 }
 
-console.log('\nAll T-624/T-670/T-743 assertions passed.');
+// ---------------------------------------------------------------------------
+// Part 22 — T-1026: refusal line ORDER. For every discriminator the remedy is
+// the second line (right after REFUSED), the override line is the LAST line
+// and says it is not the fix for a wrong directory, on BOTH stdout and
+// stderr. The two worktree discriminators address both readers (coordinator:
+// run from the primary; sub-agent: do not run, report the change). The
+// returned object and the override behaviour are unchanged.
+// ---------------------------------------------------------------------------
+{
+  const PRIMARY = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 't1026-primary-')));
+  initGitRepoWithCommit(PRIMARY);
+  writeAdoptedProcessState(PRIMARY, 'T-1026 primary fixture');
+  const LINKED = fs.mkdtempSync(path.join(os.tmpdir(), 't1026-linked-'));
+  fs.rmdirSync(LINKED);
+  runGit(['worktree', 'add', '-q', LINKED, '-b', 't1026-linked-branch'], PRIMARY);
+  writeAdoptedProcessState(LINKED, 'T-1026 linked fixture');
+
+  const PLACEHOLDER = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 't1026-placeholder-')));
+  writeUtf8(path.join(PLACEHOLDER, 'PROCESS_STATE.json'), JSON.stringify({ mavericks_version: NEVER_PROJECT_VERSION_PLACEHOLDER, wave: 1 }));
+
+  const FAKE_HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 't1026-home-')));
+  const DOT_MAVERICKS = path.join(FAKE_HOME, '.mavericks');
+  fs.mkdirSync(DOT_MAVERICKS);
+
+  const CMD = '--set-status';
+  const cases = [
+    { name: 'placeholder', root: PLACEHOLDER, opts: { homeDir: FAKE_HOME, cwd: FAKE_HOME }, worktree: false },
+    { name: 'dot_mavericks', root: DOT_MAVERICKS, opts: { homeDir: FAKE_HOME, cwd: FAKE_HOME }, worktree: false },
+    { name: 'linked_worktree', root: LINKED, opts: { homeDir: FAKE_HOME, cwd: FAKE_HOME }, worktree: true },
+    { name: 'caller_in_linked_worktree', root: PRIMARY, opts: { homeDir: FAKE_HOME, cwd: LINKED }, worktree: true },
+  ];
+
+  for (const c of cases) {
+    const noEnv = { ...c.opts, env: {} };
+    const expectedCheck = checkNeverAProjectRoot(c.root, noEnv);
+    assert.strictEqual(expectedCheck.discriminator, c.name, `Test 22 setup FAIL: ${c.name} fixture must trigger its own discriminator, got ${expectedCheck.discriminator}`);
+
+    let result;
+    const captured = captureStdoutAndStderr(() => { result = guardMutatingRoot(c.root, CMD, noEnv); });
+
+    // Returned object: exactly the three keys, same values as before T-1026.
+    assert.deepStrictEqual(result, { blocked: true, discriminator: c.name, resolvedRoot: expectedCheck.resolvedRoot }, `Test 22 FAIL (${c.name}): returned object must be { blocked, discriminator, resolvedRoot } only`);
+
+    assert.strictEqual(captured.out, captured.err, `Test 22 FAIL (${c.name}): stdout and stderr must carry the same refusal text`);
+    for (const [stream, text] of [['stdout', captured.out], ['stderr', captured.err]]) {
+      const lines = text.replace(/\n$/, '').split('\n');
+      assert.ok(lines[0].startsWith('REFUSED: '), `Test 22 FAIL (${c.name}, ${stream}): line 1 must be the REFUSED line:\n${text}`);
+      assert.ok(/^ {2}remedy: /.test(lines[1]), `Test 22 FAIL (${c.name}, ${stream}): line 2 must be the remedy line:\n${text}`);
+      assert.strictEqual(lines.filter((l) => /^ {2}remedy: /.test(l)).length, 1, `Test 22 FAIL (${c.name}, ${stream}): exactly one remedy line`);
+      const last = lines[lines.length - 1];
+      assert.ok(/^ {2}override /.test(last) && last.includes(NEVER_PROJECT_ROOT_OVERRIDE_ENV), `Test 22 FAIL (${c.name}, ${stream}): the override line must be the LAST line:\n${text}`);
+      assert.ok(last.includes('not the fix for a wrong directory'), `Test 22 FAIL (${c.name}, ${stream}): the override line must say it is not the fix for a wrong directory:\n${text}`);
+      assert.strictEqual(lines.filter((l) => l.includes(NEVER_PROJECT_ROOT_OVERRIDE_ENV)).length, 1, `Test 22 FAIL (${c.name}, ${stream}): the override variable is named on the last line only`);
+      assert.ok(lines.some((l) => l.startsWith('  resolved path: ')) && lines.some((l) => l.startsWith('  matched discriminator: ')), `Test 22 FAIL (${c.name}, ${stream}): evidence lines must remain`);
+
+      if (c.worktree) {
+        assert.ok(lines[1].includes(PRIMARY), `Test 22 FAIL (${c.name}, ${stream}): the remedy line must hold the primary checkout path:\n${text}`);
+        assert.ok(/a coordinator runs --set-status from the primary checkout/.test(lines[1]), `Test 22 FAIL (${c.name}, ${stream}): the remedy must send the coordinator to the primary checkout:\n${text}`);
+        assert.ok(/a sub-agent working in a worktree does not run it and reports the change it needs to the coordinator/.test(lines[1]), `Test 22 FAIL (${c.name}, ${stream}): the remedy must carry the sub-agent sentence:\n${text}`);
+        assert.ok(!/cd into|re-run/.test(lines[1]), `Test 22 FAIL (${c.name}, ${stream}): the remedy must not tell a caller to re-run in the primary:\n${text}`);
+      } else {
+        assert.ok(lines[1].includes("project's own checkout"), `Test 22 FAIL (${c.name}, ${stream}): the remedy must name the project's own checkout:\n${text}`);
+      }
+    }
+
+    // Override still proceeds exactly as before.
+    let overridden;
+    const quiet = captureStdoutAndStderr(() => { overridden = guardMutatingRoot(c.root, CMD, { ...c.opts, env: { [NEVER_PROJECT_ROOT_OVERRIDE_ENV]: '1' } }); });
+    assert.deepStrictEqual(overridden, { blocked: false, overridden: true }, `Test 22 FAIL (${c.name}): the override must still return { blocked: false, overridden: true }`);
+    assert.strictEqual(quiet.out + quiet.err, '', `Test 22 FAIL (${c.name}): the override must print no refusal`);
+  }
+
+  // End-to-end for the linked-worktree root: the real script prints the same
+  // ordering on both streams and still exits 1.
+  writeFixture(LINKED, 'T-1026', 'in_progress');
+  const e2e = runSetStatus(['T-1026', 'dev_done'], LINKED, envFor(LINKED));
+  assert.strictEqual(e2e.status, 1, `Test 22 FAIL: --set-status against a linked worktree must still exit 1, got ${e2e.status}`);
+  for (const stream of ['stdout', 'stderr']) {
+    const lines = e2e[stream].split('\n').filter((l) => l !== '');
+    const refusedIdx = lines.findIndex((l) => l.startsWith('REFUSED: '));
+    assert.ok(refusedIdx >= 0, `Test 22 FAIL: e2e ${stream} must carry the refusal`);
+    assert.ok(/^ {2}remedy: /.test(lines[refusedIdx + 1]) && lines[refusedIdx + 1].includes(PRIMARY), `Test 22 FAIL: e2e ${stream} remedy must be the line after REFUSED and hold the primary path`);
+    assert.ok(/^ {2}override /.test(lines[refusedIdx + 4]), `Test 22 FAIL: e2e ${stream} override must close the five-line refusal`);
+  }
+
+  console.log('Test 22 (T-1026) passed: for placeholder, dot_mavericks, linked_worktree and caller_in_linked_worktree the remedy is line 2 and the override (marked not the fix for a wrong directory) is the last line on stdout and stderr; worktree remedies address coordinator and sub-agent; returned object and override behaviour unchanged; e2e exit 1');
+  runGit(['worktree', 'remove', '--force', LINKED], PRIMARY);
+  fs.rmSync(PRIMARY, { recursive: true, force: true });
+  fs.rmSync(PLACEHOLDER, { recursive: true, force: true });
+  fs.rmSync(FAKE_HOME, { recursive: true, force: true });
+}
+
+console.log('\nAll T-624/T-670/T-743/T-1026 assertions passed.');

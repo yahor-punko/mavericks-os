@@ -1039,6 +1039,17 @@ function commitShared(dir, ...messages) {
   return git(['rev-parse', 'HEAD'], dir).trim();
 }
 
+/** Commit with an explicit author and committer date (T-1047: fixtures never rely on the wall clock for the landed test). */
+function commitDated(dir, isoDate, args) {
+  execFileSync('git', ['commit', '-q', ...args], {
+    cwd: dir,
+    env: { ...process.env, GIT_AUTHOR_DATE: isoDate, GIT_COMMITTER_DATE: isoDate },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return git(['rev-parse', 'HEAD'], dir).trim();
+}
+
 function entryFor(fx, branch, options) {
   const entry = classifyWorktrees(fx.mainDir, { mainRef: 'main', ...options }).find((e) => e.branch === branch);
   assert.ok(entry, `fixture error: no classified entry for ${branch}`);
@@ -1207,9 +1218,11 @@ function assertRecordedPickOnly(fx, wt, label) {
   assert.strictEqual(entry.integratedVia, null, 'Test 21 FAIL: integratedVia must be null');
 
   // Control: the same whole line on a commit reachable from main does count.
-  git(['commit', '-q', '--allow-empty', '-m', 'recorded on main', '-m', `${ORIGIN_PREFIX}${wtHash})`], fx.mainDir);
+  // T-1047: the carrier must also hold the commit's subject and author time.
+  const wtDate = git(['show', '-s', '--format=%aI', wtHash], fx.mainDir).trim();
+  commitDated(fx.mainDir, wtDate, ['--allow-empty', '-m', 'never picked onto main', '-m', `${ORIGIN_PREFIX}${wtHash})`]);
   entry = entryFor(fx, wt.branch);
-  assert.strictEqual(entry.integratedVia, 'recorded-pick', 'Test 21 FAIL: control — the same line on mainRef must count');
+  assert.strictEqual(entry.integratedVia, 'recorded-pick', 'Test 21 FAIL: control — the same line on a carrier with the same subject and author time on mainRef must count');
 
   console.log('Test 21 passed: an origin line that exists only on a branch not reachable from mainRef leaves the worktree unintegrated.');
   cleanup(fx.tmp);
@@ -1256,4 +1269,185 @@ function assertRecordedPickOnly(fx, wt, label) {
   cleanup(fx.tmp);
 }
 
-console.log('All T-559/T-633/T-710/T-899 assertions passed.');
+// Test 24 (T-1047, criteria 1-3) — a whole-line record on an UNRELATED commit (another subject, another author
+// date) does not make worktree B integrated; a worktree landed through --integrate after a conflict still is.
+{
+  const fx = makePickFixture();
+  const B = addPickWorktree(fx, 'forged-b');
+  fs.writeFileSync(path.join(B.dir, 'b.txt'), 'b work\n');
+  git(['add', 'b.txt'], B.dir);
+  const b1 = commitDated(B.dir, '2026-02-01T10:00:00Z', ['-m', 'agent B work']);
+  commitDated(fx.mainDir, '2026-03-05T10:00:00Z', ['--allow-empty', '-m', 'unrelated main commit', '-m', `${ORIGIN_PREFIX}${b1})`]);
+  assert.notStrictEqual(
+    git(['show', '-s', '--format=%at', b1], fx.mainDir),
+    git(['log', '-1', '--format=%at', 'main'], fx.mainDir),
+    'Test 24 FAIL: fixture error — the author dates must differ'
+  );
+
+  // C: a real conflict, resolved after --integrate, in the same repository.
+  const C = addPickWorktree(fx, 'conflict-c');
+  editSharedLine(C.dir, 5, 'worktree five');
+  const c1 = commitDated(C.dir, '2026-02-02T10:00:00Z', ['-a', '-m', 'agent C work that will conflict']);
+  editSharedLine(fx.mainDir, 5, 'main five');
+  commitDated(fx.mainDir, '2026-03-06T10:00:00Z', ['-a', '-m', 'main edits the same line']);
+  const pick = runIntegrateCli(fx.mainDir, [c1]);
+  assert.notStrictEqual(pick.status, 0, `Test 24 FAIL: fixture error — --integrate must stop on the conflict (stdout: ${pick.stdout})`);
+  editSharedLine(fx.mainDir, 5, 'main five and worktree five');
+  git(['add', 'shared.txt'], fx.mainDir);
+  execFileSync('git', ['cherry-pick', '--continue'], {
+    cwd: fx.mainDir,
+    env: { ...process.env, GIT_EDITOR: 'true' },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const entryB = entryFor(fx, B.branch, { mtimeThresholdMs: 0 });
+  assert.strictEqual(entryB.classification, 'unintegrated', `Test 24 FAIL: B must be unintegrated, got ${entryB.classification}`);
+  assert.strictEqual(entryB.integratedVia, null, 'Test 24 FAIL: B has no integratedVia');
+  assert.strictEqual(entryB.prunable, false, 'Test 24 FAIL: B must not be prunable');
+  const entryC = entryFor(fx, C.branch, { mtimeThresholdMs: 0 });
+  assert.strictEqual(getPatchEquivalenceStatus(fx.mainDir, 'main', C.branch), 'unintegrated', 'Test 24 FAIL: fixture invariant — C is recorded-pick only');
+  assert.strictEqual(entryC.integratedVia, 'recorded-pick', `Test 24 FAIL: C (landed through --integrate after a conflict) must stay recorded-pick, got ${entryC.integratedVia}`);
+
+  console.log(`Test 24 ROOT=${fx.mainDir}`);
+  const report = runWorktreeReportCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.strictEqual(report.status, 0, `Test 24 FAIL: --worktree-report exit (stderr: ${report.stderr})`);
+  const lines = report.stdout.split('\n');
+  const iB = lines.findIndex((l) => l.includes('forged-b'));
+  const iC = lines.findIndex((l) => l.includes('conflict-c'));
+  assert.ok(iB >= 0 && iC >= 0, `Test 24 FAIL: both worktrees listed (stdout: ${report.stdout})`);
+  assert.ok(/unintegrated/.test(lines[iB]) && !/via=recorded-pick/.test(lines[iB + 1]), `Test 24 FAIL: B reported unintegrated (stdout: ${report.stdout})`);
+  assert.ok(/clean-and-integrated/.test(lines[iC]) && /via=recorded-pick/.test(lines[iC + 1]), `Test 24 FAIL: C reported integrated via recorded-pick (stdout: ${report.stdout})`);
+  const dry = runPruneCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.strictEqual(dry.status, 0, `Test 24 FAIL: dry-run exit (stderr: ${dry.stderr})`);
+  assert.ok(/DRY RUN — would remove 1 worktree/.test(dry.stdout), `Test 24 FAIL: the dry run lists exactly one worktree (stdout: ${dry.stdout})`);
+  assert.ok(/conflict-c/.test(dry.stdout) && !/forged-b/.test(dry.stdout), `Test 24 FAIL: the dry run lists C and never B (stdout: ${dry.stdout})`);
+
+  console.log('Test 24 passed: a record on an unrelated commit leaves B unintegrated and out of the prune dry run; the conflict-resolved --integrate pick C stays integrated.');
+  cleanup(fx.tmp);
+}
+
+// Test 25 (T-1047) — the landed test is exact: a record needs the same subject AND the same author time; one of
+// them alone does not count, and every commit with no patch equivalent must pass it.
+{
+  const fx = makePickFixture();
+  const sameSubject = addPickWorktree(fx, 'same-subject');
+  fs.writeFileSync(path.join(sameSubject.dir, 's.txt'), 's\n');
+  git(['add', 's.txt'], sameSubject.dir);
+  const s1 = commitDated(sameSubject.dir, '2026-02-01T10:00:00Z', ['-m', 'shared subject']);
+  const sameTime = addPickWorktree(fx, 'same-time');
+  fs.writeFileSync(path.join(sameTime.dir, 't.txt'), 't\n');
+  git(['add', 't.txt'], sameTime.dir);
+  const t1 = commitDated(sameTime.dir, '2026-02-02T10:00:00Z', ['-m', 'time subject']);
+
+  commitDated(fx.mainDir, '2026-03-01T10:00:00Z', ['--allow-empty', '-m', 'shared subject', '-m', `${ORIGIN_PREFIX}${s1})`]);
+  commitDated(fx.mainDir, '2026-02-02T10:00:00Z', ['--allow-empty', '-m', 'another subject', '-m', `${ORIGIN_PREFIX}${t1})`]);
+  assert.strictEqual(entryFor(fx, sameSubject.branch).classification, 'unintegrated', 'Test 25 FAIL: same subject, other author time must not count');
+  assert.strictEqual(entryFor(fx, sameTime.branch).classification, 'unintegrated', 'Test 25 FAIL: same author time, other subject must not count');
+
+  // Both conditions together do count (the stated limit: a forged carrier with the same subject and time is accepted).
+  commitDated(fx.mainDir, '2026-02-01T10:00:00Z', ['--allow-empty', '-m', 'shared subject', '-m', `${ORIGIN_PREFIX}${s1})`]);
+  assert.strictEqual(entryFor(fx, sameSubject.branch).integratedVia, 'recorded-pick', 'Test 25 FAIL: same subject and author time must count');
+
+  // Two commits ahead, only the first one landed: still unintegrated.
+  fs.writeFileSync(path.join(sameSubject.dir, 'more.txt'), 'more\n');
+  git(['add', 'more.txt'], sameSubject.dir);
+  commitDated(sameSubject.dir, '2026-02-03T10:00:00Z', ['-m', 'second commit never landed']);
+  assert.strictEqual(entryFor(fx, sameSubject.branch).classification, 'unintegrated', 'Test 25 FAIL: one landed commit of two is not enough');
+
+  console.log('Test 25 passed: the record needs the same subject and the same author time on a commit reachable from mainRef, for every commit.');
+  cleanup(fx.tmp);
+}
+
+// Test 26 (T-1047, criterion 4) — the library holds the one landed test; the report and prune scripts and the
+// session brief and close-session advisory read the same classifyWorktrees() result.
+{
+  const lib = require('./mavp-operator-lib.js');
+  assert.strictEqual(typeof lib.landedStatuses, 'function', 'Test 26 FAIL: the library exports landedStatuses');
+  assert.strictEqual(require('./mavp-operator-integrate.js').landedStatuses, lib.landedStatuses, 'Test 26 FAIL: --integrate uses the library function');
+  const libSrc = fs.readFileSync(path.join(__dirname, 'mavp-operator-lib.js'), 'utf8');
+  assert.ok(!/harvestRecordedPickOrigins/.test(libSrc), 'Test 26 FAIL: the unconditional record harvest is gone');
+  const docs = fs.readFileSync(path.join(__dirname, '..', 'docs', 'core', 'OPERATOR_COMMANDS.md'), 'utf8');
+  const sectionOf = (heading) => {
+    const start = docs.indexOf(`### ${heading}\n`);
+    assert.ok(start >= 0, `Test 26 FAIL: docs section ${heading} exists`);
+    const next = docs.indexOf('\n### ', start + 1);
+    return docs.slice(start, next < 0 ? undefined : next);
+  };
+  for (const heading of ['--worktree-report', '--prune-worktrees']) {
+    assert.ok(
+      /same author timestamp and (the )?(same )?subject/.test(sectionOf(heading)),
+      `Test 26 FAIL: the ${heading} section states the landed test`
+    );
+  }
+  console.log('Test 26 passed: one landed test, exported by the library and imported by --integrate, and stated in both worktree doc sections.');
+}
+
+// Test 27 (T-1047) — a tag with the branch's short name, sitting at main, must not hide the branch's unlanded
+// commit: git resolves a bare name to the tag first, so the classification hands git the full ref.
+{
+  const fx = makePickFixture();
+  const wt = addPickWorktree(fx, 'tagged');
+  fs.writeFileSync(path.join(wt.dir, 'tagged.txt'), 'unlanded work\n');
+  git(['add', 'tagged.txt'], wt.dir);
+  commitDated(wt.dir, '2026-02-01T10:00:00Z', ['-m', 'unlanded work behind a tag']);
+  const branchTip = git(['rev-parse', `refs/heads/${wt.branch}`], fx.mainDir).trim();
+  git(['tag', wt.branch, 'main'], fx.mainDir);
+  assert.strictEqual(
+    git(['rev-parse', wt.branch], fx.mainDir).trim(),
+    git(['rev-parse', 'main'], fx.mainDir).trim(),
+    'Test 27 FAIL: fixture error — the bare name must resolve to the tag at main'
+  );
+
+  const entry = entryFor(fx, wt.branch, { mtimeThresholdMs: 0 });
+  assert.strictEqual(entry.classification, 'unintegrated', `Test 27 FAIL: the branch must stay unintegrated behind the tag, got ${entry.classification}`);
+  assert.strictEqual(entry.prunable, false, 'Test 27 FAIL: the branch must not be prunable');
+
+  console.log(`Test 27 ROOT=${fx.mainDir}`);
+  const dry = runPruneCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.ok(!/DRY RUN/.test(dry.stdout) && !/tagged/.test(dry.stdout.replace(/.*Worktree hygiene.*/g, '')), `Test 27 FAIL: the dry run must not list the worktree (stdout: ${dry.stdout})`);
+  const real = runPruneCli(fx.mainDir, ['--yes', '--mtime-threshold', '0']);
+  assert.strictEqual(real.status, 0, `Test 27 FAIL: prune exit (stdout: ${real.stdout}\nstderr: ${real.stderr})`);
+  assert.ok(fs.existsSync(wt.dir), 'Test 27 FAIL: a real prune must leave the worktree directory');
+  assert.strictEqual(
+    git(['rev-parse', `refs/heads/${wt.branch}`], fx.mainDir).trim(),
+    branchTip,
+    'Test 27 FAIL: a real prune must leave the branch at its tip'
+  );
+
+  console.log('Test 27 passed: a tag named like the branch at main does not make the worktree integrated, and a real prune keeps the branch.');
+  cleanup(fx.tmp);
+}
+
+// Test 28 (T-1047) — the dry run and the removal lines carry the tip's short hash, and one line after a real
+// removal says how the branch comes back.
+{
+  const fx = makeWorktreeFixture();
+  const branch = 'worktree-agent-integrated';
+  const tip = git(['rev-parse', '--short=12', `refs/heads/${branch}`], fx.mainDir).trim();
+  const fullTip = git(['rev-parse', `refs/heads/${branch}`], fx.mainDir).trim();
+  console.log(`Test 28 ROOT=${fx.mainDir}`);
+
+  const dry = runPruneCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.strictEqual(dry.status, 0, `Test 28 FAIL: dry run exit (stderr: ${dry.stderr})`);
+  const dryLine = dry.stdout.split('\n').find((l) => l.includes(`[${branch}]`));
+  assert.ok(dryLine && dryLine.includes(`tip ${tip}`), `Test 28 FAIL: the dry-run line names the tip ${tip} (stdout: ${dry.stdout})`);
+
+  const real = runPruneCli(fx.mainDir, ['--yes', '--mtime-threshold', '0']);
+  assert.strictEqual(real.status, 0, `Test 28 FAIL: real prune exit (stdout: ${real.stdout}\nstderr: ${real.stderr})`);
+  const lines = real.stdout.split('\n');
+  const removedIdx = lines.findIndex((l) => l.includes(`+ branch ${branch}`));
+  assert.ok(removedIdx >= 0 && lines[removedIdx].includes(`tip ${tip}`), `Test 28 FAIL: the removal line names the tip ${tip} (stdout: ${real.stdout})`);
+  assert.ok(
+    lines.slice(removedIdx + 1).some((l) => /git branch <name> <tip>/.test(l)),
+    `Test 28 FAIL: one line after the removal says how to bring the branch back (stdout: ${real.stdout})`
+  );
+  assert.strictEqual(git(['branch', '--list', branch], fx.mainDir).trim(), '', 'Test 28 FIXTURE: the branch is gone');
+  git(['branch', branch, tip], fx.mainDir);
+  assert.strictEqual(git(['rev-parse', `refs/heads/${branch}`], fx.mainDir).trim(), fullTip, 'Test 28 FAIL: git branch <name> <hash> brings the branch back at its tip');
+
+  console.log('Test 28 passed: dry run and removal lines carry the tip hash, one line says how to restore, and the printed hash restores the branch.');
+  cleanup(fx.tmp);
+}
+
+console.log('All T-559/T-633/T-710/T-899/T-1047 assertions passed.');

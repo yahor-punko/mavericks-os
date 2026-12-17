@@ -50,7 +50,6 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execSync } = require('node:child_process');
 
 const {
   ROOT,
@@ -64,13 +63,13 @@ const {
   todayIso,
   validateUntil,
   handleHelpFlag,
-  exitCodeAfterWrite,
+  runValidatorCommand,
+  reportValidatorAfterWrite,
 } = require('./mavp-operator-lib.js');
 
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
-const VALIDATOR = path.join(__dirname, 'mavp-validator.js');
 
 const RESET = '\x1b[0m';
 const DIM = '\x1b[2m';
@@ -93,26 +92,11 @@ function writeProcessState(state) {
   writeUtf8(PROCESS_STATE_JSON, JSON.stringify(state, null, 2) + '\n');
 }
 
+// T-1046: returns the command's exit code (0 healthy or drifting, 2 repair required
+// or validator did not run), through the shared runner and printer in the lib.
 function runValidatorOnce() {
   console.log('');
-  let validatorExitCode = 0;
-  try {
-    const output = execSync(`node "${VALIDATOR}" "${ROOT}"`, { encoding: 'utf8', stdio: 'pipe' });
-    if (output && output.trim()) console.log(output.trim());
-    console.log(`${GREEN}Validator: healthy (exit 0)${RESET}`);
-  } catch (err) {
-    validatorExitCode = err.status || 2;
-    const stdout = (err.stdout || '').trim();
-    const stderr = (err.stderr || '').trim();
-    const combined = [stdout, stderr].filter(Boolean).join('\n');
-    if (combined) console.log(combined);
-    if (validatorExitCode === 1) {
-      console.log(`${YELLOW}Validator: drifting (exit 1) — review warnings above${RESET}`);
-    } else {
-      console.error(`${RED}Validator: repair required (exit ${validatorExitCode}) — fix artifacts before proceeding${RESET}`);
-    }
-  }
-  return validatorExitCode;
+  return reportValidatorAfterWrite(runValidatorCommand({ root: ROOT }), { green: GREEN, yellow: YELLOW, red: RED, reset: RESET });
 }
 
 function printUsage() {
@@ -371,7 +355,7 @@ function main() {
       console.log(`${DIM}rechecks: armed ${result.recheck.id} for Wave ${resolvedWave} (due ${result.recheck.entry.due}) — --unpark-wave ${resolvedWave} auto-acks it${RESET}`);
     }
 
-    process.exitCode = exitCodeAfterWrite(runValidatorOnce());
+    process.exitCode = runValidatorOnce();
     return;
   }
 
@@ -401,7 +385,7 @@ function main() {
       console.log(`acked ${rcId} (parked-wave reminder)`);
     }
 
-    process.exitCode = exitCodeAfterWrite(runValidatorOnce());
+    process.exitCode = runValidatorOnce();
     return;
   }
 

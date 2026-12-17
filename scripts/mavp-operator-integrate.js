@@ -53,9 +53,44 @@
  * --branch only, a source branch checked out in a linked worktree that has
  * uncommitted or untracked files.
  *
- * Before the first pick the command prints the number of commits and one line
- * per commit (short hash and subject). The `integrated: <short-hash>` lines
- * are unchanged.
+ * Two omissions from the plan, in all three forms (T-1024), each printed as
+ * one line before the count:
+ *   - a commit already landed. A commit in HEAD's history (the carrier) must
+ *     hold the whole-line origin record `cherry-pick -x` writes, naming the
+ *     commit's FULL hash, AND have the same author timestamp and the same
+ *     subject as the commit. Printed as `already landed: <short> <subject>
+ *     (carried by <short> <subject>)`. A record whose carrier differs in
+ *     subject or author timestamp is ignored: the commit is picked and a
+ *     `record ignored:` line says so. Never matched by patch-id (a resolved
+ *     conflict changes the patch) and never as a substring. The same test
+ *     decides the left-endpoint refusal's recorded-as-a-pick-origin condition.
+ *     Limits: a pick later reverted still counts as landed (reverting the
+ *     revert re-lands it); a commit made with another commit's subject and
+ *     author time and a record naming it counts as its pick; a pick whose
+ *     subject was edited during conflict resolution is not recognised and is
+ *     retried.
+ *   - a merge commit that is the automatic merge: exactly two parents and a
+ *     tree equal to the tree `git merge-tree --write-tree` writes for them
+ *     (exit 0; needs git 2.38 or later). Printed as `not picked: <short>
+ *     <subject> ...`. A merge is never picked.
+ * Refusals before any pick, with HEAD untouched: any other merge in a branch or
+ * range plan (its tree differs from the automatic merge, its parents conflict,
+ * it has other than two parents, or git cannot check it), and a merge named
+ * positionally. The refusal names the merge (short hash and subject), the
+ * reason and the paths, lists the plan's non-merge commits for information and
+ * offers no ready-to-run command, because picking them one by one does not
+ * reproduce the branch tip. A merge made with non-default options is refused
+ * although automatic. With --branch, a source worktree holding uncommitted or
+ * untracked files is refused even when nothing is left to pick. When every
+ * commit is left out the command exits 0 with a nothing-to-integrate line,
+ * followed by one line on the revert limit above.
+ * Re-run route: after a conflict is resolved and `git cherry-pick --continue`
+ * has landed the commit, run the same --integrate command again; landed commits
+ * are skipped and only the missing ones are picked.
+ *
+ * Before the first pick the command prints the number of commits to pick and
+ * one line per commit (short hash and subject). The `integrated: <short-hash>`
+ * lines are unchanged.
  *
  * `--task` is OPTIONAL — integrating a commit unrelated to any tracked task
  * never requires inventing a task id.
@@ -103,6 +138,8 @@ const {
   guardMutatingRoot,
   locateTaskBlock,
   handleHelpFlag,
+  landedStatuses,
+  safeText,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
@@ -131,8 +168,8 @@ function printUsage() {
  * call site below passes ROOT here, not "whatever directory the caller's
  * shell happens to be sitting in."
  */
-function runGit(args, cwd) {
-  return cp.execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+function runGit(args, cwd, opts = {}) {
+  return cp.execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts });
 }
 
 /**
@@ -163,8 +200,18 @@ const INTEGRATE_USAGE = [
   'a positional spec; a branch more than one commit ahead given positionally (use --branch); a range whose left',
   'endpoint is neither an ancestor of HEAD nor a recorded pick origin (use first^..tip); an index that differs',
   'from HEAD (REFUSED line naming the staged paths; git reset -q when the index alone is stale); with --branch,',
-  'a source worktree holding uncommitted or untracked files. Also refuses on a never-a-project root, a linked',
-  'worktree or an in-progress pick; writes no state artifacts.',
+  'a source worktree holding uncommitted or untracked files; a merge that is not the automatic merge or is named',
+  'positionally. Also refuses on a never-a-project root, a linked worktree or an in-progress pick; writes no',
+  'state artifacts.',
+  'Left out of the plan, one printed line each: a commit already landed (a commit in HEAD\'s history holds the',
+  'whole-line origin record naming its full hash AND has the same author timestamp and the same subject; a pick',
+  'later reverted still counts as landed; a commit made with another commit\'s subject and author time and a',
+  'record naming it counts as its pick; a pick whose subject was edited during conflict resolution is retried)',
+  'and a merge that is the automatic merge (two parents, tree equal to git merge-tree --write-tree, needs git',
+  '2.38 or later; a merge made with non-default options is refused although automatic). Any other merge, or a',
+  'merge named positionally, is refused with no ready-to-run command. With --branch a source worktree holding',
+  'uncommitted or untracked files is refused even when nothing is left to pick. After a resolved conflict and',
+  'git cherry-pick --continue, run the same command again.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
@@ -257,21 +304,137 @@ function isLocalBranch(name) {
   }
 }
 
+/** The git runner every helper below takes: pinned to ROOT, with room for a long history. */
+function gitRoot(args) {
+  return runGit(args, ROOT, { maxBuffer: 1 << 30 });
+}
+
+// safeText() (T-1024, T-1047) lives in mavp-operator-lib.js since T-1028, shared with --close-session and --agent.
+
+/** Short hash and subject of `commit`, subject made printable by safeText(). */
+function describeCommit(commit, git = gitRoot) {
+  return safeText(git(['show', '-s', '--format=%h %s', commit]).replace(/\n+$/, ''));
+}
+
+/** Number of parents of `commit`. */
+function parentCount(commit, git = gitRoot) {
+  return git(['rev-list', '--parents', '-n1', commit]).trim().split(/\s+/).length - 1;
+}
+
 /**
- * True when the range left endpoint is an ancestor of HEAD, or HEAD's history
- * carries a whole-line pick-origin record naming it.
+ * True when the range left endpoint is an ancestor of HEAD, or it is landed in
+ * HEAD's history by the same test the plan uses (T-1024: one function, so a
+ * record that does not leave a commit out of the plan does not excuse a left
+ * endpoint either).
  */
 function leftEndpointAccepted(left) {
-  const full = runGit(['rev-parse', '--verify', `${left}^{commit}`], ROOT).trim();
+  const full = gitRoot(['rev-parse', '--verify', `${left}^{commit}`]).trim();
   try {
-    runGit(['merge-base', '--is-ancestor', full, 'HEAD'], ROOT);
+    gitRoot(['merge-base', '--is-ancestor', full, 'HEAD']);
     return true;
-  } catch { /* not an ancestor — fall through to the origin record */ }
-  const hit = runGit(
-    ['log', '-n1', '--format=%H', '--fixed-strings', `--grep=(cherry picked from commit ${full})`, 'HEAD'],
-    ROOT
-  ).trim();
-  return hit !== '';
+  } catch { /* not an ancestor — fall through to the landed test */ }
+  return landedStatuses([full], gitRoot).get(full).landed !== null;
+}
+
+/**
+ * T-1024: is merge `commit` an automatic merge? Returns { kind, reason, paths }
+ * with kind one of
+ *   automatic    exactly two parents and the commit's tree equals the tree
+ *                `git merge-tree --write-tree` writes for them (exit 0);
+ *   differs      the trees differ; paths = where;
+ *   conflict     the parents conflict, so the merge was resolved by hand;
+ *                paths = the conflicted paths;
+ *   parents      not exactly two parents;
+ *   cannot-check git could not produce the automatic merge (needs git 2.38 or
+ *                later) — a refusal, never a pass.
+ * Equivalence under today's git, not a guarantee: `git merge-tree
+ * --write-tree <p1> <p2>` writes the tree a default `git merge` of the same two
+ * parents writes. A merge made with non-default options (a strategy, `-X`,
+ * `--no-ff` is fine) is refused although it is automatic, because its tree can
+ * differ from the default merge. merge-tree writes unreferenced tree and blob
+ * objects into the repository's object store and nothing else.
+ */
+function mergeVerdict(commit, git) {
+  try {
+    const parents = git(['rev-list', '--parents', '-n1', commit]).trim().split(/\s+/).slice(1);
+    if (parents.length !== 2) {
+      return { kind: 'parents', reason: `it has ${parents.length} parents, and only a two-parent merge can be compared with an automatic merge`, paths: [] };
+    }
+    let out;
+    try {
+      out = git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', parents[0], parents[1]]);
+    } catch (err) {
+      const stdout = String((err && err.stdout) || '');
+      if (err && err.status === 1 && /^([0-9a-f]{40}|[0-9a-f]{64})\0/.test(stdout)) {
+        return {
+          kind: 'conflict',
+          reason: 'its parents conflict when merged automatically, so it was resolved by hand and its tree is not an automatic merge',
+          paths: stdout.split('\0').slice(1).filter(Boolean),
+        };
+      }
+      const detail = String((err && err.stderr) || (err && err.message) || '').trim().split('\n')[0];
+      return { kind: 'cannot-check', reason: `cannot check it: git merge-tree --write-tree failed (it needs git 2.38 or later)${detail ? `: ${detail}` : ''}`, paths: [] };
+    }
+    const autoTree = out.split('\0')[0].trim();
+    const actualTree = git(['rev-parse', '--verify', `${commit}^{tree}`]).trim();
+    if (autoTree === actualTree) return { kind: 'automatic', reason: '', paths: [] };
+    const paths = git(['diff-tree', '-r', '--name-only', '-z', autoTree, actualTree]).split('\0').filter(Boolean);
+    return { kind: 'differs', reason: "its tree differs from the automatic merge of its two parents, so it holds changes of its own or drops some of its parents' changes", paths };
+  } catch (err) {
+    const detail = String((err && err.stderr) || (err && err.message) || '').trim().split('\n')[0];
+    return { kind: 'cannot-check', reason: `cannot check it: ${detail || 'git failed'}`, paths: [] };
+  }
+}
+
+/**
+ * T-1024: split a resolved commit list into what is picked and what is left
+ * out. Pure over the git runner. Never places a merge in `toPick`.
+ */
+function classifyPlan(commits, positionalMerges, git) {
+  const plan = { alreadyLanded: [], recordIgnored: [], mergesNotPicked: [], mergeRefusals: [], toPick: [] };
+  const statuses = landedStatuses(commits.filter((c) => !positionalMerges.has(c)), git);
+  for (const commit of commits) {
+    if (positionalMerges.has(commit)) {
+      plan.mergeRefusals.push({ commit, reason: 'it was named positionally, and a merge commit is never picked', paths: [] });
+      continue;
+    }
+    const st = statuses.get(commit);
+    if (st.landed) {
+      plan.alreadyLanded.push({ commit, carrier: st.landed.carrier });
+      continue;
+    }
+    if (parentCount(commit, git) > 1) {
+      const v = mergeVerdict(commit, git);
+      if (v.kind === 'automatic') plan.mergesNotPicked.push(commit);
+      else plan.mergeRefusals.push({ commit, reason: v.reason, paths: v.paths });
+      continue;
+    }
+    for (const c of st.ignored) plan.recordIgnored.push({ commit, carrier: c.carrier });
+    plan.toPick.push(commit);
+  }
+  return plan;
+}
+
+/**
+ * The refusal text for a plan holding merges that cannot be picked. It holds no
+ * ready-to-run command: picking the plan's other commits one by one does not
+ * reproduce the branch tip, so offering that command would hand the caller the
+ * very result this refusal exists to stop.
+ */
+function mergeRefusalLines(plan, git) {
+  const lines = [`the plan holds ${plan.mergeRefusals.length} merge commit(s) that cannot be picked — no pick was started.`];
+  for (const m of plan.mergeRefusals) {
+    lines.push(`${describeCommit(m.commit, git)}: ${m.reason}.`);
+    if (m.paths.length > 0) lines.push(`  paths: ${safeText(listPaths(m.paths))}`);
+  }
+  if (plan.toPick.length > 0) {
+    lines.push('The plan\'s non-merge commits, for information only:');
+    for (const c of plan.toPick) lines.push(`  ${describeCommit(c, git)}`);
+    lines.push('Picking them one by one does not reproduce the branch tip: the merge\'s own result is not what those picks produce. Bring that result in by hand.');
+  } else {
+    lines.push('No non-merge commit is left in the plan. Bring the merge\'s result in by hand.');
+  }
+  return lines;
 }
 
 function main() {
@@ -355,6 +518,7 @@ function main() {
   // resolved to its full hash so a bad ref is caught before any cherry-pick.
   const specs = branch !== null ? [`HEAD..${branch}`] : positional;
   const commits = [];
+  const positionalMerges = new Set();
   let currentSpec = specs[0];
   try {
     if (branch !== null && !isLocalBranch(branch)) {
@@ -386,7 +550,9 @@ function main() {
             return;
           }
         }
-        commits.push(runGit(['rev-parse', '--verify', `${spec}^{commit}`], ROOT).trim());
+        const one = runGit(['rev-parse', '--verify', `${spec}^{commit}`], ROOT).trim();
+        if (parentCount(one) > 1) positionalMerges.add(one);
+        commits.push(one);
       }
     }
   } catch (err) {
@@ -397,8 +563,73 @@ function main() {
     return;
   }
 
+  // With --branch, a source branch checked out in a linked worktree that holds
+  // uncommitted or untracked files is refused, since those files are not in the
+  // commits about to be picked. T-1024: the check runs before EVERY exit that
+  // picks nothing (zero commits ahead, everything already landed, a merge
+  // refusal), because a run that exits 0 there would let the caller believe the
+  // branch is integrated while its worktree holds work that is not on the
+  // target. The positional form never inspects it.
+  const refuseDirtySource = (nothingLeft) => {
+    if (branch === null) return false;
+    const wt = sourceWorktreeFor(branch);
+    if (!wt) return false;
+    let dirty = [];
+    try {
+      dirty = splitNul(runGit(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], wt)).map((e) => e.slice(3));
+    } catch { /* an unreadable worktree is not inspected further */ }
+    if (dirty.length === 0) return false;
+    refuse([
+      `branch "${branch}" is checked out in the linked worktree ${wt}, which has uncommitted or untracked files: ${safeText(listPaths(dirty))}.`,
+      nothingLeft
+        ? 'Nothing is left to pick, but those files are not on the target — commit or remove them first; no pick was started.'
+        : 'They are not in the commits to be picked — commit or remove them first; no pick was started.',
+    ]);
+    return true;
+  };
+
   if (commits.length === 0) {
+    if (refuseDirtySource(true)) return;
     console.log(`${YELLOW}No commits in range "${specs.join(' ')}" — nothing to integrate.${RESET}`);
+    process.exitCode = 0;
+    return;
+  }
+
+  // T-1024: leave out what cannot or need not be picked, and never place a
+  // merge commit in the plan (git cherry-pick stops on one with "is a merge but
+  // no -m option"). See landedStatuses() for the already-landed test and
+  // mergeVerdict() for the automatic-merge test; the git behaviours each relies
+  // on are named there as equivalences under today's git, not as guarantees.
+  const plan = classifyPlan(commits, positionalMerges, gitRoot);
+  const { alreadyLanded, recordIgnored, mergesNotPicked, mergeRefusals, toPick } = plan;
+  if (refuseDirtySource(toPick.length === 0)) return;
+  if (mergeRefusals.length > 0) {
+    refuse(mergeRefusalLines(plan, gitRoot));
+    return;
+  }
+  const printOmissions = () => {
+    for (const a of alreadyLanded) {
+      console.log(`already landed: ${describeCommit(a.commit)} (carried by ${describeCommit(a.carrier)})`);
+    }
+    for (const r of recordIgnored) {
+      console.log(
+        `record ignored: ${describeCommit(r.commit)} — the record on ${describeCommit(r.carrier)} was ignored because its subject or author time differ; the commit is picked`
+      );
+    }
+    for (const m of mergesNotPicked) {
+      console.log(`not picked: ${describeCommit(m)} is a merge equal to the automatic merge of its two parents`);
+    }
+  };
+  if (toPick.length === 0) {
+    printOmissions();
+    const why = mergesNotPicked.length === 0
+      ? `All ${alreadyLanded.length} commit(s) were already landed`
+      : `${alreadyLanded.length} commit(s) were already landed and ${mergesNotPicked.length} merge(s) are automatic merges`;
+    console.log(`${YELLOW}${why} — nothing to integrate.${RESET}`);
+    if (alreadyLanded.length > 0) {
+      console.log('A pick that was later reverted still counts as landed; reverting the revert re-lands it.');
+      console.log('A commit with the same subject and author time as the commit, plus a record naming it, counts as its pick.');
+    }
     process.exitCode = 0;
     return;
   }
@@ -417,7 +648,7 @@ function main() {
     } catch { /* treat as differing */ treeDiffers = staged; }
     const stale = !staged.some((p) => treeDiffers.includes(p));
     const lines = [
-      `the index differs from HEAD at ${ROOT} for ${staged.length} path(s): ${listPaths(staged)} — no pick was started.`,
+      `the index differs from HEAD at ${ROOT} for ${staged.length} path(s): ${safeText(listPaths(staged))} — no pick was started.`,
     ];
     if (stale) {
       lines.push('The working tree equals HEAD for those paths, so the index alone is stale.');
@@ -429,33 +660,14 @@ function main() {
     return;
   }
 
-  // --branch only: a source branch checked out in a linked worktree that holds
-  // uncommitted or untracked files is refused, since those files are not in the
-  // commits about to be picked. The positional form never inspects it.
-  if (branch !== null) {
-    const wt = sourceWorktreeFor(branch);
-    if (wt) {
-      let dirty = [];
-      try {
-        dirty = splitNul(runGit(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'], wt)).map((e) => e.slice(3));
-      } catch { /* an unreadable worktree is not inspected further */ }
-      if (dirty.length > 0) {
-        refuse([
-          `branch "${branch}" is checked out in the linked worktree ${wt}, which has uncommitted or untracked files: ${listPaths(dirty)}.`,
-          'They are not in the commits to be picked — commit or remove them first; no pick was started.',
-        ]);
-        return;
-      }
-    }
-  }
-
-  console.log(`Integrating ${commits.length} commit(s) into ${ROOT}:`);
-  for (const commit of commits) {
-    console.log(`  ${runGit(['show', '-s', '--format=%h %s', commit], ROOT).trim()}`);
+  printOmissions();
+  console.log(`Integrating ${toPick.length} commit(s) into ${ROOT}:`);
+  for (const commit of toPick) {
+    console.log(`  ${describeCommit(commit)}`);
   }
 
   const landed = [];
-  for (const commit of commits) {
+  for (const commit of toPick) {
     try {
       // -x appends the whole-line record `(cherry picked from commit <full-hash>)`
       // to the landed commit's message. classifyWorktrees() reads that record
@@ -482,6 +694,9 @@ function main() {
         console.error(`  git -C "${ROOT}" cherry-pick --continue   # after fixing conflicts and staging the result`);
         console.error(
           `${DIM}The origin record is already in the pending message and survives \`cherry-pick --continue\`; abort-and-reapply-by-hand loses it.${RESET}`
+        );
+        console.error(
+          `${DIM}After \`cherry-pick --continue\`, run the same --integrate command again: commits already landed are skipped (printed as "already landed") and only the missing ones are picked.${RESET}`
         );
       } else {
         // No pick is in progress, so there is nothing to resolve: print git's
@@ -528,4 +743,8 @@ function main() {
   process.exitCode = 0;
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = { landedStatuses, mergeVerdict, classifyPlan, mergeRefusalLines, safeText, describeCommit };

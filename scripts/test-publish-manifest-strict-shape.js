@@ -53,6 +53,8 @@ function makeScriptsFixture(prefix, { forChecker = false, forAssembler = false }
   fs.copyFileSync(VERIFY_PROVENANCE_SCRIPT_SRC, path.join(root, 'scripts', 'mavp-publish-verify-provenance.js'));
   if (forChecker) fs.copyFileSync(CHECK_SCRIPT_SRC, path.join(root, 'scripts', 'check-publish-manifest.js'));
   if (forAssembler) fs.copyFileSync(ASSEMBLE_SCRIPT_SRC, path.join(root, 'scripts', 'mavp-publish-assemble.js'));
+  // T-1040: the assembler asks git for its protected roots before reading the manifest, so its fixture must be a repository.
+  if (forAssembler) execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root });
   return root;
 }
 
@@ -173,7 +175,7 @@ console.log(`Passed: ${CHECKER_ONLY_CASES.length} checker-only exclude/preserve 
 // ---------------------------------------------------------------------------
 {
   const root = makeScriptsFixture('mavp-t550-tolerated-', { forChecker: true, forAssembler: true });
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root });
+  // makeScriptsFixture already ran `git init -b main` for the assembler.
   execFileSync('git', ['config', 'user.email', 'fixture@example.invalid'], { cwd: root });
   execFileSync('git', ['config', 'user.name', 'Fixture User'], { cwd: root });
 

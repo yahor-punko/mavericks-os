@@ -276,29 +276,30 @@ function makeFixtureRoot(name) {
     console.log('Test 8c passed: "T-123, <title>" -> "- **Depends on:** T-123, T-901"');
   }
 
-  // 8d: unmatched value verbatim + warning naming the task.
+  // 8d (T-1022): unmatched value is a refusal naming the task, exit 1, nothing written.
   {
     const { res, backlog } = register('8d', [
       task('First task title'),
       task('Lonely task', 'depends_on: Some other thing'),
     ]);
-    assert.strictEqual(dependsLine(blockOf(backlog, 'T-902')), '- **Depends on:** Some other thing', `Test 8d FAIL:\n${backlog}`);
-    assert.ok(res.stderr.includes('matches no T-NNN and no title in this block'), `Test 8d FAIL: warning missing, stderr:\n${res.stderr}`);
-    assert.ok(res.stderr.includes('task "Lonely task"'), `Test 8d FAIL: warning must name the task, stderr:\n${res.stderr}`);
-    assert.strictEqual(res.status === 0 || res.status === 1, true, 'Test 8d FAIL: warning must not abort the run');
-    console.log('Test 8d passed: unmatched depends_on written verbatim, stderr warning names the task');
+    assert.strictEqual(res.status, 1, `Test 8d FAIL: expected exit 1, got ${res.status}\n${res.stderr}`);
+    assert.ok(!backlog.includes('Lonely task'), `Test 8d FAIL: nothing may be written:\n${backlog}`);
+    assert.ok(res.stderr.includes('matches no task id and no title in this block'), `Test 8d FAIL: refusal missing, stderr:\n${res.stderr}`);
+    assert.ok(res.stderr.includes('task "Lonely task"'), `Test 8d FAIL: refusal must name the task, stderr:\n${res.stderr}`);
+    console.log('Test 8d passed: unmatched depends_on refused with exit 1, nothing written, stderr names the task');
   }
 
-  // 8e: two tasks share a normalized title -> reference ambiguous.
+  // 8e (T-1022): two tasks share a normalized title -> reference ambiguous -> refusal.
   {
     const { res, backlog } = register('8e', [
       task('Twin title'),
       task('twin   TITLE'),
       task('Dependent task', 'depends_on: Twin title'),
     ]);
-    assert.strictEqual(dependsLine(blockOf(backlog, 'T-903')), '- **Depends on:** Twin title', `Test 8e FAIL:\n${backlog}`);
-    assert.ok(res.stderr.includes('task "Dependent task"') && res.stderr.includes('is ambiguous'), `Test 8e FAIL: ambiguity warning missing, stderr:\n${res.stderr}`);
-    console.log('Test 8e passed: ambiguous shared title written verbatim with a warning');
+    assert.strictEqual(res.status, 1, `Test 8e FAIL: expected exit 1, got ${res.status}\n${res.stderr}`);
+    assert.ok(!backlog.includes('Dependent task'), `Test 8e FAIL: nothing may be written:\n${backlog}`);
+    assert.ok(res.stderr.includes('task "Dependent task"') && res.stderr.includes('is ambiguous'), `Test 8e FAIL: ambiguity refusal missing, stderr:\n${res.stderr}`);
+    console.log('Test 8e passed: ambiguous shared title refused with exit 1, nothing written');
   }
 
   // 8f: deploy key.

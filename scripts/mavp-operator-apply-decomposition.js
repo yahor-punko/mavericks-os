@@ -26,6 +26,11 @@
  *   echo "<block>" | ./scripts/mavp-operator --apply-decomposition
  *   ./scripts/mavp-operator --apply-decomposition [FILE] --onto T-5,new
  *
+ * depends_on (T-857, T-1022): an entry resolves to a task id, or to the title of
+ * exactly one other task of the block (a title may hold commas; the longest run
+ * of comma-separated fragments wins). Any other entry refuses the whole run,
+ * exit 1, before any write, in both paths.
+ *
  * --onto LIST (T-912) re-scopes already-registered tasks from the block in
  * place instead of registering them: LIST has exactly one comma-separated
  * entry per task of the block, each an existing task id (re-scope that task)
@@ -36,7 +41,6 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 const {
   readUtf8,
   writeUtf8,
@@ -55,6 +59,11 @@ const {
   removeBlockField,
   setBlockParagraphField,
   handleHelpFlag,
+  VALIDATOR_PATH,
+  runValidatorCommand,
+  VALIDATOR_VERDICT,
+  VALIDATOR_NOT_RUN_EXIT_CODE,
+  formatValidatorNotRunAfterWrite,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
@@ -62,10 +71,8 @@ const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
 
-// Resolve validator path: project-mode uses MAVERICKS_SCRIPTS, self-mode uses local scripts/
-const MAVERICKS_SCRIPTS = process.env.MAVERICKS_SCRIPTS
-  || path.join(require('node:os').homedir(), 'Documents', 'mavericks', 'scripts');
-const VALIDATOR = path.join(MAVERICKS_SCRIPTS, 'mavp-validator.js');
+// T-1045: the validator beside the lib this script loaded.
+const VALIDATOR = VALIDATOR_PATH;
 
 // The five verification types a decomposition task may declare. Deliberately
 // local: the lib's and quick-merge's own (narrower) sets are untouched (T-837).
@@ -195,23 +202,101 @@ function resolveRepoLine(task, repoName) {
   return `- **Repo:** ${parts[0]}`;
 }
 
-/** Normalize a title for same-block matching: trim, collapse whitespace, lowercase. */
+/**
+ * Normalize a title for same-block matching: trim, collapse whitespace,
+ * drop the whitespace around each comma (a title is matched over a run of
+ * comma-separated fragments, so its spacing around commas cannot matter),
+ * lowercase.
+ */
 function normalizeTitleKey(title) {
-  return String(title || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return String(title || '').trim().replace(/\s+/g, ' ').replace(/\s*,\s*/g, ',').toLowerCase();
+}
+
+/** The three forms a depends_on entry may take, quoted in every refusal line. */
+const DEPENDS_ON_ACCEPTED_FORMS = 'a task id (T-NNN), the exact title of another task in this block, or an em-dash (—)';
+
+/**
+ * Resolve one task's depends_on text against the block's titles (T-1022).
+ * The text is split on commas into fragments, and a block title is matched
+ * over a run of consecutive fragments, so a title holding a comma resolves
+ * inside a list. A fragment that is a task id passes through. Every complete
+ * reading of the list (each run an id or a title that names exactly one other
+ * task) is enumerated: none is a refusal, two readings that give different ids
+ * are an ambiguity and a refusal. The longest run is tried first when the
+ * entries are reported, so a title that starts another title does not hide it.
+ *
+ * @param {string} raw - The depends_on value
+ * @param {(key: string) => {kind: string, id?: string, hits?: string[]}} lookup - Title lookup by normalized key
+ * @returns {{ok: boolean, entries?: string[], problems?: Array<{text: string, why: string}>}}
+ */
+function resolveDependsOnList(raw, lookup) {
+  const frags = raw.split(',').map(s => s.trim()).filter(Boolean);
+  const n = frags.length;
+  const runResult = (i, j) => {
+    if (j === i + 1 && /^T-\d+$/i.test(frags[i])) return { kind: 'id', id: frags[i] };
+    return lookup(normalizeTitleKey(frags.slice(i, j).join(',')));
+  };
+  const runText = (i, j) => frags.slice(i, j).join(', ');
+
+  // All complete readings, as id lists, de-duplicated; two distinct ones are enough to know.
+  const readings = new Map();
+  const walk = (i, acc) => {
+    if (readings.size > 1) return;
+    if (i === n) {
+      readings.set(acc.join('\u0000'), acc.slice());
+      return;
+    }
+    for (let j = n; j > i; j--) {
+      const r = runResult(i, j);
+      if (r.kind !== 'id' && r.kind !== 'ok') continue;
+      acc.push(r.id);
+      walk(j, acc);
+      acc.pop();
+    }
+  };
+  walk(0, []);
+  if (readings.size === 1) return { ok: true, entries: [...readings.values()][0] };
+  if (readings.size > 1) {
+    return { ok: false, problems: [{ text: raw.trim(), why: 'can be read as different sets of tasks (a title that holds a comma overlaps other titles)' }] };
+  }
+
+  // No complete reading: report the entries of the longest-run-first walk that fail.
+  const problems = [];
+  let i = 0;
+  while (i < n) {
+    let hit = null;
+    for (let j = n; j > i; j--) {
+      const r = runResult(i, j);
+      if (r.kind !== 'none') { hit = { j, r }; break; }
+    }
+    if (!hit) {
+      problems.push({ text: frags[i], why: 'matches no task id and no title in this block' });
+      i += 1;
+      continue;
+    }
+    const { j, r } = hit;
+    if (r.kind === 'ambiguous') problems.push({ text: runText(i, j), why: `is ambiguous (title shared by ${r.hits.join(', ')})` });
+    else if (r.kind === 'self') problems.push({ text: runText(i, j), why: 'names the task itself' });
+    i = j;
+  }
+  if (problems.length === 0) problems.push({ text: raw.trim(), why: 'matches no task id and no title in this block' });
+  return { ok: false, problems };
 }
 
 /**
  * Rewrite each task's `depends_on` so a reference to another task of the same
- * block by title becomes that task's assigned T-NNN (T-857). Matching is
- * same-block only, normalized (trim, whitespace-collapse, case-insensitive).
- * Forward references resolve too, since ids for the whole batch are known up
- * front. A title shared by two tasks is ambiguous and stays verbatim. Parts
- * that are already T-NNN pass through; anything unresolved is written
- * verbatim with a non-blocking warning.
+ * block by title becomes that task's assigned T-NNN (T-857, T-1022). Matching
+ * is same-block only, normalized (trim, whitespace-collapse, case-insensitive),
+ * and runs over consecutive comma-separated fragments so a title that holds a
+ * comma resolves (see resolveDependsOnList). Forward references resolve too,
+ * since ids for the whole batch are known up front. Entries that are task ids
+ * pass through. Any entry that is neither an id nor a title naming exactly one
+ * other task of the block (no match, ambiguous, or the task itself) is a
+ * refusal: the caller prints `refusals` and writes nothing.
  *
  * @param {object[]} tasks - Parsed tasks, in registration order
  * @param {string[]} ids - Assigned ids, parallel to `tasks`
- * @returns {{tasks: object[], warnings: string[]}} New task objects (inputs untouched) plus warning lines
+ * @returns {{tasks: object[], warnings: string[], refusals: string[]}} New task objects (inputs untouched), warning lines (none today), one refusal line per offending entry
  */
 function resolveDependsOnTitles(tasks, ids) {
   const byTitle = new Map();
@@ -221,40 +306,29 @@ function resolveDependsOnTitles(tasks, ids) {
     byTitle.get(key).push(ids[i]);
   });
   const warnings = [];
+  const refusals = [];
   const resolved = tasks.map((task, i) => {
     const raw = task.depends_on;
     if (!raw || !raw.trim() || ['—', '-'].includes(raw.trim())) return task;
-    const lookup = (text) => {
-      const hits = byTitle.get(normalizeTitleKey(text));
+    const lookup = (key) => {
+      const hits = byTitle.get(key);
       if (!hits) return { kind: 'none' };
       if (hits.length > 1) return { kind: 'ambiguous', hits };
       if (hits[0] === ids[i]) return { kind: 'self' };
       return { kind: 'ok', id: hits[0] };
     };
-    const describe = (part, r) => {
-      let why = 'matches no T-NNN and no title in this block';
-      if (r.kind === 'ambiguous') why = `is ambiguous (title shared by ${r.hits.join(', ')})`;
-      else if (r.kind === 'self') why = 'names the task itself';
-      warnings.push(`apply-decomposition: task "${task.title}" — depends_on "${part}" ${why}; written verbatim`);
-    };
-    const whole = lookup(raw);
-    if (whole.kind === 'ok') return { ...task, depends_on: whole.id };
-    const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
-    if (parts.length <= 1) {
-      if (parts.length === 1 && /^T-\d+$/i.test(parts[0])) return task;
-      describe(raw.trim(), whole);
+    const res = resolveDependsOnList(raw, lookup);
+    if (!res.ok) {
+      for (const p of res.problems) {
+        refusals.push(`apply-decomposition: task "${task.title}" — depends_on "${p.text}" ${p.why}; use ${DEPENDS_ON_ACCEPTED_FORMS}`);
+      }
       return task;
     }
-    const out = parts.map(part => {
-      if (/^T-\d+$/i.test(part)) return part;
-      const r = lookup(part);
-      if (r.kind === 'ok') return r.id;
-      describe(part, r);
-      return part;
-    });
-    return { ...task, depends_on: out.join(', ') };
+    const frags = raw.split(',').map(s => s.trim()).filter(Boolean);
+    if (frags.length === 1 && /^T-\d+$/i.test(frags[0])) return task;
+    return { ...task, depends_on: res.entries.join(', ') };
   });
-  return { tasks: resolved, warnings };
+  return { tasks: resolved, warnings, refusals };
 }
 
 /**
@@ -546,6 +620,12 @@ function applyOnto(rawTasks, ontoRaw, repoName) {
 
   // Title references in depends_on resolve in both directions across the block.
   const dep = resolveDependsOnTitles(tasks, ids);
+  if (dep.refusals.length > 0) {
+    for (const line of [...new Set(dep.refusals)]) console.error(line);
+    console.error('apply-decomposition: --onto refused — nothing written.');
+    process.exitCode = 1;
+    return;
+  }
   for (const w of dep.warnings) console.warn(w);
 
   let updatedBacklog = backlog;
@@ -605,28 +685,43 @@ function applyOnto(rawTasks, ontoRaw, repoName) {
   }
 
   console.log(`\n${DIM}Running validator...${RESET}`);
-  const exitCode = runValidator();
-  if (exitCode === 0) {
-    console.log(`${GREEN}✓ Validator: healthy${RESET}`);
-  } else if (exitCode === 1) {
-    console.log(`${YELLOW}⚠ Validator: drifting (exit 1)${RESET}`);
-  } else {
-    console.log(`${RED}✗ Validator: repair required (exit ${exitCode})${RESET}`);
-    process.exitCode = exitCode;
+  const stopCode = reportValidatorVerdict(runValidator());
+  if (stopCode !== null) {
+    process.exitCode = stopCode;
     return;
   }
 
   console.log(`\n${BOLD}apply-decomposition complete${RESET} — ${results.length - registered.length} task(s) re-scoped, ${registered.length} registered.\n`);
 }
 
+// T-1046: the verdict comes from the shared runner (exit status AND report
+// header). The report is shown as before, stdout then stderr, whatever the verdict.
 function runValidator() {
-  const result = spawnSync('node', [VALIDATOR, ROOT], {
-    stdio: ['inherit', 'pipe', 'pipe'],
-    encoding: 'utf8',
-  });
-  if (result.stdout) process.stdout.write(result.stdout);
-  if (result.stderr) process.stderr.write(result.stderr);
-  return result.status || 0;
+  const run = runValidatorCommand({ root: ROOT, validatorPath: VALIDATOR });
+  if (run.stdout) process.stdout.write(run.stdout);
+  if (run.stderr) process.stderr.write(run.stderr);
+  return run;
+}
+
+/**
+ * Print the verdict line for one run and return the process exit code to set, or
+ * null when the script goes on to its closing line (healthy or drifting).
+ */
+function reportValidatorVerdict(run) {
+  if (run.verdict === VALIDATOR_VERDICT.HEALTHY) {
+    console.log(`${GREEN}✓ Validator: healthy${RESET}`);
+    return null;
+  }
+  if (run.verdict === VALIDATOR_VERDICT.DRIFTING) {
+    console.log(`${YELLOW}⚠ Validator: drifting (exit 1)${RESET}`);
+    return null;
+  }
+  if (run.verdict === VALIDATOR_VERDICT.NOT_RUN) {
+    console.log(`${RED}✗ ${formatValidatorNotRunAfterWrite(run)}${RESET}`);
+    return VALIDATOR_NOT_RUN_EXIT_CODE;
+  }
+  console.log(`${RED}✗ Validator: repair required (exit ${run.code})${RESET}`);
+  return run.code;
 }
 
 /**
@@ -787,6 +882,12 @@ async function applyDecompositionFromString(input, repoName, options) {
   // Resolve same-block title references in depends_on to assigned ids (T-857).
   const assignedIds = parsedTasks.map((_, idx) => formatTaskId(firstIdNum + idx));
   const dep = resolveDependsOnTitles(parsedTasks, assignedIds);
+  if (dep.refusals.length > 0) {
+    for (const line of [...new Set(dep.refusals)]) console.error(line);
+    console.error('apply-decomposition: batch refused — nothing written.');
+    process.exitCode = 1;
+    return;
+  }
   for (const w of dep.warnings) console.warn(w);
 
   // Build all entries in memory
@@ -842,15 +943,9 @@ async function applyDecompositionFromString(input, repoName, options) {
 
   // Run validator once
   console.log(`\n${DIM}Running validator...${RESET}`);
-  const exitCode = runValidator();
-
-  if (exitCode === 0) {
-    console.log(`${GREEN}✓ Validator: healthy${RESET}`);
-  } else if (exitCode === 1) {
-    console.log(`${YELLOW}⚠ Validator: drifting (exit 1)${RESET}`);
-  } else {
-    console.log(`${RED}✗ Validator: repair required (exit ${exitCode})${RESET}`);
-    process.exitCode = exitCode;
+  const stopCode = reportValidatorVerdict(runValidator());
+  if (stopCode !== null) {
+    process.exitCode = stopCode;
     return;
   }
 

@@ -60,6 +60,7 @@ function fixture() {
       defaultMode: 'plan',
     },
     env: { SAMPLE: '1' },
+    worktree: { baseRef: 'fresh' },
   };
 }
 
@@ -81,7 +82,7 @@ check('--update appends the four entries after the existing deny entry, nothing 
   const expected = fixture();
   expected.permissions.deny = ['Bash(curl *)', ...EXPECTED_ENTRIES];
   assert.deepStrictEqual(after, expected, 'settings differ from fixture + four appended entries');
-  assert.deepStrictEqual(Object.keys(after), ['permissions', 'env'], 'top-level key order changed');
+  assert.deepStrictEqual(Object.keys(after), ['permissions', 'env', 'worktree'], 'top-level key order changed');
   assert.deepStrictEqual(
     Object.keys(after.permissions),
     ['allow', 'deny', 'additionalDirectories', 'defaultMode'],
@@ -137,13 +138,14 @@ check('a fresh install writes the entries next to defaultMode', (dir) => {
   assert.strictEqual(res.status, 0, res.out);
   assert.deepStrictEqual(JSON.parse(bytes(dir)), {
     permissions: { defaultMode: 'bypassPermissions', deny: EXPECTED_ENTRIES },
+    worktree: { baseRef: 'head' },
   });
 });
 
 check('a fresh install with --no-deny-rules writes defaultMode only', (dir) => {
   const res = run([dir, '--no-deny-rules'], 'y\n');
   assert.strictEqual(res.status, 0, res.out);
-  assert.deepStrictEqual(JSON.parse(bytes(dir)), { permissions: { defaultMode: 'bypassPermissions' } });
+  assert.deepStrictEqual(JSON.parse(bytes(dir)), { permissions: { defaultMode: 'bypassPermissions' }, worktree: { baseRef: 'head' } });
 });
 
 check('--update --no-deny-rules adds nothing and leaves the file byte-identical', (dir) => {
@@ -203,7 +205,7 @@ check('a settings file that is not valid JSON is never overwritten (--update and
 });
 
 check('a deny value that is not an array is left alone', (dir) => {
-  const odd = JSON.stringify({ permissions: { defaultMode: 'plan', deny: 'Bash(curl *)' } }, null, 2) + '\n';
+  const odd = JSON.stringify({ permissions: { defaultMode: 'plan', deny: 'Bash(curl *)' }, worktree: { baseRef: 'fresh' } }, null, 2) + '\n';
   seed(dir, odd);
   run(['--update', dir]);
   assert.strictEqual(bytes(dir), odd);
@@ -378,7 +380,7 @@ check('(5) --check --no-deny-rules on a project not opted out says an update wou
 check('(6) a fresh install with --no-deny-rules writes settings without the entries and PROCESS_STATE.json with the id', (dir) => {
   const res = run([dir, '--no-deny-rules'], 'y\n');
   assert.strictEqual(res.status, 0, res.out);
-  assert.deepStrictEqual(JSON.parse(bytes(dir)), { permissions: { defaultMode: 'bypassPermissions' } });
+  assert.deepStrictEqual(JSON.parse(bytes(dir)), { permissions: { defaultMode: 'bypassPermissions' }, worktree: { baseRef: 'head' } });
   assert.deepStrictEqual(JSON.parse(psBytes(dir)).installer_optouts, [OPTOUT_ID]);
 });
 

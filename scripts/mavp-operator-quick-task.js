@@ -14,7 +14,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const { spawnSync } = require('node:child_process');
 const {
   readUtf8,
   writeUtf8,
@@ -30,6 +29,11 @@ const {
   resolveTaskOrigin,
   ARCHITECT_GATE_ADVISORY,
   handleHelpFlag,
+  VALIDATOR_PATH,
+  runValidatorCommand,
+  VALIDATOR_VERDICT,
+  VALIDATOR_NOT_RUN_EXIT_CODE,
+  formatValidatorNotRunAfterWrite,
 } = require('./mavp-operator-lib.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
@@ -37,10 +41,8 @@ const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
 const TASK_STATUS_MD = path.join(ROOT, 'TASK_STATUS.md');
 const PROCESS_STATE_JSON = path.join(ROOT, 'PROCESS_STATE.json');
 
-// Resolve validator path: project-mode uses MAVERICKS_SCRIPTS, self-mode uses local scripts/
-const MAVERICKS_SCRIPTS = process.env.MAVERICKS_SCRIPTS
-  || path.join(require('node:os').homedir(), 'Documents', 'mavericks', 'scripts');
-const VALIDATOR = path.join(MAVERICKS_SCRIPTS, 'mavp-validator.js');
+// T-1045: the validator beside the lib this script loaded.
+const VALIDATOR = VALIDATOR_PATH;
 
 const RESET = '\x1b[0m';
 const BOLD = '\x1b[1m';
@@ -259,10 +261,8 @@ async function main() {
 
   // Run validator — print full stdout/stderr, do not swallow output
   console.log(`\n${DIM}Running validator...${RESET}`);
-  const validatorResult = spawnSync('node', [VALIDATOR, ROOT], {
-    stdio: ['inherit', 'pipe', 'pipe'],
-    encoding: 'utf8',
-  });
+  // T-1046: the verdict comes from the shared runner (exit status AND report header).
+  const validatorResult = runValidatorCommand({ root: ROOT, validatorPath: VALIDATOR });
 
   if (validatorResult.stdout) {
     process.stdout.write(validatorResult.stdout);
@@ -271,14 +271,17 @@ async function main() {
     process.stderr.write(validatorResult.stderr);
   }
 
-  const exitCode = validatorResult.status || 0;
-  if (exitCode === 0) {
+  if (validatorResult.verdict === VALIDATOR_VERDICT.HEALTHY) {
     console.log(`${GREEN}✓ Validator: healthy${RESET}`);
-  } else if (exitCode === 1) {
+  } else if (validatorResult.verdict === VALIDATOR_VERDICT.DRIFTING) {
     console.log(`${YELLOW}⚠ Validator: drifting (exit 1)${RESET}`);
+  } else if (validatorResult.verdict === VALIDATOR_VERDICT.NOT_RUN) {
+    console.log(`${RED}✗ ${formatValidatorNotRunAfterWrite(validatorResult)}${RESET}`);
+    process.exitCode = VALIDATOR_NOT_RUN_EXIT_CODE;
+    return;
   } else {
-    console.log(`${RED}✗ Validator: repair required (exit ${exitCode})${RESET}`);
-    process.exitCode = exitCode;
+    console.log(`${RED}✗ Validator: repair required (exit ${validatorResult.code})${RESET}`);
+    process.exitCode = validatorResult.code;
     return;
   }
 

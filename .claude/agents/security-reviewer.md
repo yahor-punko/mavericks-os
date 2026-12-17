@@ -85,6 +85,7 @@ A lightweight self-checklist is sufficient for internal refactors that touch non
 - Be specific: every finding must include file, line number (where applicable), and a concrete recommendation.
 - Do not report theoretical issues that require unrealistic attacker preconditions. Focus on exploitable or high-probability risks.
 - If no issues are found, say so explicitly with a brief statement of what was checked.
+- A background process you start (a dev server, a watcher, a test run) is stopped by the harness's own stop control for that run, or by the PID recorded when you started it once `ps -p <pid>` shows the expected command, never by name or pattern (`pkill`, `killall`, a port-wide kill); see `docs/core/ORCHESTRATION_RULES.md` — "Stopping processes - by PID only".
 
 ## Findings format
 

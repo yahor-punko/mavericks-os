@@ -245,15 +245,36 @@ function parsePrivateNamesList(raw) {
     .filter(Boolean);
   const unusable = names.filter((name) => !isUsablePrivateName(name));
   if (unusable.length > 0) {
+    // T-1038: the refused entries are NEVER printed. An entry written wholly in
+    // a non-ASCII script has no ASCII word character and lands here, so echoing
+    // the entry would print a real private name (at publish, at scan and, from
+    // the pre-commit guard's fail-open warning, on every commit). Only the
+    // 1-based positions are reported, counted over the comma-separated pieces
+    // exactly as findInvalidNamesEntryPosition() counts them. The names can come
+    // from the command line, the environment variable or the names file, so the
+    // text does not name --private-names as the only source.
+    const positions = [];
+    raw.split(',').forEach((piece, i) => {
+      const entry = piece.trim();
+      if (entry !== '' && !isUsablePrivateName(entry)) positions.push(i + 1);
+    });
     throw new Error(
-      'parsePrivateNamesList: refusing punctuation-only private name(s) — ' +
-        `${JSON.stringify(unusable)} — these have no word characters and can ` +
-        'never match the word-boundary-anchored detection regex, so accepting ' +
-        'them would silently disable detection for that entry. Remove or fix ' +
-        'the invalid name(s) in the --private-names value.'
+      `parsePrivateNamesList: refusing the private-name entries at ${describePositions(positions)} ` +
+        '(counted over the comma-separated pieces; the entries themselves are not shown) — they hold no ' +
+        'ASCII letter, digit or underscore (for example punctuation-only entries, or entries written wholly ' +
+        'in a non-ASCII script), so they cannot match the word-boundary-anchored detection regex and ' +
+        'accepting them would silently disable detection for that entry. Remove or fix those entries in the ' +
+        'names list that was read (the --private-names value, the MAVP_PRIVATE_NAMES variable or the ' +
+        'private-names file).'
     );
   }
   return names;
+}
+
+// "position 2", "positions 2 and 3", "positions 1, 2 and 3".
+function describePositions(positions) {
+  if (positions.length === 1) return `position ${positions[0]}`;
+  return `positions ${positions.slice(0, -1).join(', ')} and ${positions[positions.length - 1]}`;
 }
 
 // Resolves the private-name list: --private-names flag takes precedence
@@ -389,7 +410,7 @@ function looksLikeNamesFlag(token) {
 }
 
 // Checks a command-line names value. Returns null when every non-empty entry
-// begins with a letter, digit or underscore (the only first characters a
+// begins with an ASCII letter, digit or underscore (the only first characters a
 // private name can match on: detection is word-boundary anchored), otherwise
 // the 1-based position of the first entry that does not, counted over the
 // comma-separated pieces. Only the position is ever reported, never the entry.
@@ -408,9 +429,10 @@ function findInvalidNamesEntryPosition(raw) {
 
 function describeInvalidNamesEntry(flag, position) {
   return (
-    `${flag} entry ${position} does not begin with a letter, digit or underscore — refusing ` +
+    `${flag} entry ${position} does not begin with an ASCII letter, digit or underscore — refusing ` +
     '(only its position is shown, never the entry; a private name is matched on a word boundary, ' +
-    'so such an entry could never match).'
+    'so an entry that begins with any other character is found only where it directly follows an ASCII ' +
+    'letter, digit or underscore, which is almost never what is meant).'
   );
 }
 

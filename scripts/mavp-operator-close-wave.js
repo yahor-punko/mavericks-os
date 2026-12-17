@@ -30,7 +30,7 @@
  *       never moves, which are told to be finished or deferred with
  *       --rescope-task (T-978)
  *   (c) wave_goal null while the wave is not listed in parked_waves
- *   (d) validator exit 2 (the T-438 contract)
+ *   (d) validator exit 2 (the T-438 contract), or a validator that did not run (T-1046)
  * Gates (b)-(d) apply to both paths.
  *
  * Opt-in --carry-over (T-979): without it nothing above changes. With it, the
@@ -424,6 +424,15 @@ async function main() {
   if (validatorResult.code === 2) {
     refuse([
       `--close-wave refused — validator exit 2 (repair required); nothing was changed.`,
+      String(validatorResult.output || '').trim(),
+    ].filter(Boolean));
+    return;
+  }
+  // T-1046: a validator that gave no verdict blocks exactly like exit 2.
+  if (validatorResult.notRun) {
+    refuse([
+      `--close-wave refused — the validator did not run (${validatorResult.reason}), so nothing was checked; nothing was changed.`,
+      'Run ./scripts/mavp-operator --validate, then re-run --close-wave.',
       String(validatorResult.output || '').trim(),
     ].filter(Boolean));
     return;

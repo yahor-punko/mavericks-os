@@ -104,6 +104,19 @@ function buildAdopter(label, { withNotes, alias = 'sample', frameworkRoot = fals
   git(dir, 'config', 'user.name', 'Fixture');
   git(dir, 'add', '-A');
   git(dir, 'commit', '-q', '-m', 'chore: close session 2026-09-30');
+  // T-1028: the push prompt (and so the trailer-before-prompt order this test pins) is offered only while commits
+  // are unpushed on a branch with an upstream; a local bare remote with this commit pushed makes the close commit one.
+  const bare = mkTmp(`${label}-bare`);
+  git(bare, 'init', '-q', '--bare', '-b', 'main');
+  git(dir, 'remote', 'add', 'origin', bare);
+  git(dir, 'push', '-q', '-u', 'origin', 'main');
+
+  if (!withNotes) {
+    // T-1027: a clean tree whose HEAD is a close commit is the already-closed state, which a re-run
+    // answers without closing. The no-notes runs are real closes, so they get one tracked change that
+    // carries no note (an unrelated log line, which no advisory reads).
+    fs.appendFileSync(path.join(dir, 'EXECUTION_LOG.md'), '- 2026-10-24 unrelated log entry\n', 'utf8');
+  }
 
   if (withNotes) {
     fs.appendFileSync(path.join(dir, 'EXECUTION_LOG.md'), [

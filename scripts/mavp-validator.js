@@ -422,6 +422,7 @@ function getSeverityForCheck(checkName) {
     doc_limit_ratchet: 'info',
     blocked_by_open: 'failure',
     blocked_by_unresolvable: 'info',
+    depends_on_unresolved: 'warning',
     commit_unreachable: 'warning',
     evidence_not_on_final_commit: 'warning',
     cross_section_terminal_status_disagreement: 'failure',
@@ -3281,6 +3282,68 @@ function checkBlockedBy(records, options = {}) {
   return findings;
 }
 
+// T-1023: statuses at which a task is finished, so a stale `Depends on:` line
+// no longer misleads anything (computeNextAction() only reads it for planned
+// tasks). Every other status, deferred included, counts as open for
+// depends_on_unresolved.
+const DEPENDS_ON_UNRESOLVED_DONE_STATUSES = new Set([
+  'merged',
+  'runtime_verified',
+  'deployed_dev',
+  'deployed_prod',
+  'deprecated',
+]);
+
+/**
+ * depends_on_unresolved (T-1023): warning-severity check over BACKLOG.md Active
+ * Wave task blocks that are not finished (see
+ * DEPENDS_ON_UNRESOLVED_DONE_STATUSES). It fires when the `Depends on:` value,
+ * after every task id token (T-NNN), comma and whitespace is removed, still
+ * holds text.
+ *
+ * Why: computeNextAction() in mavp-operator-agent.js keeps only the task id
+ * tokens of a `Depends on:` value and silently drops everything else, so a
+ * title or a note in that field lets a task be offered as ready while its
+ * prerequisite is still open. The apply-decomposition path is fixed
+ * separately; --new-task, --update-task and hand edits can still write such
+ * text, which is why this check does not depend on that path.
+ *
+ * An absent field, an em-dash and a plain hyphen all count as empty. The
+ * finding quotes the leftover text (the value with id tokens, commas and
+ * surrounding whitespace removed) and suggests the task id or an em-dash.
+ *
+ * @param {Array} records - Backlog records (parseBacklogAllActiveWaveTasks()
+ *   output, so finished tasks are present and skipped here).
+ * @returns {Array} findings
+ */
+function checkDependsOnUnresolved(records) {
+  const findings = [];
+
+  for (const record of records) {
+    if (DEPENDS_ON_UNRESOLVED_DONE_STATUSES.has(String(record.status).toLowerCase())) continue;
+
+    const raw = getField(record.rawBlock, 'Depends on');
+    if (!raw) continue;
+    if (raw === '—' || raw === '-') continue;
+
+    const withoutIds = raw.replace(/T-\d+/g, ' ');
+    if (withoutIds.replace(/[,\s]+/g, '') === '') continue;
+
+    const leftover = normalizeWhitespace(withoutIds.replace(/^[,\s]+|[,\s]+$/g, ''));
+    findings.push(
+      createFinding({
+        checkName: 'depends_on_unresolved',
+        taskId: record.taskId,
+        message: `${record.taskId} has Depends on: "${raw}" but "${leftover}" is not a task id, so the next-action ready check ignores it`,
+        repairTarget: 'BACKLOG.md',
+        suggestedAction: `Replace "${leftover}" in the Depends on: field of ${record.taskId} with the id of the task it names (comma-separated for several), or with an em-dash (—) if there is no dependency.`,
+      })
+    );
+  }
+
+  return findings;
+}
+
 /**
  * DR-005 — load-bearing scope limit on what a `Hold:` field may downgrade.
  *
@@ -3508,6 +3571,10 @@ const CHECKS = [
   // ready_for_qa task's Blocked by: reference resolves to a non-merged
   // blocker task in another repo; info when the reference is unresolvable.
   { name: 'blocked_by', run: (ctx) => checkBlockedBy(ctx.backlogAllWaveRecords) },
+  // depends_on_unresolved (T-1023): warning when an open Active Wave task's
+  // Depends on: value holds text other than task ids, which the next-action
+  // ready check silently drops.
+  { name: 'depends_on_unresolved', run: (ctx) => checkDependsOnUnresolved(ctx.backlogAllWaveRecords) },
   // commit_unreachable advisory (T-448): warning for Active tasks / info for
   // Recently completed tasks when a merged evidence commit: hash is not
   // reachable from HEAD (worktree cherry-pick footgun). Degrades silently
@@ -3700,6 +3767,11 @@ function renderValidatorReport(parsed) {
   const { comparison, counts } = parsed;
   const grouped = groupFindingsBySeverity(comparison.findings);
   const lines = [
+    // T-1049: this exact first line is a cross-version contract. Installed
+    // pre-commit hooks (copied into projects, mavp-install --update refreshes
+    // them) compare the validator's first stdout line against it, as does
+    // VALIDATOR_REPORT_HEADER in mavp-operator-lib.js. Changing it blocks every
+    // commit in a project whose hook predates the change until --update.
     '# MavP Validator Report',
     '',
     `- Overall result: ${getOverallResultLabel(comparison.overallCandidateState)}`,
@@ -3852,6 +3924,7 @@ module.exports = {
   DOC_LIMIT_RATCHET_CHECK: 'doc_limit_ratchet',
   BLOCKED_BY_OPEN_CHECK: 'blocked_by_open',
   BLOCKED_BY_UNRESOLVABLE_CHECK: 'blocked_by_unresolvable',
+  DEPENDS_ON_UNRESOLVED_CHECK: 'depends_on_unresolved',
   COMMIT_UNREACHABLE_CHECK: 'commit_unreachable',
   EVIDENCE_NOT_ON_FINAL_COMMIT_CHECK: 'evidence_not_on_final_commit',
   DEFAULT_ARTIFACT_BUDGETS,
@@ -3868,6 +3941,7 @@ module.exports = {
   checkArtifactSizeBudget,
   checkStateInClaudeMd,
   checkBlockedBy,
+  checkDependsOnUnresolved,
   HOLD_DOWNGRADABLE_CHECKS,
   applyHoldDowngrade,
   recomputeComparisonAggregates,
