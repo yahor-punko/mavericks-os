@@ -24,8 +24,12 @@
 // staged path string is passed for both its `identityPath` and `relPath`
 // arguments.
 //
-// Names source — a gitignored `.mavp/private-names` file (single line,
-// comma-separated, byte-compatible with parsePrivateNamesList()), with the
+// Names source — a gitignored `.mavp/private-names` file (entries separated
+// by commas or line breaks, so one name per line works as well as a single
+// comma-separated line; the line breaks include the line separator, the
+// paragraph separator, the next-line control, the vertical tab and the form
+// feed beside LF, CR LF and a lone CR (T-1078); parsed by parsePrivateNamesList(), the one parser
+// every names source goes through, T-1068), with the
 // existing MAVP_PRIVATE_NAMES env var as fallback via resolvePrivateNames().
 // The real names list can never live in a tracked file (that would defeat
 // its own purpose), which is exactly why no shipped CI test can catch this
@@ -65,8 +69,11 @@
 // hook on THIS repo's own commits, including this task's own commits. A bug
 // here that throws must never block every commit in the repo — so main() is
 // wrapped in a top-level try/catch that fails OPEN (exits 0, prints a
-// warning) on any unexpected internal error. The only path that blocks a
-// commit is an actual, positively-identified finding.
+// warning) on any unexpected internal error. A commit is blocked only by an
+// actual, positively-identified finding, or by a names list that cannot be
+// parsed (T-1078 fix round: the parse refusal is a known, operator-fixable
+// condition, not a crash, and failing open on it would let a commit holding a
+// private name through and skip every other category too).
 //
 // No external dependencies — reuses mavp-publish-scan.js's exported scanning
 // primitives (never duplicates their logic) plus Node's `fs`/`path`/
@@ -165,8 +172,25 @@ function runGuard() {
     return 0;
   }
 
-  const rawNames = readNamesFileRaw();
-  const privateNames = resolvePrivateNames(rawNames);
+  // Only the names-parse step is wrapped. A names source that cannot be parsed
+  // (T-510 punctuation-only entry, T-1078 control or invisible format character
+  // inside a name) would otherwise narrow the detection set unnoticed, so it
+  // fails CLOSED: the commit is blocked, with the position-only message the
+  // parser built (the entry itself is never in it). Every OTHER throw still
+  // reaches main()'s fail-open catch below.
+  let privateNames;
+  try {
+    privateNames = resolvePrivateNames(readNamesFileRaw());
+  } catch (err) {
+    console.error(
+      `BLOCKED: mavp-private-names-guard — the private-names list cannot be parsed, so this commit is ` +
+        `refused rather than scanned against a silently narrowed list (no other category was scanned).\n` +
+        `${err && err.message}\n` +
+        'Remedy: fix the names file (.mavp/private-names, or the MAVP_PRIVATE_NAMES variable) at the ' +
+        'position(s) named above, then commit again.'
+    );
+    return 1;
+  }
   const categories = buildCategories(privateNames);
   const categoryNames = categories.map((c) => c.name).join(', ');
 

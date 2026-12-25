@@ -46,6 +46,23 @@
  *                   non-blocking warning naming the hash and branch — the
  *                   write still proceeds. Degrades silently (no warning, no
  *                   crash) when git is unavailable.
+ * Keep rule (T-1056): in the replace path of --commit only, when the target
+ *                   status is qa_passed or a terminal status (merged,
+ *                   runtime_verified, deployed_dev, deployed_prod), the Evidence
+ *                   holds a hash-shaped commit C and the task's own block holds at
+ *                   least one verified_at hash (read through the validator's
+ *                   getUxEvidenceText(): Evidence text or a ux list item, T-1076),
+ *                   C is covered by a verified hash and the new hash N is
+ *                   not, the command keeps C, writes no commit pair for that
+ *                   task, still writes the status and prints one line naming
+ *                   the task, C, N, the verified hash and the two remedies.
+ *                   "Covered" is the validator's own containment test
+ *                   (isCommitCoveredByVerified() in mavp-operator-lib.js): equal,
+ *                   ancestor, or trees differing only in live-state files. Every
+ *                   other case writes N as before.
+ * --replace-commit  Force the replacement the keep rule would skip. Valid only
+ *                   together with --commit; without it the command exits 1 with
+ *                   a usage line before any file is read or written.
  * --branch <name>   Branch name to record alongside the commit, and to check
  *                   reachability against. Defaults to "main".
  * --from <status>   When present, acts as a precondition guard: each task is only
@@ -87,6 +104,18 @@
  * --needs-fix-rounds -- the validator's exit 2 is reported as before); a task
  * skipped by --from. In a batch every offender is listed and nothing is written.
  *
+ * Reopen refusal (T-1111, findStrandedReopenRefusal(), also called by
+ * --update-status): a move is refused when the target status is open, the
+ * task's current status in BACKLOG.md is closed, and its BACKLOG.md block lies
+ * outside the Active Wave section or its TASK_STATUS.md entry lies outside the
+ * Active tasks section. A closed status is one in ARCHIVABLE_TERMINAL_STATUSES
+ * or TERMINAL_SKIP_STATUSES, an open status any other. The current status is
+ * read by the leading word of the field in lower case, and the line names that
+ * word. A section whose heading holds the word parked counts as active. Exit 1,
+ * one line per task naming the --rescope-task command, ZERO writes, the
+ * validator not run. In a batch one such task refuses the whole run; a task
+ * skipped by --from is not counted.
+ *
  * Reminder (T-923): when a run moves a task into qa_passed, merged,
  * deployed_dev or deployed_prod, the command prints after the status lines
  * every open BACKLOG task (not terminal, deprecated or deferred) whose
@@ -124,7 +153,12 @@ const {
   formatMergedEvidenceRefusal,
   runValidatorCommand,
   reportValidatorAfterWrite,
+  findVerifiedEvidenceCommitToKeep,
+  ARCHIVABLE_TERMINAL_STATUSES,
+  TERMINAL_SKIP_STATUSES,
+  safeText,
 } = require('./mavp-operator-lib.js');
+const { TERMINAL_TASK_STATUSES, extractVerifiedAtHashes, getUxEvidenceText } = require('./mavp-validator.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
@@ -231,6 +265,22 @@ function readCurrentEvidence(markdown, taskId) {
 }
 
 /**
+ * (T-1076) The text the keep rule reads verified_at tokens from: the validator's
+ * getUxEvidenceText() applied to the task's own block, located by
+ * locateTaskBlock() (a neighbouring block is never read). Returns '' when the
+ * task is absent, its heading is duplicated, or the block holds no such text.
+ *
+ * @param {string} markdown
+ * @param {string} taskId
+ * @returns {string}
+ */
+function readVerifiedTokenText(markdown, taskId) {
+  const loc = locateTaskBlock(markdown, taskId);
+  if (loc.count !== 1) return '';
+  return getUxEvidenceText(loc.rawBlock) || '';
+}
+
+/**
  * Update the Evidence field for a SPECIFIC task's own block in
  * TASK_STATUS.md, bounded by locateTaskBlock() via updateTaskField()
  * (T-608). INSERTS the field (right after the heading) when the target
@@ -323,6 +373,59 @@ function applyNeedsFixRounds(markdown, taskId, value) {
   return { updated, changed: true };
 }
 
+// T-1111: the two sections a reopened task is looked for in, with the
+// validator's own patterns, and its pattern for a parked section.
+const ACTIVE_WAVE_HEADING = /^##\s+Active Wave/i;
+const ACTIVE_TASKS_HEADING = /^##\s+Active tasks\s*$/;
+const PARKED_HEADING = /parked/i;
+
+function isClosedStatus(status) {
+  return ARCHIVABLE_TERMINAL_STATUSES.has(status) || TERMINAL_SKIP_STATUSES.has(status);
+}
+
+/**
+ * The heading of the "## " section that holds taskId's block, when that section
+ * is neither the active one nor a parked one. null otherwise, and when the file
+ * does not hold exactly one block for the task.
+ *
+ * @param {string} markdown
+ * @param {string} taskId
+ * @param {RegExp} activeHeading
+ * @returns {string|null}
+ */
+function inactiveSectionHeading(markdown, taskId, activeHeading) {
+  const loc = locateTaskBlock(markdown, taskId);
+  if (loc.count !== 1) return null;
+  const headings = markdown.slice(0, loc.startIndex).match(/^##[ \t].*$/gm);
+  const heading = headings ? headings[headings.length - 1].trimEnd() : '(no section heading)';
+  return activeHeading.test(heading) || PARKED_HEADING.test(heading) ? null : heading;
+}
+
+/**
+ * T-1111: the one decision whether a status move would reopen a task where
+ * nobody sees it. Shared by --set-status and --update-status; pure.
+ *
+ * @param {string} backlogMarkdown - BACKLOG.md as read
+ * @param {string} taskStatusMarkdown - TASK_STATUS.md as read
+ * @param {string} taskId
+ * @param {string} targetStatus
+ * @returns {string|null} the refusal line, or null when the move is not refused
+ */
+function findStrandedReopenRefusal(backlogMarkdown, taskStatusMarkdown, taskId, targetStatus) {
+  if (isClosedStatus(targetStatus)) return null;
+  // The leading word in lower case, as --set-criterion reads a status, so
+  // "Deferred" and "deferred (until wave 3)" are closed too.
+  const currentStatus = String(readCurrentStatus(backlogMarkdown, taskId) || '').split(/\s+/)[0].toLowerCase();
+  if (!isClosedStatus(currentStatus)) return null;
+  const outside = [
+    ['BACKLOG.md', inactiveSectionHeading(backlogMarkdown, taskId, ACTIVE_WAVE_HEADING)],
+    ['TASK_STATUS.md', inactiveSectionHeading(taskStatusMarkdown, taskId, ACTIVE_TASKS_HEADING)],
+  ].filter(([, heading]) => heading !== null);
+  if (outside.length === 0) return null;
+  const where = outside.map(([file, heading]) => `"${safeText(heading)}" in ${file}`).join(' and ');
+  return `REFUSED: ${taskId} is ${currentStatus} and sits under ${where}, outside the active sections; nothing was written. Reopen it with: ./scripts/mavp-operator --rescope-task ${taskId} --status ${targetStatus}`;
+}
+
 // T-923: target statuses whose move prints the open-task criteria reminder.
 const REMINDER_STATUSES = new Set(['qa_passed', 'merged', 'deployed_dev', 'deployed_prod']);
 
@@ -354,33 +457,29 @@ function printCriteriaReminder(backlogMarkdown, movedIds, targetStatus) {
 
 function printUsage() {
   console.error(
-    `${BOLD}Usage:${RESET} ./scripts/mavp-operator --set-status T-NNN[,T-MMM,...] <status> [--commit <hash>] [--branch <name>] [--from <status>] [--needs-fix-rounds <N>]`
+    `${BOLD}Usage:${RESET} ./scripts/mavp-operator --set-status T-NNN[,T-MMM,...] <status> [--commit <hash> [--replace-commit]] [--branch <name>] [--from <status>] [--needs-fix-rounds <N>]`
   );
+  console.error(`${DIM}  --replace-commit  Only with --commit: replace a verified Evidence commit instead of keeping it (the keep rule applies on qa_passed and terminal targets)${RESET}`);
   console.error(`${DIM}  --from <status>  Precondition guard: skip tasks not currently at <status>${RESET}`);
   console.error(`${DIM}  --needs-fix-rounds <N>  N must match /^\\d+$/ — replaces an existing needs_fix_rounds: value in place, or inserts it, on any target status${RESET}`);
   console.error(`${DIM}  Entering merged/runtime_verified/deployed_dev/deployed_prod without a commit:, infra: (or artifact: on artifact tasks) Evidence field is refused with zero writes: commit first, then re-run with --commit <hash>${RESET}`);
+  console.error(`${DIM}  Reopening a closed task (merged class, deferred, deprecated) that sits outside the active sections is refused with zero writes: use --rescope-task T-NNN --status <status>${RESET}`);
   console.error(`${DIM}Valid statuses: ${VALID_STATUSES.join(', ')}${RESET}`);
 }
 
 const SET_STATUS_USAGE = [
-  'Usage: ./scripts/mavp-operator --set-status T-NNN[,T-MMM,...] <status> [--commit <hash|HEAD>] [--branch <name>] [--from <status>] [--needs-fix-rounds <N>]',
+  'Usage: ./scripts/mavp-operator --set-status T-NNN[,T-MMM,...] <status> [--commit <hash|HEAD> [--replace-commit]] [--branch <name>] [--from <status>] [--needs-fix-rounds <N>]',
   '',
+  'With --commit on a qa_passed or terminal target, an Evidence commit that a verified_at hash covers is kept when the new hash is not covered (one line names both remedies); --replace-commit forces the replacement and needs --commit.',
   'Batch-updates status for one or more tasks in BACKLOG.md and TASK_STATUS.md.',
   'A move into merged, runtime_verified, deployed_dev or deployed_prod whose resulting Evidence lacks the field the validator requires is refused (exit 1, zero writes): commit the work first, then re-run with --commit <hash>.',
+  'A move from a closed status (merged class, deferred, deprecated) to any other one is refused (exit 1, zero writes) when the task\'s block is outside the Active Wave section or its entry is outside the Active tasks section (a parked section counts as active): use --rescope-task T-NNN --status <status>.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
 function main() {
   // T-917: help first, before the identity header's read of PROCESS_STATE.json.
   if (handleHelpFlag(SET_STATUS_USAGE)) return;
-
-  printRepoIdentityHeader(ROOT, { mutating: true });
-
-  const rootGuard = guardMutatingRoot(ROOT, '--set-status');
-  if (rootGuard.blocked) {
-    process.exitCode = 1;
-    return;
-  }
 
   const argv = process.argv.slice(2);
 
@@ -392,6 +491,7 @@ function main() {
   let fromStatus = null;
   let needsFixRoundsFlagSeen = false;
   let needsFixRoundsRaw = null;
+  let replaceCommit = false;
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--commit' && i + 1 < argv.length) {
@@ -400,6 +500,8 @@ function main() {
       branchName = argv[++i];
     } else if (argv[i] === '--from' && i + 1 < argv.length) {
       fromStatus = argv[++i];
+    } else if (argv[i] === '--replace-commit') {
+      replaceCommit = true;
     } else if (argv[i] === '--needs-fix-rounds') {
       needsFixRoundsFlagSeen = true;
       if (i + 1 < argv.length) {
@@ -408,6 +510,24 @@ function main() {
     } else {
       positional.push(argv[i]);
     }
+  }
+
+  // --replace-commit is meaningful only with --commit (T-1056): refuse before
+  // any file is read or written, the identity header's read of PROCESS_STATE.json
+  // included.
+  if (replaceCommit && !commitHash) {
+    console.error(`${RED}Error: --replace-commit requires --commit <hash>.${RESET}`);
+    printUsage();
+    process.exitCode = 1;
+    return;
+  }
+
+  printRepoIdentityHeader(ROOT, { mutating: true });
+
+  const rootGuard = guardMutatingRoot(ROOT, '--set-status');
+  if (rootGuard.blocked) {
+    process.exitCode = 1;
+    return;
   }
 
   // Validate --needs-fix-rounds before any file is read or written: a
@@ -499,6 +619,23 @@ function main() {
   let backlog = readUtf8(BACKLOG_MD);
   let taskStatus = readUtf8(TASK_STATUS_MD);
 
+  // The status --from compares: BACKLOG.md's when it has one, else
+  // TASK_STATUS.md's, each read from the task's own block (T-608).
+  const currentStatusOf = (taskId) => readCurrentStatus(backlog, taskId) || readCurrentStatus(taskStatus, taskId);
+
+  // Reopen refusal (T-1111): refuse the ENTIRE run, with zero writes, when it
+  // would reopen any task outside the active sections. A task --from skips keeps
+  // its status and is not counted.
+  const reopenRefusals = [...new Set(normalisedIds)]
+    .filter((taskId) => fromStatus === null || currentStatusOf(taskId) === fromStatus)
+    .map((taskId) => findStrandedReopenRefusal(backlog, taskStatus, taskId, newStatus))
+    .filter(Boolean);
+  if (reopenRefusals.length > 0) {
+    for (const line of reopenRefusals) console.error(`${RED}${line}${RESET}`);
+    process.exitCode = 1;
+    return;
+  }
+
   // Writer refusal (T-745, widened by T-778): refuse the ENTIRE run — write
   // nothing — whenever this run would write Evidence AND any target task's
   // TASK_STATUS.md block carries a top-level, non-indented annotated Evidence
@@ -544,6 +681,9 @@ function main() {
   // different commit — surfaced in the summary below so the swap is never silent.
   const replacedCommits = [];
   const keptCommitTexts = [];
+  // T-1056: tasks whose verified Evidence commit was kept, and tasks that got N.
+  const keptVerifiedCommits = [];
+  const commitWrittenIds = [];
 
   for (const taskId of normalisedIds) {
     const inBacklog = taskExistsInFile(backlog, taskId);
@@ -558,7 +698,7 @@ function main() {
     }
 
     // --from precondition guard: check current status before mutating.
-    // Read from BACKLOG.md when available, fall back to TASK_STATUS.md.
+    // Read by currentStatusOf(): BACKLOG.md when available, else TASK_STATUS.md.
     // Both reads are bounded to taskId's OWN block via readCurrentStatus()
     // (readTaskField() under the hood) — when the target block has no
     // Status line (or the task/heading itself can't be resolved), the read
@@ -569,9 +709,7 @@ function main() {
     // "currently \"unknown\"" — never a neighbor's status masquerading as a
     // match.
     if (fromStatus !== null) {
-      const currentStatus =
-        (inBacklog ? readCurrentStatus(backlog, taskId) : null) ||
-        (inTaskStatus ? readCurrentStatus(taskStatus, taskId) : null);
+      const currentStatus = currentStatusOf(taskId);
       if (currentStatus !== fromStatus) {
         console.warn(
           `${YELLOW}Warning: ${taskId} is currently "${currentStatus || 'unknown'}", not "${fromStatus}" — skipped (--from guard).${RESET}`
@@ -618,15 +756,35 @@ function main() {
       // reaches this point — the guard above `continue`s first.)
       if (commitHash && inTaskStatus) {
         const currentEvidence = readCurrentEvidence(taskStatus, taskId);
-        const merge = mergeCommitEvidenceDetailed(currentEvidence, commitHash, branchName);
-        taskStatus = updateTaskEvidence(taskStatus, taskId, merge.evidence);
-        if (merge.replaced) {
-          replacedCommits.push({ taskId, ...merge.replaced });
-        }
-        // T-975: the key was followed by text that is not a hash-shaped token,
-        // so it was kept verbatim and the new pair appended — say so once.
-        if (merge.kept) {
-          keptCommitTexts.push(taskId);
+        // T-1056 keep rule: a verified Evidence commit survives a --commit that
+        // names an uncovered later commit, unless --replace-commit forces it.
+        // T-1076: the verified_at tokens are read through the validator's own
+        // getUxEvidenceText() on this task's own block (locateTaskBlock()), so a
+        // token written in a `- **ux:**` list item counts here exactly as it does
+        // in the validator's evidence_not_on_final_commit check.
+        const keep =
+          !replaceCommit && (newStatus === 'qa_passed' || TERMINAL_TASK_STATUSES.has(newStatus))
+            ? findVerifiedEvidenceCommitToKeep({
+                root: ROOT,
+                evidence: currentEvidence,
+                newHash: commitHash,
+                verifiedTokens: extractVerifiedAtHashes(readVerifiedTokenText(taskStatus, taskId)),
+              })
+            : null;
+        if (keep) {
+          keptVerifiedCommits.push({ taskId, ...keep });
+        } else {
+          const merge = mergeCommitEvidenceDetailed(currentEvidence, commitHash, branchName);
+          taskStatus = updateTaskEvidence(taskStatus, taskId, merge.evidence);
+          commitWrittenIds.push(taskId);
+          if (merge.replaced) {
+            replacedCommits.push({ taskId, ...merge.replaced });
+          }
+          // T-975: the key was followed by text that is not a hash-shaped token,
+          // so it was kept verbatim and the new pair appended — say so once.
+          if (merge.kept) {
+            keptCommitTexts.push(taskId);
+          }
         }
       }
       // --needs-fix-rounds (T-774): when supplied, write the EXPLICIT value
@@ -718,7 +876,7 @@ function main() {
     );
   }
   if (updated.length > 0 || evidenceOnly.length > 0) {
-    if (commitHash) {
+    if (commitHash && commitWrittenIds.length > 0) {
       console.log(
         `${GREEN}Evidence written: commit: ${commitHash} branch: ${branchName}${RESET}`
       );
@@ -737,7 +895,7 @@ function main() {
         `${YELLOW}Evidence commit text kept: ${keptId} the existing commit text is not a commit hash, so it was kept and the new commit/branch pair was appended${RESET}`
       );
     }
-    if (commitWarning) {
+    if (commitWarning && commitWrittenIds.length > 0) {
       console.warn(`${YELLOW}Warning: ${commitWarning}${RESET}`);
     }
     if (needsFixRounds !== null) {
@@ -752,6 +910,12 @@ function main() {
     for (const line of notesCountNotes) {
       console.log(`${YELLOW}${line}${RESET}`);
     }
+  }
+  // T-1056: one line per task whose verified Evidence commit was kept.
+  for (const k of keptVerifiedCommits) {
+    console.log(
+      `${YELLOW}Evidence commit kept: ${k.taskId} keeps ${k.keptHash} (covered by verified_at: ${k.verifiedToken}); ${commitHash} was not written because it is not covered — to record a deploy-commit runner pass, note it by hand as deploy_verified_at (free text the validator does not read), or force the replacement with --replace-commit${RESET}`
+    );
   }
   if (skipped.length > 0) {
     console.log(`${YELLOW}Skipped (${skipped.length}): ${skipped.join(', ')}${RESET}`);
@@ -768,4 +932,8 @@ function main() {
   process.exitCode = reportValidatorAfterWrite(runValidatorCommand({ root: ROOT }), { green: GREEN, yellow: YELLOW, red: RED, reset: RESET });
 }
 
-main();
+module.exports = { findStrandedReopenRefusal };
+
+if (require.main === module) {
+  main();
+}

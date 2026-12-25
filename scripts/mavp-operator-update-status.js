@@ -19,6 +19,12 @@
  * line; a task already inside the merged class. Same decision function as the
  * validator's check and as --set-status.
  *
+ * Reopen refusal (T-1111): a move of a closed task that sits outside the active
+ * sections to an open status is refused -- exit 1, zero writes, the validator
+ * not run -- by the same function and line as --set-status
+ * (findStrandedReopenRefusal() in mavp-operator-set-status.js); the line names
+ * --rescope-task as the route.
+ *
  * Examples:
  *   ./scripts/mavp-operator --update-status T-113 dev_done
  *   ./scripts/mavp-operator --update-status T-042 ready_for_qa
@@ -29,6 +35,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { printRepoIdentityHeader, guardMutatingRoot, locateTaskBlock, updateTaskField, handleHelpFlag, findMergedEvidenceOffender, formatMergedEvidenceRefusal, runValidatorCommand, VALIDATOR_VERDICT, VALIDATOR_NOT_RUN_EXIT_CODE, formatValidatorNotRunAfterWrite, validatorCombinedText } = require('./mavp-operator-lib.js');
+const { findStrandedReopenRefusal } = require('./mavp-operator-set-status.js');
 
 const ROOT = process.env.MAVERICKS_PROJECT_ROOT || path.resolve(__dirname, '..');
 const BACKLOG_MD = path.join(ROOT, 'BACKLOG.md');
@@ -82,6 +89,7 @@ function printUsage() {
   console.error(`${BOLD}Usage:${RESET} ./scripts/mavp-operator --update-status T-NNN <status>`);
   console.error(`${DIM}Valid statuses: ${VALID_STATUSES.join(', ')}${RESET}`);
   console.error(`${DIM}Entering merged/runtime_verified/deployed_dev/deployed_prod without the required Evidence field is refused with zero writes: use --set-status T-NNN <status> --commit <hash> after committing the work${RESET}`);
+  console.error(`${DIM}Reopening a closed task that sits outside the active sections is refused with zero writes: use --rescope-task T-NNN --status <status>${RESET}`);
 }
 
 const UPDATE_STATUS_USAGE = [
@@ -89,6 +97,7 @@ const UPDATE_STATUS_USAGE = [
   '',
   'Atomically sets a task\'s status in BACKLOG.md and TASK_STATUS.md.',
   'A move into merged, runtime_verified, deployed_dev or deployed_prod whose Evidence lacks the field the validator requires is refused (exit 1, zero writes): commit the work first, then use --set-status T-NNN <status> --commit <hash>.',
+  'A move from a closed status to any other one is refused (exit 1, zero writes) when the task sits outside the active sections: use --rescope-task T-NNN --status <status>.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
@@ -170,6 +179,14 @@ function main() {
 
   if (taskStatusLoc.count > 1) {
     console.error(`${RED}Error: ${normalisedId} has ${taskStatusLoc.count} duplicate headings in TASK_STATUS.md — refusing to update an ambiguous task. No files were written.${RESET}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  // Reopen refusal (T-1111): decided on the files as read, before any write.
+  const reopenRefusal = findStrandedReopenRefusal(backlog, taskStatus, normalisedId, newStatus);
+  if (reopenRefusal) {
+    console.error(`${RED}${reopenRefusal}${RESET}`);
     process.exitCode = 1;
     return;
   }

@@ -188,6 +188,19 @@ try {
     }
     console.log(`Sweep passed (${kind}): ${helpFlags.length} flags x 2 forms print help and dispatch nothing`);
 
+    // T-1083: the --apply-decomposition entry names --repo, and one line says a
+    // task with no repo is refused and where the repo can come from.
+    {
+      const lines = runCase(kind, ['--help']).stdout.split('\n');
+      assert.ok(lines.some((l) => l.trim().startsWith('--apply-decomposition [FILE] [--repo <name>] [--onto LIST]')), `FAIL (${kind}): help does not name [--repo <name>] for --apply-decomposition`);
+      const refusal = lines.filter((l) => l.includes('A task with no repo is refused'));
+      assert.strictEqual(refusal.length, 1, `FAIL (${kind}): expected one help line on the no-repo refusal, got ${JSON.stringify(refusal)}`);
+      for (const source of ['repo: key', '--repo <name>', 'docs/REPO_MAP.md', '--onto']) {
+        assert.ok(refusal[0].includes(source), `FAIL (${kind}): the refusal help line does not name "${source}": ${refusal[0]}`);
+      }
+      console.log(`Help text passed (${kind}): --apply-decomposition names --repo and the no-repo refusal`);
+    }
+
     // Named case 1: --set-next-action --help leaves next_action unchanged.
     {
       const r = runCase(kind, ['--set-next-action', '--help']);

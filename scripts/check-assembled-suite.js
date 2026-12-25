@@ -83,10 +83,19 @@
 // suite, which... — infinite recursion, ~12 minutes per level.
 //
 // Usage:
-//   node scripts/check-assembled-suite.js [--keep]
+//   node scripts/check-assembled-suite.js [--keep] [--help]
 //
 //   --keep   leave the assembled tree and the inner suite log on disk (their
 //            paths are printed either way) for post-mortem inspection.
+//   --help   print this usage and exit 0; starts no run and leaves the
+//            receipt alone.
+//
+// Any other argument is refused (exit 1, one ERROR line naming it) before the
+// clean-tree check and before the receipt is removed (T-1063): the run takes
+// about half an hour and its first act is to remove the current receipt, so an
+// unrecognised token must never be taken for a request to start it. The
+// parsing and the wording of the refusal come from the helpers the three
+// hardened publish command lines already share (mavp-publish-scan.js).
 //
 // No external dependencies — Node built-ins only (.claude/rules/scripts.md).
 
@@ -96,6 +105,9 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+// T-1063: the command-line helpers shared by the publish command lines.
+const { isDashLed, describeOffendingToken, describeSurplusArgument } = require('./mavp-publish-scan.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const ASSEMBLE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'mavp-publish-assemble.js');
@@ -425,8 +437,59 @@ function removePreviousReceipt(repoRoot) {
   return true;
 }
 
+/**
+ * Pure argument parser (T-1063): reads argv, touches nothing. Returns
+ * `{ keep, help, argError }`; `argError` holds the FIRST problem, or null.
+ * An unrecognised dash-led token and any positional word are problems; a
+ * repeated --keep or --help is harmless. Exported for the test.
+ */
+function parseArgs(argv) {
+  let keep = false;
+  let help = false;
+  let argError = null;
+  let positionalCount = 0;
+  for (const arg of argv) {
+    if (arg === '--keep') {
+      keep = true;
+    } else if (arg === '--help') {
+      help = true;
+    } else if (isDashLed(arg)) {
+      if (argError === null) {
+        argError = `unrecognised argument ${describeOffendingToken(arg)} — this command defines no such flag.`;
+      }
+    } else {
+      positionalCount++;
+      if (argError === null) {
+        argError = describeSurplusArgument(argv, arg, positionalCount, 'no positional arguments');
+      }
+    }
+  }
+  return { keep, help, argError };
+}
+
+const USAGE =
+  'Usage: node scripts/check-assembled-suite.js [--keep] [--help]\n' +
+  '\n' +
+  '  --keep   leave the assembled tree and the inner suite log on disk for post-mortem inspection.\n' +
+  '  --help   print this usage and exit 0 (starts no run, leaves the receipt alone).\n' +
+  '\n' +
+  '  Any other argument is refused before anything runs. A full run takes about half an hour\n' +
+  '  and removes the current receipt first.';
+
 function main() {
-  keepTempRoot = process.argv.slice(2).includes('--keep');
+  // T-1063: the argument check is the very first act — before the banner, the
+  // clean-tree check and the receipt removal.
+  const { keep, help, argError } = parseArgs(process.argv.slice(2));
+  if (argError) {
+    console.error(`ERROR: ${argError}`);
+    console.error(USAGE);
+    process.exit(1);
+  }
+  if (help) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+  keepTempRoot = keep;
 
   log('=== check-assembled-suite: running the SHIPPED suite in a mirror-shaped assembled tree ===');
   log(`Source repo: ${REPO_ROOT}`);
@@ -587,6 +650,8 @@ module.exports = {
   writeReceiptForHead,
   headCommitOf,
   removePreviousReceipt,
+  parseArgs,
+  USAGE,
   NO_RECEIPT_NOW,
   parseSuiteSummary,
   countAssembledTestFiles,

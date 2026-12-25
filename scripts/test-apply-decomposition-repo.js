@@ -6,7 +6,8 @@
 //   1. A block where task A has "repo: repo-a" and task B has
 //      "repo: repo-a, repo-b" produces "- **Repo:** repo-a" on A and
 //      "- **Repos:** repo-a, repo-b" on B in BACKLOG.md.
-//   2. A task with no repo: gets no Repo line.
+//   2. (T-1083) Repo resolution: per-task value, else --repo, else the only
+//      entry of docs/REPO_MAP.md; a task left with none refuses the whole run.
 //   3. A --repo <name> CLI flag supplies the batch default for tasks
 //      without their own repo: (and per-task repo: overrides it).
 //   4. TASK_STATUS stubs come from the shared lib buildTaskStatusEntry and
@@ -97,14 +98,14 @@ function makeFixtureRoot(name) {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 (acceptance criterion 2): a task with no repo: gets no Repo line.
+// Test 3 (T-1083): an empty repo value counts as absent, so the batch value
+// applies to it.
 // ---------------------------------------------------------------------------
 {
-  const taskC = { title: 'Task C', owner_role: 'developer', verification_type: 'runtime' };
-  const entryC = buildBacklogEntry('T-903', taskC);
-  assert.ok(!entryC.includes('**Repo'), `Test 3 FAIL: task with no repo: should have no Repo/Repos line, got:\n${entryC}`);
-  assert.strictEqual(resolveRepoLine(taskC, undefined), null, 'Test 3 FAIL: resolveRepoLine should return null with no repo and no batch default');
-  console.log('Test 3 passed: task with no repo: and no batch default gets no Repo line');
+  for (const empty of [undefined, '', '   ', ',', ' , ']) {
+    assert.strictEqual(resolveRepoLine({ repo: empty }, 'batch-repo'), '- **Repo:** batch-repo', `Test 3 FAIL: repo ${JSON.stringify(empty)} must fall back to the batch value`);
+  }
+  console.log('Test 3 passed: an empty per-task repo value counts as absent');
 }
 
 // ---------------------------------------------------------------------------
@@ -176,7 +177,7 @@ function makeFixtureRoot(name) {
   });
   const wrap = body => `<!-- mavp-decomposition-start -->\n${body}\n<!-- mavp-decomposition-end -->`;
   const taskText = (title, vt) =>
-    `title: ${title}\nowner_role: developer\ndepends_on: —\nverification_type: ${vt}\nproblem: P.\nacceptance_criteria: C.`;
+    `title: ${title}\nowner_role: developer\ndepends_on: —\nverification_type: ${vt}\nrepo: fixture-repo\nproblem: P.\nacceptance_criteria: C.`;
 
   const REFUSAL = 'apply-decomposition: task "Bad task" — unknown verification_type "integration" (allowed: artifact, runtime, unit, visual, manual)';
 
@@ -229,7 +230,7 @@ function makeFixtureRoot(name) {
   });
   const wrap = body => `<!-- mavp-decomposition-start -->\n${body}\n<!-- mavp-decomposition-end -->`;
   const task = (title, extra) =>
-    `title: ${title}\nowner_role: developer\nverification_type: unit\nproblem: P.\nacceptance_criteria: C.` + (extra ? '\n' + extra : '');
+    `title: ${title}\nowner_role: developer\nverification_type: unit\nrepo: fixture-repo\nproblem: P.\nacceptance_criteria: C.` + (extra ? '\n' + extra : '');
   const register = (name, tasks) => {
     const root = makeFixtureRoot('t857-' + name);
     const inputFile = path.join(root, 'decomposition.md');
@@ -343,7 +344,7 @@ function makeFixtureRoot(name) {
   });
   const validate = root => spawnSync(process.execPath, [path.join(__dirname, 'mavp-validator.js'), root], { encoding: 'utf8' });
   const wrap = body => `<!-- mavp-decomposition-start -->\n${body}\n<!-- mavp-decomposition-end -->`;
-  const BASE = 'title: Exploration task\nowner_role: main_agent\ndepends_on: —\nverification_type: artifact\ntype: exploration\nproblem: P.\nacceptance_criteria: C.';
+  const BASE = 'title: Exploration task\nowner_role: main_agent\ndepends_on: —\nverification_type: artifact\ntype: exploration\nrepo: fixture-repo\nproblem: P.\nacceptance_criteria: C.';
   const OUT_LINE = '- **Output doc:** docs/audits/sample-findings.md';
   const register = (name, body) => {
     const root = makeFixtureRoot('t957-' + name);
@@ -384,6 +385,170 @@ function makeFixtureRoot(name) {
 }
 
 // ---------------------------------------------------------------------------
+// Test 10 (T-1083): repo resolution and refusal through the real CLI, and the
+// invariant through the validator's own missing_repo_field check.
+// ---------------------------------------------------------------------------
+{
+  const lib = require('./mavp-operator-lib.js');
+  const CLI = path.join(__dirname, 'mavp-operator-apply-decomposition.js');
+  const ARTIFACTS = ['BACKLOG.md', 'TASK_STATUS.md', 'PROCESS_STATE.json'];
+  const sha = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const wrap = body => `<!-- mavp-decomposition-start -->\n${body}\n<!-- mavp-decomposition-end -->`;
+  const task = (title, repo) =>
+    `title: ${title}\nowner_role: developer\nverification_type: unit\nproblem: P.\nacceptance_criteria: C.` + (repo === undefined ? '' : `\nrepo: ${repo}`);
+  const read = (root, name) => fs.readFileSync(path.join(root, name), 'utf8');
+  const blockOf = (root, id) => lib.locateTaskBlock(read(root, 'BACKLOG.md'), id).rawBlock;
+
+  const makeRepoRoot = (name, mapIds) => {
+    const root = makeFixtureRoot('t1083-' + name);
+    if (mapIds) {
+      fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
+      const entries = mapIds.map(id => `## ${id}\n\n- **label:** ${id}\n`).join('\n');
+      fs.writeFileSync(path.join(root, 'docs', 'REPO_MAP.md'), `# Repo Map\n\n## What\n\nSchema prose.\n\n${entries}`, 'utf8');
+    }
+    return root;
+  };
+  const run = (root, body, args = []) => {
+    const inputFile = path.join(root, 'decomposition.md');
+    fs.writeFileSync(inputFile, wrap(body), 'utf8');
+    return spawnSync(process.execPath, [CLI, inputFile, ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, MAVERICKS_PROJECT_ROOT: root, MAVERICKS_SCRIPTS: __dirname },
+    });
+  };
+  // The validator's own predicate decides: set the tasks in_progress, run it, read its findings.
+  const missingRepoFindings = (root, ids) => {
+    for (const name of ['BACKLOG.md', 'TASK_STATUS.md']) {
+      let doc = read(root, name);
+      for (const id of ids) {
+        const loc = lib.locateTaskBlock(doc, id);
+        assert.strictEqual(loc.count, 1, `Test 10 FAIL: ${id} must be in ${name}`);
+        doc = doc.slice(0, loc.startIndex) + lib.setBlockField(loc.rawBlock, 'Status', 'in_progress') + doc.slice(loc.endIndex);
+      }
+      fs.writeFileSync(path.join(root, name), doc, 'utf8');
+    }
+    const res = spawnSync(process.execPath, [path.join(__dirname, 'mavp-validator.js'), root, '--json'], { encoding: 'utf8' });
+    const { findings } = JSON.parse(res.stdout).comparison;
+    return findings.filter(f => f.checkName === 'missing_repo_field' && ids.includes(f.taskId)).map(f => f.taskId);
+  };
+  const two = task('First task', undefined) + '\n---\n' + task('Second task', undefined);
+  const firstOnly = task('First task', 'own-repo') + '\n---\n' + task('Second task', undefined);
+
+  // Control: the validator check discriminates - a task without a Repo line is reported.
+  {
+    const root = makeRepoRoot('control');
+    fs.writeFileSync(path.join(root, 'BACKLOG.md'), BACKLOG_FIXTURE + buildBacklogEntry('T-901', { title: 'Bare', owner_role: 'developer', verification_type: 'unit' }), 'utf8');
+    fs.writeFileSync(path.join(root, 'TASK_STATUS.md'), TASK_STATUS_FIXTURE + buildTaskStatusEntry('T-901', 'Bare', 'developer', 'unit', 'planned'), 'utf8');
+    assert.deepStrictEqual(missingRepoFindings(root, ['T-901']), ['T-901'], 'Test 10 control FAIL: the validator must report a task with no Repo line');
+  }
+
+  // A: one-entry map, no --repo -> both default, one stdout line.
+  {
+    const root = makeRepoRoot('a-default', ['mapped-repo']);
+    const res = run(root, two);
+    assert.strictEqual(res.status, 0, `Test 10a FAIL: exit ${res.status}\n${res.stdout}\n${res.stderr}`);
+    for (const id of ['T-901', 'T-902']) {
+      assert.strictEqual(lib.extractBlockField(blockOf(root, id), 'Repo'), 'mapped-repo', `Test 10a FAIL: ${id} Repo line:\n${read(root, 'BACKLOG.md')}`);
+    }
+    const lines = res.stdout.split('\n').filter(l => l.includes('mapped-repo'));
+    assert.deepStrictEqual(lines, ['apply-decomposition: Repo "mapped-repo" taken from docs/REPO_MAP.md (its only entry) for 2 task(s): "First task", "Second task"'], `Test 10a FAIL: default line, stdout:\n${res.stdout}`);
+    assert.deepStrictEqual(missingRepoFindings(root, ['T-901', 'T-902']), [], 'Test 10a FAIL: missing_repo_field');
+    console.log(`Test 10a passed: ${lines[0]}`);
+  }
+
+  // Order: per-task value beats --repo and the map; --repo beats the map.
+  {
+    const root = makeRepoRoot('order', ['mapped-repo']);
+    const res = run(root, firstOnly, ['--repo', 'batch-repo']);
+    assert.strictEqual(res.status, 0, `Test 10 order FAIL: ${res.stdout}\n${res.stderr}`);
+    assert.strictEqual(lib.extractBlockField(blockOf(root, 'T-901'), 'Repo'), 'own-repo');
+    assert.strictEqual(lib.extractBlockField(blockOf(root, 'T-902'), 'Repo'), 'batch-repo');
+    assert.ok(!res.stdout.includes('mapped-repo'), `Test 10 order FAIL: no default line when nothing defaulted:\n${res.stdout}`);
+    assert.deepStrictEqual(missingRepoFindings(root, ['T-901', 'T-902']), [], 'Test 10 order FAIL: missing_repo_field');
+    const root2 = makeRepoRoot('order-own', ['mapped-repo']);
+    const res2 = run(root2, firstOnly);
+    assert.strictEqual(res2.status, 0, `Test 10 order FAIL: ${res2.stdout}\n${res2.stderr}`);
+    assert.strictEqual(lib.extractBlockField(blockOf(root2, 'T-901'), 'Repo'), 'own-repo');
+    assert.strictEqual(lib.extractBlockField(blockOf(root2, 'T-902'), 'Repo'), 'mapped-repo');
+    assert.ok(res2.stdout.includes('for 1 task(s): "Second task"'), `Test 10 order FAIL: the line names only the defaulted task:\n${res2.stdout}`);
+    assert.deepStrictEqual(missingRepoFindings(root2, ['T-901', 'T-902']), [], 'Test 10 order FAIL: missing_repo_field');
+    console.log('Test 10 order passed: per-task value > --repo > single repo-map entry');
+  }
+
+  // B: no map / two-entry map, second task has no repo -> refused, nothing written.
+  // C: the same block with --repo -> registered.
+  for (const [name, mapIds] of [['no-map', null], ['two-entry-map', ['repo-a', 'repo-b']]]) {
+    const root = makeRepoRoot('b-' + name, mapIds);
+    const files = ARTIFACTS.map(f => path.join(root, f));
+    const before = files.map(sha);
+    const res = run(root, firstOnly);
+    assert.strictEqual(res.status, 1, `Test 10b ${name} FAIL: expected exit 1, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const lines = res.stderr.split('\n');
+    const at = lines.indexOf('apply-decomposition: task "Second task" — no repo; give one with a "repo:" key in the block, --repo <name> for the whole batch, or a docs/REPO_MAP.md with exactly one entry');
+    assert.ok(at !== -1, `Test 10b ${name} FAIL: refusal line missing:\n${res.stderr}`);
+    assert.strictEqual(lines[at + 1], 'apply-decomposition: batch refused — nothing written.', `Test 10b ${name} FAIL: closing line:\n${res.stderr}`);
+    assert.ok(!res.stderr.includes('task "First task"'), `Test 10b ${name} FAIL: only the task with no repo is named:\n${res.stderr}`);
+    assert.deepStrictEqual(files.map(sha), before, `Test 10b ${name} FAIL: artifacts must be byte-identical`);
+    assert.ok(!fs.existsSync(path.join(root, '.mavp')), `Test 10b ${name} FAIL: no context bundle may be written`);
+    console.log(`Test 10b ${name} passed: ${lines[at]}`);
+
+    const resC = run(root, firstOnly, ['--repo', 'batch-repo']);
+    assert.strictEqual(resC.status, 0, `Test 10c ${name} FAIL: ${resC.stdout}\n${resC.stderr}`);
+    assert.strictEqual(lib.extractBlockField(blockOf(root, 'T-901'), 'Repo'), 'own-repo', `Test 10c ${name} FAIL: first keeps its own`);
+    assert.strictEqual(lib.extractBlockField(blockOf(root, 'T-902'), 'Repo'), 'batch-repo', `Test 10c ${name} FAIL: second takes the batch value`);
+    assert.deepStrictEqual(missingRepoFindings(root, ['T-901', 'T-902']), [], `Test 10c ${name} FAIL: missing_repo_field`);
+    console.log(`Test 10c ${name} passed: --repo fills the task without a repo key`);
+  }
+
+  // Placeholder: a bracket-wrapped value counts as absent in every source, so
+  // the next source applies. A comma list is judged as one string, as the
+  // validator judges it.
+  const phTask = repo => task('Placeholder task', repo);
+  for (const [name, value, args, expected] of [
+    ['task-value-to-map', '[repo-name]', [], 'mapped-repo'],
+    ['task-value-to-batch', '[repo-name]', ['--repo', 'batch-repo'], 'batch-repo'],
+    ['batch-value-to-map', undefined, ['--repo', '[repo-name]'], 'mapped-repo'],
+    ['both-to-map', '[repo-name]', ['--repo', '[other-name]'], 'mapped-repo'],
+    ['comma-list-all-bracketed', '[repo-a], [repo-b]', [], 'mapped-repo'],
+    ['trailing-comma', '[repo-name],', [], 'mapped-repo'],
+  ]) {
+    const root = makeRepoRoot('ph-' + name, ['mapped-repo']);
+    const res = run(root, phTask(value), args);
+    assert.strictEqual(res.status, 0, `Test 10 placeholder ${name} FAIL: ${res.stdout}\n${res.stderr}`);
+    assert.strictEqual(lib.extractBlockField(blockOf(root, 'T-901'), 'Repo'), expected, `Test 10 placeholder ${name} FAIL:\n${read(root, 'BACKLOG.md')}`);
+    assert.strictEqual(lib.extractBlockField(blockOf(root, 'T-901'), 'Repos'), null, `Test 10 placeholder ${name} FAIL: no Repos line`);
+    assert.deepStrictEqual(missingRepoFindings(root, ['T-901']), [], `Test 10 placeholder ${name} FAIL: missing_repo_field`);
+  }
+  // Values the validator counts as present are written as before.
+  for (const [name, value, field] of [['mixed-list', '[repo-name], real-repo', 'Repos'], ['em-dash', '—', 'Repo']]) {
+    const root = makeRepoRoot('ph-' + name, ['mapped-repo']);
+    const res = run(root, phTask(value));
+    assert.strictEqual(res.status, 0, `Test 10 placeholder ${name} FAIL: ${res.stdout}\n${res.stderr}`);
+    // The written line itself: extractBlockField reads an em-dash as empty.
+    assert.ok(blockOf(root, 'T-901').split('\n').includes(`- **${field}:** ${value}`), `Test 10 placeholder ${name} FAIL:\n${read(root, 'BACKLOG.md')}`);
+    assert.deepStrictEqual(missingRepoFindings(root, ['T-901']), [], `Test 10 placeholder ${name} FAIL: missing_repo_field`);
+  }
+  // No other source left: refused, nothing written. A placeholder map entry is no source either.
+  for (const [name, value, args, mapIds] of [
+    ['task-value', '[repo-name]', [], null],
+    ['batch-value', undefined, ['--repo', '[repo-name]'], null],
+    ['two-entry-map', '[repo-name]', [], ['repo-a', 'repo-b']],
+    ['placeholder-map-entry', undefined, [], ['[repo-name]']],
+  ]) {
+    const root = makeRepoRoot('ph-refuse-' + name, mapIds);
+    const files = ARTIFACTS.map(f => path.join(root, f));
+    const before = files.map(sha);
+    const res = run(root, phTask(value), args);
+    assert.strictEqual(res.status, 1, `Test 10 placeholder refuse ${name} FAIL: expected exit 1, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    assert.ok(res.stderr.includes('task "Placeholder task" — no repo'), `Test 10 placeholder refuse ${name} FAIL:\n${res.stderr}`);
+    assert.deepStrictEqual(files.map(sha), before, `Test 10 placeholder refuse ${name} FAIL: artifacts must be byte-identical`);
+    assert.ok(!fs.existsSync(path.join(root, '.mavp')), `Test 10 placeholder refuse ${name} FAIL: no context bundle may be written`);
+  }
+  console.log('Test 10 placeholder passed: a bracket-wrapped repo value counts as absent in every source');
+}
+
+// ---------------------------------------------------------------------------
 // Test 6: end-to-end through applyDecompositionFromString() — confirms the
 // full pipeline (parse -> build -> write) produces the same repo-field
 // behavior on real BACKLOG.md/TASK_STATUS.md fixture files, and that the
@@ -418,12 +583,13 @@ problem: Problem B.
 acceptance_criteria: Criteria B.
 repo: repo-a, repo-b
 ---
-title: Task C (no repo)
+title: Task C
 owner_role: developer
 depends_on: —
 verification_type: runtime
 problem: Problem C.
 acceptance_criteria: Criteria C.
+repo: repo-c
 <!-- mavp-decomposition-end -->`;
 
   return fresh.applyDecompositionFromString(input).then(() => {
@@ -432,10 +598,9 @@ acceptance_criteria: Criteria C.
 
     assert.ok(backlogOut.includes('- **Repo:** repo-a') && backlogOut.includes('### T-901 — Task A'), `Test 6 FAIL: BACKLOG.md should have T-901 with Repo: repo-a, got:\n${backlogOut}`);
     assert.ok(backlogOut.includes('- **Repos:** repo-a, repo-b'), `Test 6 FAIL: BACKLOG.md should have Repos: repo-a, repo-b for T-902, got:\n${backlogOut}`);
-    assert.ok(backlogOut.includes('### T-903 — Task C (no repo)'), 'Test 6 FAIL: T-903 should be registered');
-    // T-903 (no repo:) must not pick up any Repo/Repos line.
+    assert.ok(backlogOut.includes('### T-903 — Task C'), 'Test 6 FAIL: T-903 should be registered');
     const t903Block = backlogOut.split('### T-903')[1] || '';
-    assert.ok(!t903Block.includes('**Repo'), `Test 6 FAIL: T-903 (no repo:) should have no Repo line, got:\n${t903Block}`);
+    assert.ok(t903Block.includes('- **Repo:** repo-c'), `Test 6 FAIL: T-903 should have Repo: repo-c, got:\n${t903Block}`);
 
     assert.ok(taskStatusOut.includes('- **Last verified by:** —') && taskStatusOut.includes('- **Evidence:** —'), `Test 6 FAIL: TASK_STATUS.md stubs should include Last verified by and Evidence lines, got:\n${taskStatusOut}`);
 

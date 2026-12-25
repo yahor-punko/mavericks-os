@@ -373,12 +373,203 @@ console.log('\nAll T-1012 follow-up assertions passed.');
     encoding: 'utf8',
     env: guardEnv,
   });
-  assert.strictEqual(guard.status, 0, `Test T-1038 (guard) FAIL: the guard must still fail open (exit 0), got ${guard.status}:\n${guard.stderr}`);
-  assert.ok(/failing open/.test(guard.stderr), `Test T-1038 (guard) FAIL: the fail-open warning must still print, got: ${guard.stderr}`);
-  assert.ok(/position 2\b/.test(guard.stderr), `Test T-1038 (guard) FAIL: expected the position in the warning, got: ${guard.stderr}`);
+  assert.notStrictEqual(guard.status, 0, `Test T-1038 (guard) FAIL: the guard must fail closed (T-1078 fix round: exit non-zero), got ${guard.status}:\n${guard.stderr}`);
+  assert.ok(/BLOCKED/.test(guard.stderr) && !/failing open/.test(guard.stderr), `Test T-1038 (guard) FAIL: the BLOCKED line must print, not the fail-open warning, got: ${guard.stderr}`);
+  assert.ok(/position 2\b/.test(guard.stderr), `Test T-1038 (guard) FAIL: expected the position in the message, got: ${guard.stderr}`);
   assertNoEcho(guard, [nonAsciiOnly, goodName], 'guard');
 
-  console.log('Test T-1038 passed: the scanner refuses a dot-led and a non-ASCII-led entry by position with the true reason, the parser refusal reports positions 2 and 3, and the guard run through its own entry point still fails open without printing the entry');
+  console.log('Test T-1038 passed: the scanner refuses a dot-led and a non-ASCII-led entry by position with the true reason, the parser refusal reports positions 2 and 3, and the guard run through its own entry point fails closed (blocks) without printing the entry');
 }
 
 console.log('\nAll T-1038 assertions passed.');
+
+// ---------------------------------------------------------------------------
+// T-1068: line breaks separate private-name entries beside commas, in every
+// source that reaches the scanner (the command-line value and the environment
+// variable). Before this task a value with a line break between two names was
+// ONE entry holding the break, which no scanned line can match, so the second
+// name was never found. All names are built at runtime; no name sits in this
+// file as a contiguous literal.
+// ---------------------------------------------------------------------------
+{
+  const nameOne = ['zzzfake', 'alpha', 'corp'].join('');
+  const nameTwo = ['zzzfake', 'beta', 'corp'].join('');
+  const cleanEnv = () => {
+    const env = { ...process.env };
+    delete env.MAVP_PRIVATE_NAMES;
+    return env;
+  };
+  const scan = (dir, args, extraEnv) =>
+    spawnSync(process.execPath, [SCAN_SCRIPT, dir, ...args], { encoding: 'utf8', env: { ...cleanEnv(), ...extraEnv } });
+
+  const leakyTree = mkTempDir('mavp-scan-t1068-leaky-');
+  writeFile(path.join(leakyTree, 'README.md'), `hello\nsee ${nameTwo} for details\n`);
+  const cleanTree = mkTempDir('mavp-scan-t1068-clean-');
+  writeFile(path.join(cleanTree, 'README.md'), 'hello\nnothing private here\n');
+
+  // (2) the second name of a two-line value is found, through the flag and through the variable
+  for (const [label, value] of [
+    ['LF', `${nameOne}\n${nameTwo}`],
+    ['CRLF', `${nameOne}\r\n${nameTwo}\r\n`],
+    ['trailing commas', `${nameOne},\n${nameTwo},\n`],
+  ]) {
+    const viaFlag = scan(leakyTree, ['--private-names', value]);
+    assert.strictEqual(viaFlag.status, 1, `Test T-1068 FAIL (flag, ${label}): expected exit 1, got ${viaFlag.status}:\n${(viaFlag.stdout + viaFlag.stderr)}\n${viaFlag.stderr}`);
+    assert.ok(/README\.md:2/.test((viaFlag.stdout + viaFlag.stderr)), `Test T-1068 FAIL (flag, ${label}): expected a finding at README.md:2, got:\n${(viaFlag.stdout + viaFlag.stderr)}`);
+    const viaEnv = scan(leakyTree, [], { MAVP_PRIVATE_NAMES: value });
+    assert.strictEqual(viaEnv.status, 1, `Test T-1068 FAIL (env, ${label}): expected exit 1, got ${viaEnv.status}:\n${(viaEnv.stdout + viaEnv.stderr)}\n${viaEnv.stderr}`);
+    assert.ok(/README\.md:2/.test((viaEnv.stdout + viaEnv.stderr)), `Test T-1068 FAIL (env, ${label}): expected a finding at README.md:2, got:\n${(viaEnv.stdout + viaEnv.stderr)}`);
+    const clean = scan(cleanTree, ['--private-names', value]);
+    assert.strictEqual(clean.status, 0, `Test T-1068 FAIL (clean tree, ${label}): expected exit 0, got ${clean.status}:\n${clean.stdout}\n${clean.stderr}`);
+  }
+
+  // (3) a single-line comma-separated value keeps its findings and exit status
+  const oneLine = scan(leakyTree, ['--private-names', `${nameOne},${nameTwo}`]);
+  assert.strictEqual(oneLine.status, 1, `Test T-1068 FAIL (single line): expected exit 1, got ${oneLine.status}`);
+  assert.ok(/README\.md:2/.test((oneLine.stdout + oneLine.stderr)), `Test T-1068 FAIL (single line): expected README.md:2, got:\n${(oneLine.stdout + oneLine.stderr)}`);
+  assert.ok(/FOUND 1 finding/.test(oneLine.stdout + oneLine.stderr), `Test T-1068 FAIL (single line): expected exactly one finding, got:\n${oneLine.stdout + oneLine.stderr}`);
+
+  // (3) an unusable entry on the second line: refused by position, never printed
+  const dotLed = '.' + nameOne;
+  const badSecondLine = scan(cleanTree, ['--private-names', `${nameOne}\n${dotLed}`]);
+  assert.strictEqual(badSecondLine.status, 1, `Test T-1068 FAIL (entry on line 2): expected exit 1, got ${badSecondLine.status}`);
+  assert.ok(/entry 2 does not begin/.test(badSecondLine.stderr), `Test T-1068 FAIL (entry on line 2): expected entry 2, got:\n${badSecondLine.stderr}`);
+  assert.ok(!badSecondLine.stderr.includes(nameOne) && !badSecondLine.stdout.includes(nameOne), 'Test T-1068 FAIL (entry on line 2): no entry may be printed');
+
+  // (4) only line breaks, commas and spaces: zero names, the same two paths as before
+  for (const empty of ['\n', '\r\n', ' \n , \r\n,', ',\n,']) {
+    const viaFlag = scan(cleanTree, ['--private-names', empty]);
+    assert.strictEqual(viaFlag.status, 1, `Test T-1068 FAIL (empty flag ${JSON.stringify(empty)}): expected exit 1, got ${viaFlag.status}`);
+    assert.ok(/without a usable name/.test(viaFlag.stderr), `Test T-1068 FAIL (empty flag ${JSON.stringify(empty)}): expected the no-usable-name refusal, got:\n${viaFlag.stderr}`);
+    const viaEnv = scan(cleanTree, [], { MAVP_PRIVATE_NAMES: empty });
+    assert.strictEqual(viaEnv.status, 0, `Test T-1068 FAIL (empty env ${JSON.stringify(empty)}): expected exit 0, got ${viaEnv.status}`);
+    assert.ok(/private-repo-name detection disabled/.test(viaEnv.stderr), `Test T-1068 FAIL (empty env ${JSON.stringify(empty)}): expected the detection-disabled note, got:\n${viaEnv.stderr}`);
+  }
+  console.log('Test T-1068 passed: line breaks separate names through the flag and the variable, the single-line form is unchanged, an entry on line 2 is refused by position, and line-break-only values stay zero names');
+}
+
+console.log('\nAll T-1068 assertions passed.');
+
+// ---------------------------------------------------------------------------
+// T-1078: the splitter also cuts on the line separator, the paragraph
+// separator, the next-line control, the vertical tab and the form feed, and an
+// entry that still holds a control character after splitting and trimming is
+// refused by position, never printed. Before this task names separated by one
+// of those characters were ONE entry that no scanned line can match, so the
+// scan found nothing. Every name and every special character is built at
+// runtime (code points), none sits in this file as a literal.
+// ---------------------------------------------------------------------------
+{
+  const scanModule = require('./mavp-publish-scan.js');
+  const nameOne = ['zzzfake', 'alpha', 'corp'].join('');
+  const nameTwo = ['zzzfake', 'beta', 'corp'].join('');
+  const separators = [
+    ['line separator U+2028', String.fromCodePoint(0x2028)],
+    ['paragraph separator U+2029', String.fromCodePoint(0x2029)],
+    ['next-line control U+0085', String.fromCodePoint(0x85)],
+    ['vertical tab', String.fromCodePoint(0x0b)],
+    ['form feed', String.fromCodePoint(0x0c)],
+  ];
+  const cleanEnv = () => {
+    const env = { ...process.env };
+    delete env.MAVP_PRIVATE_NAMES;
+    return env;
+  };
+  const scan = (dir, args, extraEnv) =>
+    spawnSync(process.execPath, [SCAN_SCRIPT, dir, ...args], { encoding: 'utf8', env: { ...cleanEnv(), ...extraEnv } });
+  const leakyTree = mkTempDir('mavp-scan-t1078-leaky-');
+  writeFile(path.join(leakyTree, 'README.md'), `hello\nsee ${nameTwo} for details\n`);
+
+  // (1) each separator gives one entry per name, and the second name is found end to end
+  for (const [label, sep] of separators) {
+    const value = `${nameOne}${sep}${nameTwo}`;
+    assert.deepStrictEqual(scanModule.parsePrivateNamesList(value), [nameOne, nameTwo], `Test T-1078 FAIL (parse, ${label})`);
+    assert.deepStrictEqual(scanModule.splitPrivateNamesPieces(value), [nameOne, nameTwo], `Test T-1078 FAIL (split, ${label})`);
+    const viaFlag = scan(leakyTree, ['--private-names', value]);
+    assert.strictEqual(viaFlag.status, 1, `Test T-1078 FAIL (flag, ${label}): expected exit 1, got ${viaFlag.status}:\n${viaFlag.stdout}${viaFlag.stderr}`);
+    assert.ok(/README\.md:2/.test(viaFlag.stdout + viaFlag.stderr), `Test T-1078 FAIL (flag, ${label}): expected README.md:2, got:\n${viaFlag.stdout}${viaFlag.stderr}`);
+    const viaEnv = scan(leakyTree, [], { MAVP_PRIVATE_NAMES: value });
+    assert.strictEqual(viaEnv.status, 1, `Test T-1078 FAIL (env, ${label}): expected exit 1, got ${viaEnv.status}:\n${viaEnv.stdout}${viaEnv.stderr}`);
+    assert.ok(/README\.md:2/.test(viaEnv.stdout + viaEnv.stderr), `Test T-1078 FAIL (env, ${label}): expected README.md:2, got:\n${viaEnv.stdout}${viaEnv.stderr}`);
+  }
+
+  // (2) a control character inside an entry (a tab included) is refused by position, the entry never printed
+  const innerControls = [
+    ['tab', String.fromCodePoint(0x09)],
+    ['NUL', String.fromCodePoint(0x00)],
+    ['escape', String.fromCodePoint(0x1b)],
+    ['delete', String.fromCodePoint(0x7f)],
+  ];
+  const head = nameOne.slice(0, 5);
+  const tailPart = nameOne.slice(5);
+  for (const [label, ctl] of innerControls) {
+    const value = `${nameOne}${String.fromCodePoint(0x0c)}${head}${ctl}${tailPart}`;
+    let thrown = null;
+    try {
+      scanModule.parsePrivateNamesList(value);
+    } catch (e) {
+      thrown = e;
+    }
+    assert.ok(thrown, `Test T-1078 FAIL (parser, ${label}): expected a refusal`);
+    assert.ok(/position 2\b/.test(thrown.message), `Test T-1078 FAIL (parser, ${label}): expected position 2, got: ${thrown.message}`);
+    assert.ok(!thrown.message.includes(head) && !thrown.message.includes(tailPart), `Test T-1078 FAIL (parser, ${label}): the refusal must not contain the entry`);
+    assert.ok(!thrown.message.includes(ctl), `Test T-1078 FAIL (parser, ${label}): the refusal must not contain the control character`);
+    // (3) the command-line check counts the same pieces
+    assert.strictEqual(scanModule.findInvalidNamesEntryPosition(value), 2, `Test T-1078 FAIL (position, ${label})`);
+    // the scanner's command line and variable refuse by position and print no part of the entry
+    if (ctl !== String.fromCodePoint(0)) {
+      const run = scan(leakyTree, ['--private-names', value]);
+      assert.strictEqual(run.status, 1, `Test T-1078 FAIL (cli, ${label}): expected exit 1, got ${run.status}`);
+      assert.ok(/position 2\b/.test(run.stderr), `Test T-1078 FAIL (cli, ${label}): expected position 2, got:\n${run.stderr}`);
+      assert.ok(!run.stderr.includes(head) && !run.stdout.includes(head), `Test T-1078 FAIL (cli, ${label}): no part of the entry may be printed`);
+      const viaEnv = scan(leakyTree, [], { MAVP_PRIVATE_NAMES: value });
+      assert.notStrictEqual(viaEnv.status, 0, `Test T-1078 FAIL (env, ${label}): the refusal must not be silent`);
+      assert.ok(!(viaEnv.stdout + viaEnv.stderr).includes(head), `Test T-1078 FAIL (env, ${label}): no part of the entry may be printed`);
+    }
+  }
+
+  // (4) a tab at the edge of an entry is trimmed, as before; the old separators parse as before
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${String.fromCodePoint(9)}${nameOne}${String.fromCodePoint(9)}`), [nameOne]);
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${nameOne},${nameTwo}`), [nameOne, nameTwo]);
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${nameOne}\n${nameTwo}`), [nameOne, nameTwo]);
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${nameOne}\r\n${nameTwo}`), [nameOne, nameTwo]);
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${nameOne}\r${nameTwo}`), [nameOne, nameTwo]);
+  console.log('Test T-1078 passed: the five added separators split a names list into one entry per name end to end, an entry holding a control character is refused by position without being printed, and the old separators parse as before');
+}
+
+// T-1078 fix round: an invisible format character (Unicode category Cf) inside
+// an entry is refused by position like a control character, so it cannot glue
+// two names into one dead entry. A leading or trailing byte order mark is still
+// trimmed, and an ordinary space inside a multi-word name is still accepted.
+{
+  const scanModule = require('./mavp-publish-scan.js');
+  const nameOne = ['zzzfake', 'alpha', 'corp'].join('');
+  const nameTwo = ['zzzfake', 'beta', 'corp'].join('');
+  const formatChars = [
+    ['zero-width space U+200B', 0x200b],
+    ['word joiner U+2060', 0x2060],
+    ['right-to-left override U+202E', 0x202e],
+    ['byte order mark inside a name U+FEFF', 0xfeff],
+  ];
+  for (const [label, code] of formatChars) {
+    const ch = String.fromCodePoint(code);
+    const value = `${nameOne},${nameOne}${ch}${nameTwo}`;
+    let thrown = null;
+    try {
+      scanModule.parsePrivateNamesList(value);
+    } catch (e) {
+      thrown = e;
+    }
+    assert.ok(thrown, `Test T-1078 (Cf) FAIL (${label}): expected a refusal`);
+    assert.ok(/position 2\b/.test(thrown.message), `Test T-1078 (Cf) FAIL (${label}): expected position 2, got: ${thrown.message}`);
+    assert.ok(!thrown.message.includes(nameOne) && !thrown.message.includes(nameTwo) && !thrown.message.includes(ch), `Test T-1078 (Cf) FAIL (${label}): the refusal must not contain the entry or the character`);
+    assert.strictEqual(scanModule.findInvalidNamesEntryPosition(value), 2, `Test T-1078 (Cf) FAIL (${label}): command-line position`);
+  }
+  const bom = String.fromCodePoint(0xfeff);
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${bom}${nameOne}${bom}`), [nameOne], 'Test T-1078 (Cf) FAIL: a leading and trailing BOM is trimmed');
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${nameOne} ${nameTwo}`), [`${nameOne} ${nameTwo}`], 'Test T-1078 (Cf) FAIL: an ordinary space inside a multi-word name is allowed');
+  assert.deepStrictEqual(scanModule.parsePrivateNamesList(`${nameOne}${String.fromCodePoint(0xa0)}${nameTwo}`), [`${nameOne}${String.fromCodePoint(0xa0)}${nameTwo}`], 'Test T-1078 (Cf) FAIL: a no-break space (Zs) inside a name is allowed');
+  console.log('Test T-1078 (Cf) passed: format characters inside an entry are refused by position and never printed; a BOM at the edge is trimmed; spaces inside a multi-word name stay allowed');
+}
+
+console.log('\nAll T-1078 assertions passed.');

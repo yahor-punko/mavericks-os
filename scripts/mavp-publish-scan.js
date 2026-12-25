@@ -20,7 +20,7 @@
 // names into the public repo via the scanner's own source, and (b) be
 // useless to any other adopter whose private names differ.
 //
-//   --private-names name1,name2,...   comma-separated list, checked first
+//   --private-names name1,name2,...   list separated by commas or line breaks, checked first
 //   MAVP_PRIVATE_NAMES=name1,name2,...  env var fallback if the flag is absent
 //
 // If neither is supplied, the "Private repo name" category is simply
@@ -213,7 +213,48 @@ function buildPrivateNameRegexes(names) {
     });
 }
 
-// Splits/trims/filters a raw comma-separated private-names string into an
+// The separators of a private-names list (T-1068, T-1078): a comma, or a line
+// break, so a names file written one name per line parses into one entry per
+// line. The line breaks are LF, CR LF, a lone CR, and also the line separator
+// (U+2028), the paragraph separator (U+2029), the next-line control (U+0085),
+// the vertical tab and the form feed, which editors, other platforms and pasted
+// text produce and which would otherwise leave two names as ONE entry that
+// passes the usable-name check and can match no scanned line. A CR LF pair is
+// ONE separator, so a Windows-written file does not gain an empty piece per
+// line. Single definition: the parser, its refusal message and
+// findInvalidNamesEntryPosition() all count over the pieces this function
+// returns, so the positions they print cannot drift from what the parser
+// produced. Empty and padded pieces are kept (the trim and the empty filter are
+// the parser's); only the cutting lives here.
+function splitPrivateNamesPieces(raw) {
+  return String(raw).split(/\r\n|[,\r\n\u2028\u2029\u0085\v\f]/);
+}
+
+// True when an entry holds a control character (Unicode category Cc), such as a
+// tab or a NUL inside a name, or an invisible format character (category Cf:
+// the zero-width space, the word joiner, the right-to-left override, a byte
+// order mark inside a name and the like). The splitter removes the line-break
+// controls, so what can still reach this check after splitting and trimming is
+// such a character INSIDE an entry. It would glue two names into one dead entry
+// (a zero-width space between two names reads as one name to a human and
+// matches no scanned line), so the entry is refused by position exactly as a
+// punctuation-only entry is (T-1078). A leading or trailing byte order mark is
+// removed by trim() before this check; ordinary spaces (category Zs) inside a
+// multi-word name are not matched and stay allowed.
+function hasControlCharacter(entry) {
+  return /[\p{Cc}\p{Cf}]/u.test(entry);
+}
+
+// The one refusal rule over a trimmed, non-empty entry: no ASCII word character
+// (isUsablePrivateName) or a control or invisible format character inside it. Used by the parser;
+// findInvalidNamesEntryPosition() applies its stricter first-character rule
+// beside the same control-character check.
+function isRefusedNamesEntry(entry) {
+  return !isUsablePrivateName(entry) || hasControlCharacter(entry);
+}
+
+// Splits/trims/filters a raw private-names string (entries separated by commas
+// or line breaks, see splitPrivateNamesPieces above) into an
 // array of non-empty, trimmed names. This is the SINGLE SOURCE OF TRUTH for
 // that parsing (T-511) — scripts/mavp-publish-build.js imports this exact
 // function for its own mandatory-flag gate instead of carrying a duplicate
@@ -224,8 +265,9 @@ function buildPrivateNameRegexes(names) {
 // script deliberately does not use — see the file header of
 // mavp-publish-build.js on why the mandatory-flag gate stays argv-only).
 //
-// THROWS (T-510) when any entry, after trim, is non-empty but punctuation-only
-// (see isUsablePrivateName above) — e.g. "good-name,***" throws rather than
+// THROWS (T-510, T-1078) when any entry, after trim, is non-empty but
+// punctuation-only (see isUsablePrivateName above), or still holds a control
+// character such as a tab inside a name (see hasControlCharacter above) — e.g. "good-name,***" throws rather than
 // silently returning ["good-name"]. This is a deliberate fail-closed choice,
 // not a silent-drop: a mixed list is exactly the case where an operator is
 // least likely to notice a silently narrowed detection set (a purely
@@ -239,30 +281,29 @@ function buildPrivateNameRegexes(names) {
 // let it propagate as an uncaught exception.
 function parsePrivateNamesList(raw) {
   if (!raw) return [];
-  const names = raw
-    .split(',')
+  const names = splitPrivateNamesPieces(raw)
     .map((n) => n.trim())
     .filter(Boolean);
-  const unusable = names.filter((name) => !isUsablePrivateName(name));
+  const unusable = names.filter(isRefusedNamesEntry);
   if (unusable.length > 0) {
     // T-1038: the refused entries are NEVER printed. An entry written wholly in
     // a non-ASCII script has no ASCII word character and lands here, so echoing
     // the entry would print a real private name (at publish, at scan and, from
     // the pre-commit guard's fail-open warning, on every commit). Only the
-    // 1-based positions are reported, counted over the comma-separated pieces
-    // exactly as findInvalidNamesEntryPosition() counts them. The names can come
+    // 1-based positions are reported, counted over the pieces between commas and
+    // line breaks exactly as findInvalidNamesEntryPosition() counts them. The names can come
     // from the command line, the environment variable or the names file, so the
     // text does not name --private-names as the only source.
     const positions = [];
-    raw.split(',').forEach((piece, i) => {
+    splitPrivateNamesPieces(raw).forEach((piece, i) => {
       const entry = piece.trim();
-      if (entry !== '' && !isUsablePrivateName(entry)) positions.push(i + 1);
+      if (entry !== '' && isRefusedNamesEntry(entry)) positions.push(i + 1);
     });
     throw new Error(
       `parsePrivateNamesList: refusing the private-name entries at ${describePositions(positions)} ` +
-        '(counted over the comma-separated pieces; the entries themselves are not shown) — they hold no ' +
+        '(counted over the pieces between commas and line breaks; the entries themselves are not shown) — they hold no ' +
         'ASCII letter, digit or underscore (for example punctuation-only entries, or entries written wholly ' +
-        'in a non-ASCII script), so they cannot match the word-boundary-anchored detection regex and ' +
+        'in a non-ASCII script) or they hold a control or invisible format character (for example a tab or a zero-width space inside a name), so they cannot match the word-boundary-anchored detection regex and ' +
         'accepting them would silently disable detection for that entry. Remove or fix those entries in the ' +
         'names list that was read (the --private-names value, the MAVP_PRIVATE_NAMES variable or the ' +
         'private-names file).'
@@ -411,25 +452,27 @@ function looksLikeNamesFlag(token) {
 
 // Checks a command-line names value. Returns null when every non-empty entry
 // begins with an ASCII letter, digit or underscore (the only first characters a
-// private name can match on: detection is word-boundary anchored), otherwise
-// the 1-based position of the first entry that does not, counted over the
-// comma-separated pieces. Only the position is ever reported, never the entry.
+// private name can match on: detection is word-boundary anchored) and holds no
+// control character (T-1078), otherwise
+// the 1-based position of the first entry that fails either, counted over the
+// pieces between commas and line breaks (splitPrivateNamesPieces, the pieces the
+// parser itself produces). Only the position is ever reported, never the entry.
 // Command line only: parsePrivateNamesList() and resolvePrivateNames() are
 // deliberately left alone, so the environment-variable path, the pre-commit
 // guard and the operator commands keep their behaviour.
 function findInvalidNamesEntryPosition(raw) {
   if (typeof raw !== 'string') return null;
-  const pieces = raw.split(',');
+  const pieces = splitPrivateNamesPieces(raw);
   for (let i = 0; i < pieces.length; i++) {
     const entry = pieces[i].trim();
-    if (entry !== '' && !/^\w/.test(entry)) return i + 1;
+    if (entry !== '' && (!/^\w/.test(entry) || hasControlCharacter(entry))) return i + 1;
   }
   return null;
 }
 
 function describeInvalidNamesEntry(flag, position) {
   return (
-    `${flag} entry ${position} does not begin with an ASCII letter, digit or underscore — refusing ` +
+    `${flag} entry ${position} does not begin with an ASCII letter, digit or underscore, or holds a control or invisible format character — refusing ` +
     '(only its position is shown, never the entry; a private name is matched on a word boundary, ' +
     'so an entry that begins with any other character is found only where it directly follows an ASCII ' +
     'letter, digit or underscore, which is almost never what is meant).'
@@ -703,8 +746,9 @@ function printUsage() {
     'Usage: node scripts/mavp-publish-scan.js <assembled-dir> [--private-names name1,name2,...]\n' +
       '\n' +
       '  <assembled-dir>       directory produced by mavp-publish-assemble.js\n' +
-      '  --private-names LIST  comma-separated private repo/project names to\n' +
-      '                        detect (e.g. "acme-,foobar,widgetco"). A name\n' +
+      '  --private-names LIST  private repo/project names, separated by commas\n' +
+      '                        or line breaks, to detect (e.g.\n' +
+      '                        "acme-,foobar,widgetco"). A name\n' +
       '                        ending in "-" matches as a prefix. Falls back\n' +
       '                        to the MAVP_PRIVATE_NAMES env var if omitted.\n' +
       '                        If neither is supplied, private-repo-name\n' +
@@ -745,7 +789,7 @@ function main() {
     }
     if (given.length === 0) {
       console.error(
-        'ERROR: --private-names was given without a usable name — an empty value, commas only, or the flag ' +
+        'ERROR: --private-names was given without a usable name — an empty value, commas and line breaks only, or the flag ' +
           'as the last argument. Refusing: this would switch private-name detection off. Supply at least one ' +
           'name, or leave the flag out (and MAVP_PRIVATE_NAMES unset) to run without that category.'
       );
@@ -862,6 +906,7 @@ module.exports = {
   PATH_LOCATION_MARKER,
   isAllowed,
   parsePrivateNamesList,
+  splitPrivateNamesPieces,
   resolvePrivateNames,
   buildCategories,
   buildPrivateNameRegexes,

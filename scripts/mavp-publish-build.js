@@ -636,10 +636,12 @@ function assertCleanSourceRepo() {
     abort(`could not read git status of source repo at ${REPO_ROOT}`);
   }
   if (status.stdout.trim().length > 0) {
-    console.error('\nDirty source repo (uncommitted changes):');
+    console.error('\nDirty source repo (uncommitted or untracked changes):');
     console.error(status.stdout);
     abort(
-      `${REPO_ROOT} has uncommitted changes — commit or stash them first. ` +
+      `${REPO_ROOT} has uncommitted or untracked changes — commit them, or stash them with untracked ` +
+        'files included (git stash push --include-untracked; a plain git stash leaves untracked files ' +
+        'behind, and the porcelain check counts them). ' +
         'Publishing a tree that does not match any commit makes the build unreproducible.'
     );
   }

@@ -11,7 +11,8 @@
  * 5. If commits are left unpushed (T-1028: whether or not every task is
  *    merged), ends with the push question: the prompt at a real terminal only;
  *    the non-interactive path prints a PUSH_QUESTION block for the coordinator
- *    to put to the operator, never pushes and ignores --push (T-990). The wave
+ *    to put to the operator, never pushes and ignores --push (T-990). A run that
+ *    withheld its writes raises no question (T-1077). The wave
  *    itself is advanced only by --close-wave — T-820; this command never
  *    touches the wave counter
  *
@@ -1801,9 +1802,70 @@ function runValidator() {
  * which picks the wording of the SKIPPED lines.
  */
 function validatorWithholdsWrites(result) {
-  if (result.notRun) return { kind: 'not_run' };
-  if (result.code === 2) return { kind: 'repair' };
+  if (result.notRun) return { kind: 'not_run', reason: result.reason };
+  if (result.code === 2) return { kind: 'repair', reason: null };
   return null;
+}
+
+// T-1067: the exit status of a run that withheld its writes. 2 is the validator's
+// own "repair required" code and the one the pre-commit hook blocks on; a run
+// that withheld both writes did not close the session, whichever of the two
+// conditions (repair required, validator gave no verdict) withheld them. The
+// process-level callers are the operator wrapper (passes the status through) and
+// tests; --close-wave never starts this script as a process (it imports
+// runValidator() only), so no caller reads a different value.
+const NOT_CLOSED_EXIT_CODE = 2;
+
+/**
+ * T-1067: the one closing line of a run whose writes were withheld, in place of
+ * `Session closed.`: it says the session was not closed, which condition
+ * withheld the writes, and the command to run next. Contains no `Session closed`.
+ */
+function buildNotClosedLine(withhold) {
+  if (withhold.kind === 'not_run') {
+    return `Session NOT closed — the validator did not run (${withhold.reason}), so nothing was checked, PROCESS_STATE.json was not updated and no session commit was made; run ./scripts/mavp-operator --validate, then re-run ./scripts/mavp-operator --close-session`;
+  }
+  return 'Session NOT closed — the validator reported repair required (exit 2), so PROCESS_STATE.json was not updated and no session commit was made; repair what it reported, then re-run ./scripts/mavp-operator --close-session';
+}
+
+/**
+ * T-1067: the end of a close-session run, both run modes. A withheld run prints
+ * the not-closed line LAST (no saved-report line, no RENAME_SESSION label: both
+ * announce a close that did not happen) and sets exit status 2; any other run
+ * prints the closed line, the saved-report line and the label exactly as before.
+ */
+function printClosingLines(withhold, renameLabel) {
+  if (withhold) {
+    console.log(`${RED}${BOLD}✗ ${buildNotClosedLine(withhold)}${RESET}`);
+    process.exitCode = NOT_CLOSED_EXIT_CODE;
+    return;
+  }
+  console.log(`${BOLD}Session closed.${RESET}`);
+
+  printSavedReportLine();
+
+  // Emit RENAME_SESSION line for /rename command
+  console.log(`\nRENAME_SESSION: ${renameLabel}\n`);
+}
+
+// T-1077: the one line a run that withheld its writes prints in place of the push
+// section, in the vocabulary of buildNoPushQuestionLine()'s not-raised line.
+const PUSH_NOT_RAISED_NOT_CLOSED_LINE = 'Push question not raised: the session was not closed.';
+
+/**
+ * T-1077: decides the push section of a close-session run, both run modes. A run
+ * whose writes were withheld (validator repair required, or the validator did not
+ * run) did not close the session, so no push question is raised on it: neither
+ * the non-interactive block nor the interactive prompt, and no push-skipped or
+ * --push-ignored reminder either, since each of them points at a push of
+ * unclosed state. Returns { raise: false, line } for such a run and
+ * { raise: true, line: null } for any other. Pure: the callers print the line.
+ * The interactive prompt cannot be produced in the test suite (no pseudo-terminal),
+ * so the interactive case is pinned through this function.
+ */
+function decidePushSection(withhold) {
+  if (withhold) return { raise: false, line: PUSH_NOT_RAISED_NOT_CLOSED_LINE };
+  return { raise: true, line: null };
 }
 
 /**
@@ -2350,7 +2412,7 @@ function buildWorktreeHygieneAdvisory(root) {
     return suggestionLine ? `${countsLine}\n${suggestionLine}` : countsLine;
   } catch (err) {
     if (err instanceof UnresolvableMainRefError) {
-      return `Worktree hygiene: unable to classify — mainRef '${err.mainRef}' does not resolve to a commit (see --worktree-report --main-ref)`;
+      return `Worktree hygiene: unable to classify — ${err.message} (see --worktree-report --main-ref)`;
     }
     return null;
   }
@@ -2378,6 +2440,7 @@ function buildRecentWorktreeWorkBlock(root, options) {
     return {
       lines: [fmt.headline, ...fmt.entryLines.map((l) => `  - ${l}`), ...fmt.noteLines],
       count: entries.length,
+      held: entries.filter((e) => e.heldFor).length,
     };
   } catch {
     return null;
@@ -2388,8 +2451,10 @@ function buildRecentWorktreeWorkBlock(root, options) {
 function printRecentWorktreeWorkBlock(root) {
   const block = buildRecentWorktreeWorkBlock(root);
   if (!block) return;
+  // T-1097: a held worktree is listed whatever its age, so the line says so.
+  const what = block.held > 0 ? 'hold recent work not on main or are held for a task' : 'hold recent work not on main';
   recordAdvisory(
-    `${block.count} linked worktree(s) hold recent work not on main — see the block above; ` +
+    `${block.count} linked worktree(s) ${what} — see the block above; ` +
       'if a sub-agent that has not reported owns one, do not end the chat (T-995)'
   );
   for (const line of block.lines) console.log(`${YELLOW}${line}${RESET}`);
@@ -3053,7 +3118,13 @@ async function runNonInteractive(args) {
   // declared mode is consulted here - a push needs a person between the table
   // and the push, and the only place this command offers one is the interactive
   // prompt at a real terminal.
-  await printNonInteractivePushSection(args);
+  const pushSection = decidePushSection(withhold);
+  if (pushSection.raise) {
+    await printNonInteractivePushSection(args);
+  } else {
+    // T-1077: a run that withheld its writes did not close the session; no question, one line.
+    console.log(`\n${DIM}${pushSection.line}${RESET}`);
+  }
 
   // Version bump warning — T-530: release-aware (see classifyVersionBumpAdvisory()).
   // T-649: a following line names the changed path(s) when available.
@@ -3075,13 +3146,7 @@ async function runNonInteractive(args) {
   printDeployedDevAdvisory(activeTasks, deployContours);
 
   printAdvisoryRecap();
-  console.log(`${BOLD}Session closed.${RESET}`);
-
-  printSavedReportLine();
-
-  // Emit RENAME_SESSION line for /rename command
-  const renameLabel = buildRenameLabel(sessionWave, sessionNumber, sessionMergedIds);
-  console.log(`\nRENAME_SESSION: ${renameLabel}\n`);
+  printClosingLines(withhold, buildRenameLabel(sessionWave, sessionNumber, sessionMergedIds));
 }
 
 async function runInteractive() {
@@ -3405,16 +3470,16 @@ async function runInteractive() {
   // T-1028: the push prompt whenever commits are left unpushed, not only when
   // every task is merged. The [Y/n] prompt IS the human authorization - valid
   // because the results table above already printed.
-  await runInteractivePushSection();
+  const pushSection = decidePushSection(withhold);
+  if (pushSection.raise) {
+    await runInteractivePushSection();
+  } else {
+    // T-1077: a run that withheld its writes did not close the session; no prompt, one line.
+    console.log(`\n${DIM}${pushSection.line}${RESET}`);
+  }
 
   printAdvisoryRecap();
-  console.log(`${BOLD}Session closed.${RESET}`);
-
-  printSavedReportLine();
-
-  // Emit RENAME_SESSION line for /rename command
-  const renameLabel = buildRenameLabel(sessionWave, sessionNumber, sessionMergedIds);
-  console.log(`\nRENAME_SESSION: ${renameLabel}\n`);
+  printClosingLines(withhold, buildRenameLabel(sessionWave, sessionNumber, sessionMergedIds));
 }
 
 // T-1027: the close commit's subject, one constant for the commit step and for
@@ -3668,4 +3733,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { NON_INTERACTIVE_PUSH_IGNORED_MESSAGE, decidePushPrompt, PIPED_TERMINAL_OVERRIDE_ENV, PIPED_PUSH_ANSWER_LABEL, PUSH_PROMPT_OVERRIDE_NOTICE, PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE, buildMergedEvidenceRefusalLine, NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, buildRecentWorktreeWorkBlock, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory, PUSH_QUESTION_TOKEN, buildPushQuestionBlock, buildNoPushQuestionLine, isPushAffirmative, NON_INTERACTIVE_PUSH_IGNORED_WITH_QUESTION_MESSAGE };
+module.exports = { NON_INTERACTIVE_PUSH_IGNORED_MESSAGE, decidePushPrompt, PIPED_TERMINAL_OVERRIDE_ENV, PIPED_PUSH_ANSWER_LABEL, PUSH_PROMPT_OVERRIDE_NOTICE, PUSH_PROMPT_TERMINAL_REQUIRED_MESSAGE, buildMergedEvidenceRefusalLine, NO_DEPLOY_LABEL, parseBacklogNoDeploy, moveTaskToCompleted, sweepTerminalSkipTasks, assertMergedRecordsUncontaminated, ALREADY_TERMINAL_STATUSES, parseActiveTasks, updateTaskStatusField, isTaskHeadingFor, headingLeadingTaskId, updateProcessStateJson, resolveMode, buildVolatileNextActionNotice, buildWaveCompletionAnnouncement, buildWorktreeHygieneAdvisory, buildRecentWorktreeWorkBlock, runValidator, getDeployLabel, isCommitReachableFromRemote, resolveRemoteTrackingRef, printSessionCompletedTable, checkVersionBump, classifyVersionBumpAdvisory, computeScriptsDriftAgainstMirror, readCurrentMavericksVersion, resolveMirrorTagsForVersionBump, VERSION_BUMP_LINE, VERSION_UNRELEASED_LINE, formatVersionBumpPathsLine, buildAutoSummary, findShippedUnbookedCandidates, computeShippedUnbookedAdvisory, formatShippedUnbookedProposal, printShippedUnbookedAdvisory, SHIPPED_UNBOOKED_ADVISORY_STATUS, SHIPPED_UNBOOKED_STANDDOWN_LINE, findExecutionLogOmissions, printExecutionLogOmissionWarning, loadShipManifestSet, getCommitChangedFiles, findShipTouchingChangelogOmissions, printChangelogShipOmissionWarning, resetAdvisoryCollector, recordAdvisory, printAdvisoryRecap, CI_CHECK_COMMAND, CI_CHECK_POST_PUSH_LINE, CI_CHECK_REMINDER_SUFFIX, buildSuiteReceiptLine, buildFeedbackCaptureAdvisory, PUSH_QUESTION_TOKEN, buildPushQuestionBlock, buildNoPushQuestionLine, isPushAffirmative, NON_INTERACTIVE_PUSH_IGNORED_WITH_QUESTION_MESSAGE, decidePushSection, PUSH_NOT_RAISED_NOT_CLOSED_LINE };

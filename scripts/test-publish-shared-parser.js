@@ -393,9 +393,58 @@ const fakeOrdinaryName = ['delta', 'name'].join('-');
   console.log('Test 7b passed: the refusal names positions 2 and 3, prints none of the entries, and says the entries hold no ASCII letter, digit or underscore');
 }
 
+// ---------------------------------------------------------------------------
+// Test 8 (T-1068): line breaks separate entries beside commas, in the one
+// parser, and the refusal positions are counted over the pieces it produces.
+// Expected values come from the contract (a comma, LF, CR LF or lone CR ends an
+// entry; a CR LF pair is ONE separator; empty pieces count toward a position;
+// a value holding only separators, spaces and nothing else parses to zero
+// names), not from a run. Names are built at runtime.
+// ---------------------------------------------------------------------------
+{
+  const scanExports = require(SCAN_SCRIPT);
+  const buildExports = require(BUILD_SCRIPT);
+  const a = ['zzzfake', 'alpha', 'corp'].join('');
+  const b = ['zzzfake', 'beta', 'corp'].join('');
+  const c = ['zzzfake', 'gamma', 'corp'].join('');
+  const table = [
+    { label: 'LF', input: `${a}\n${b}`, expect: [a, b] },
+    { label: 'CR LF', input: `${a}\r\n${b}\r\n`, expect: [a, b] },
+    { label: 'lone CR', input: `${a}\r${b}`, expect: [a, b] },
+    { label: 'comma and line break mixed', input: `${a},\n${b}, ${c}`, expect: [a, b, c] },
+    { label: 'blank lines and padding', input: `\n ${a} \n\n\t${b}\t\n`, expect: [a, b] },
+    { label: 'single line, comma separated (unchanged)', input: `${a},${b}`, expect: [a, b] },
+    { label: 'only line breaks', input: '\n\r\n\r', expect: [] },
+    { label: 'only commas, line breaks and spaces', input: ' ,\n, \r\n ', expect: [] },
+    { label: 'empty', input: '', expect: [] },
+  ];
+  for (const { label, input, expect } of table) {
+    for (const [site, fn] of [['scan', scanExports.parsePrivateNamesList], ['build', buildExports.parsePrivateNamesList]]) {
+      assert.deepStrictEqual(fn(input), expect, `Test 8 FAIL (${label}, ${site})`);
+    }
+  }
+
+  // the unusable-entry position is counted over the same pieces the parser cuts
+  const unusable = String.fromCharCode(0x3b1, 0x3b2, 0x3b3);
+  assert.throws(() => scanExports.parsePrivateNamesList(`${a}\n${unusable}`), /at position 2 /, 'Test 8 FAIL: an unusable entry on line 2 is piece 2');
+  assert.throws(() => scanExports.parsePrivateNamesList(`${a}\r\n${unusable}`), /at position 2 /, 'Test 8 FAIL: a CR LF pair is one separator, so line 2 is still piece 2');
+  assert.throws(() => scanExports.parsePrivateNamesList(`${a},\n${unusable}`), /at position 3 /, 'Test 8 FAIL: a comma then a line break leaves one empty piece, which counts');
+  assert.strictEqual(scanExports.findInvalidNamesEntryPosition(`${a}\n.${b}`), 2, 'Test 8 FAIL: the command-line entry rule counts line 2 as piece 2');
+  assert.strictEqual(scanExports.findInvalidNamesEntryPosition(`${a}\r\n.${b}`), 2, 'Test 8 FAIL: CR LF is one separator for the entry rule too');
+  assert.strictEqual(scanExports.findInvalidNamesEntryPosition(`${a}\n${b}`), null, 'Test 8 FAIL: two good lines have no bad entry');
+  let thrown = null;
+  try {
+    scanExports.parsePrivateNamesList(`${a}\n${unusable}`);
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown && !thrown.message.includes(unusable) && !thrown.message.includes(a), 'Test 8 FAIL: no entry is printed');
+  console.log('Test 8 passed: line breaks separate entries in the one parser, a CR LF pair is one separator, and positions are counted over the same pieces');
+}
+
 function execFileSyncCapture(code) {
   const { spawnSync } = require('node:child_process');
   return spawnSync(process.execPath, ['-e', code], { cwd: REPO_ROOT, encoding: 'utf8' });
 }
 
-console.log('\nAll T-510/T-511 assertions passed.');
+console.log('\nAll T-510/T-511/T-1068 assertions passed.');

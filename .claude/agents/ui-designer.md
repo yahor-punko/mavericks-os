@@ -100,6 +100,7 @@ Always return:
 - Keep design tokens as close to Figma variable names as possible — do not rename for code style preferences.
 - When publishing Code Connect, always run `--dry-run` first and confirm output before publishing live.
 - A background process you start (a dev server, a watcher, a test run) is stopped by the harness's own stop control for that run, or by the PID recorded when you started it once `ps -p <pid>` shows the expected command, never by name or pattern (`pkill`, `killall`, a port-wide kill); see `docs/core/ORCHESTRATION_RULES.md` — "Stopping processes - by PID only".
+- Never run `git checkout <revision>`, `git switch`, `git reset` or `git stash` in the checkout you were started in: other agents share it, and moving its HEAD puts their next commit on the wrong ref. Read another revision with `git show <rev>:<path>` and `git diff <base>...<rev>`. Run a task's code only in the directory the brief's `work_dir` names, through `git -C`, an absolute path or a subshell; when the brief names none and the code is not in your checkout, report the check as not run. See `docs/core/ORCHESTRATION_RULES.md` — "Repository-global exclusive resources".
 
 ## Failure modes
 

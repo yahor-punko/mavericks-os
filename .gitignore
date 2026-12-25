@@ -64,6 +64,13 @@ HANDOFF.md
 # and the publish scripts require a clean status).
 .mavp/close-session-report.txt
 
+# Release-notes files for a stable promotion (T-1064) — the place to pass to
+# `mavp-publish-release.js --body-out` when the GitHub Release is created in a
+# later step; the promoter creates the directory if it is missing. Untracked
+# AND ignored so `git status --porcelain` stays clean for the publish scripts,
+# and outside the default temp directory, which a cleanup can remove.
+.mavp/release-notes/
+
 # Session-transcript archive (opt-in, --transcript-archive) — privacy-sensitive
 # full session content, local-disk only, never git-tracked
 .mavp/transcripts/
@@ -75,8 +82,9 @@ HANDOFF.md
 .mavp/turn-notices.log
 
 # Commit-time private-name backstop names source (T-600) — canonical-repo-
-# local only, single line, comma-separated. Can NEVER be git-tracked: a
-# tracked file would ship the very private names it exists to detect. Its
-# absence is what makes scripts/mavp-private-names-guard.js a no-op in every
-# worktree, adopter repo, and the public mirror.
+# local only, entries separated by commas or line breaks (one name per line
+# works). Can NEVER be git-tracked: a tracked file would ship the very
+# private names it exists to detect. Its absence is what makes
+# scripts/mavp-private-names-guard.js a no-op in every worktree, adopter
+# repo, and the public mirror.
 .mavp/private-names

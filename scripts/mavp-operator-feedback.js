@@ -278,6 +278,7 @@ function submit(opts) {
     categories = buildCategories(resolvePrivateNames(readNamesFileRaw()));
   } catch {
     categories = buildCategories([]);
+    console.warn('advisory: the private-name list could not be loaded (fix the names file, .mavp/private-names or MAVP_PRIVATE_NAMES), so this scan skipped the private-name check');
   }
   const findings = [];
   rendered.split('\n').forEach((line, idx) => {

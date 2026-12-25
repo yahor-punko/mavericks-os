@@ -23,6 +23,8 @@
  *   node /path/to/mavericks/scripts/mavp-install.js --check <target-dir>
  *   node /path/to/mavericks/scripts/mavp-install.js --update <target-dir> [--transcript-archive]
  *   node /path/to/mavericks/scripts/mavp-install.js --hooks-only <target-dir> [--transcript-archive]
+ *   node /path/to/mavericks/scripts/mavp-install.js --update <target-dir> --no-shared-checkout-guard
+ *   node /path/to/mavericks/scripts/mavp-install.js --update <target-dir> --shared-checkout-guard
  *   node /path/to/mavericks/scripts/mavp-install.js <target-dir> --turn-notice
  *   node /path/to/mavericks/scripts/mavp-install.js --strip <target-dir> [--keep-artifacts]
  *   node /path/to/mavericks/scripts/mavp-install.js <target-dir> --stale-source-ok
@@ -113,6 +115,21 @@
  *              .gitignore. To disable: delete both sentinel-prefixed entries from
  *              .claude/settings.local.json by hand. See docs/core/BOOTSTRAP_GUIDE.md —
  *              "Turn-budget notice hook".
+ *
+ * Shared-checkout guard (T-1058) — on by default, no flag. One sentinel-identified managed
+ *              PreToolUse entry (matcher Bash) runs scripts/mavp-shared-checkout-guard-hook.js,
+ *              which refuses a sub-agent's HEAD-moving git command in the project's primary
+ *              checkout. Added by fresh install (when the settings file is created), --update
+ *              and --hooks-only; --no-hooks skips it with the rest of the hooks merge;
+ *              --check previews it. Recognised only by the `: mavp-shared-checkout-guard-hook;`
+ *              sentinel prefix. Being on by default, a deleted entry is added back by the
+ *              next --update or --hooks-only unless the project declined it (T-1073):
+ *              --no-shared-checkout-guard removes the managed entry and records the id
+ *              shared-checkout-guard under installer_optouts in PROCESS_STATE.json, and every
+ *              installer mode (--hooks-only included) then leaves the project without it and
+ *              prints that the guard is off; --shared-checkout-guard clears the record and adds
+ *              the entry back. The two flags together are refused (exit 1) before any write.
+ *              See docs/core/BOOTSTRAP_GUIDE.md — "Shared-checkout guard".
  *
  * Non-TTY contract — asymmetric by design:
  *   default install — when stdin is not a TTY, the file-creation prompt is skipped and the
@@ -559,7 +576,8 @@ if [[ "\${1-}" == "--help" || "$WANT_HELP" == "1" ]]; then
   echo "                       Usage: --intake [--brief [ids] | --triage <id> --disposition \\"<value>\\" [--note \\"text\\"] | --publish-answers [--operator-confirmed \\"statement\\"] | --pull [--repo <owner/repo>]]"
   echo "  --new-task       Interactively create and register a new task"
   echo "  --quick-task     Quickly register a task skeleton (title + problem only)"
-  echo "  --apply-decomposition [FILE] [--onto LIST]  Parse architect decomposition block and register tasks"
+  echo "  --apply-decomposition [FILE] [--repo <name>] [--onto LIST]  Parse architect decomposition block and register tasks"
+  echo "                   A task with no repo is refused; give it with a repo: key, --repo <name> or a one-entry docs/REPO_MAP.md (--onto also keeps a declared repo)"
   echo "                   --onto LIST re-scopes already-registered tasks from the block instead of registering them:"
   echo "                   one comma-separated entry per block task, each an existing task id or new (register as usual)"
   echo "  --quick-merge    Fast-track an XS change directly to merged (title + commit hash)"
@@ -567,11 +585,15 @@ if [[ "\${1-}" == "--help" || "$WANT_HELP" == "1" ]]; then
   echo "  --merge-task     Promote a qa_passed task to merged with evidence"
   echo "  --update-status  Atomically set task status in BACKLOG.md + TASK_STATUS.md"
   echo "  --set-status     Batch-update status for one or more tasks (comma-separated IDs)"
-  echo "                   [--commit <hash|HEAD>] [--branch <name>] [--from <status>]"
+  echo "                   [--commit <hash|HEAD> [--replace-commit]] [--branch <name>] [--from <status>]"
+  echo "                   --replace-commit forces the replacement of a verified Evidence commit that the keep rule"
+  echo "                   would skip, and needs --commit"
   echo "                   [--needs-fix-rounds <N>] (N must be a non-negative integer) replaces an"
   echo "                   existing needs_fix_rounds: value in place, or inserts it, on any target status"
   echo "  --rename-task    Atomically rename a task title in BACKLOG.md and TASK_STATUS.md"
   echo "  --rescope-task   Atomically re-scope or un-defer a task"
+  echo "  --set-criterion  Replace or append one numbered acceptance criterion of a registered task"
+  echo "                   Usage: --set-criterion T-NNN <number>|--append --file <path>"
   echo "  --sync-status    Sync TASK_STATUS.md Status lines from BACKLOG.md Active Wave"
   echo "  --archive-merged Mid-wave: move merged task blocks out of BACKLOG.md's Active Wave /"
   echo "                   TASK_STATUS.md's Active tasks without closing the wave"
@@ -678,6 +700,9 @@ elif [[ "\${1-}" == "--rename-task" ]]; then
 elif [[ "\${1-}" == "--rescope-task" ]]; then
   shift
   node "$MAVERICKS/mavp-operator-rescope-task.js" "$@"
+elif [[ "\${1-}" == "--set-criterion" ]]; then
+  shift
+  node "$MAVERICKS/mavp-operator-set-criterion.js" "$@"
 elif [[ "\${1-}" == "--sync-status" ]]; then
   shift
   node "$MAVERICKS/mavp-operator-sync-status.js" "$@"
@@ -766,6 +791,10 @@ fi
  * that advisory is already surfaced by --agent, --snapshot, --close-session,
  * and the pre-commit hook, so it does not need per-edit stderr noise.
  *
+ * T-1072: the project path is the only interpolated value and enters the command
+ * as one single-quoted shell word (shellSingleQuote), as in every managed hook
+ * command, so a space, a quote, `$`, or a backtick in the path is literal text.
+ *
  * MAVERICKS_PROJECT_ROOT is exported before invoking framework scripts:
  * mavp-operator-sync-status.js resolves its target root from that env var
  * (falling back to `__dirname/..`, i.e. the mavericks framework checkout
@@ -787,7 +816,7 @@ fi
  * unchanged.
  */
 function buildPostToolUseHookCommand(targetDir) {
-  return `INPUT=$(cat); FP=$(node -e "try{const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write((d.tool_input&&d.tool_input.file_path)||'')}catch(e){}" <<< "$INPUT"); case "$FP" in *BACKLOG.md|*TASK_STATUS.md|*PROCESS_STATE.json) ;; *) exit 0 ;; esac; MAVROOT="${targetDir}"; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; export MAVERICKS_PROJECT_ROOT="$MAVROOT"; TS=$(node -e "process.stdout.write(String(Date.now()))"); echo "$TS" > "$MAVROOT/.mavp-hook-ts"; sleep 1.5; CURRENT_TS=$(cat "$MAVROOT/.mavp-hook-ts" 2>/dev/null); if [ "$CURRENT_TS" != "$TS" ]; then exit 0; fi; rm -f "$MAVROOT/.mavp-hook-ts"; cd "$MAVROOT"; case "$FP" in *BACKLOG.md) node "$MAVERICKS/mavp-operator-sync-status.js" 1>&2 ;; esac; VOUT=$(node "$MAVERICKS/mavp-validator.js" 2>&1); VCODE=$?; [ $VCODE -ge 2 ] && printf '%s\\n' "$VOUT" >&2 || true; exit 0`;
+  return `INPUT=$(cat); FP=$(node -e "try{const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write((d.tool_input&&d.tool_input.file_path)||'')}catch(e){}" <<< "$INPUT"); case "$FP" in *BACKLOG.md|*TASK_STATUS.md|*PROCESS_STATE.json) ;; *) exit 0 ;; esac; MAVROOT=${shellSingleQuote(targetDir)}; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; export MAVERICKS_PROJECT_ROOT="$MAVROOT"; TS=$(node -e "process.stdout.write(String(Date.now()))"); echo "$TS" > "$MAVROOT/.mavp-hook-ts"; sleep 1.5; CURRENT_TS=$(cat "$MAVROOT/.mavp-hook-ts" 2>/dev/null); if [ "$CURRENT_TS" != "$TS" ]; then exit 0; fi; rm -f "$MAVROOT/.mavp-hook-ts"; cd "$MAVROOT"; case "$FP" in *BACKLOG.md) node "$MAVERICKS/mavp-operator-sync-status.js" 1>&2 ;; esac; VOUT=$(node "$MAVERICKS/mavp-validator.js" 2>&1); VCODE=$?; [ $VCODE -ge 2 ] && printf '%s\\n' "$VOUT" >&2 || true; exit 0`;
 }
 
 // Sentinel-prefixed identity token for the opt-in transcript-archive SessionStart
@@ -812,7 +841,7 @@ const TRANSCRIPT_ARCHIVE_IDENTITY_TOKEN = 'mavp-transcript-archive.js';
  * directory having been moved/deleted since bootstrap).
  */
 function buildTranscriptArchiveHookCommand(targetDir) {
-  return `${TRANSCRIPT_ARCHIVE_HOOK_SENTINEL} MAVROOT="${targetDir}"; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; cd "$MAVROOT" && node "$MAVERICKS/mavp-transcript-archive.js"; exit 0`;
+  return `${TRANSCRIPT_ARCHIVE_HOOK_SENTINEL} MAVROOT=${shellSingleQuote(targetDir)}; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; cd "$MAVROOT" && node "$MAVERICKS/mavp-transcript-archive.js"; exit 0`;
 }
 
 /**
@@ -846,7 +875,7 @@ const TURN_NOTICE_TIMEOUT_SECONDS = 10;
  * agent runs in. Always exits 0.
  */
 function buildTurnNoticeHookCommand(targetDir) {
-  return `${TURN_NOTICE_HOOK_SENTINEL} MAVROOT="${targetDir}"; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; node "$MAVERICKS/mavp-turn-notice-hook.js" "$MAVROOT"; exit 0`;
+  return `${TURN_NOTICE_HOOK_SENTINEL} MAVROOT=${shellSingleQuote(targetDir)}; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; node "$MAVERICKS/mavp-turn-notice-hook.js" "$MAVROOT"; exit 0`;
 }
 
 /** Identity check: "is this hook entry a mavericks-managed turn-notice entry?" Sentinel only. */
@@ -930,6 +959,39 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Settings-file write failures (T-1070). Every step that writes .claude/settings.json or
+ * .claude/settings.local.json reports a failed read-or-write through
+ * reportSettingsWriteFailure(), which prints one line naming the file and counts it; the
+ * closing line of the mode states the count and the exit status goes non-zero. A parse
+ * failure or an unexpected shape is NOT counted here: those files are left as written and
+ * reported by their own lines. main() resets the counter at the start of a run.
+ */
+let settingsWriteFailures = 0;
+
+/** True for a Node file-system error (a string errno code), false for a parse or shape error. */
+function isFsError(err) {
+  return !!err && typeof err.code === 'string';
+}
+
+/** Short reason text for a failed settings read or write: errno code and syscall. */
+function fsErrorReason(err) {
+  return [err && err.code, err && err.syscall].filter(Boolean).join(' ') || String((err && err.message) || err);
+}
+
+/** Print the one "not written" line for a settings file and count the failure. */
+function reportSettingsWriteFailure(file, what, err) {
+  settingsWriteFailures++;
+  console.log(`  ${RED}${BOLD}not written${RESET}  ${file} ${DIM}(${what}: ${fsErrorReason(err)})${RESET}`);
+}
+
+/** The closing-line suffix for a mode that ended with failed settings writes ('' when none). */
+function settingsWriteFailureSummary() {
+  return settingsWriteFailures > 0
+    ? `${settingsWriteFailures} settings file write(s) failed — see the "not written" lines above`
+    : '';
+}
+
 /** The one line printed when a turn-notice entry is not added because of the settings shape. */
 function turnNoticeNotAddedLine(key, reason, outcome) {
   return `  ${YELLOW}skipped${RESET}  .claude/settings.local.json ${DIM}(${key} ${reason}: turn-notice entries were not added, ${outcome || 'value left unchanged'})${RESET}`;
@@ -976,6 +1038,149 @@ function previewTurnNoticeHooks(targetDir, optIn) {
   if (result.changes === 0 && result.skipped === 0) {
     console.log(`  ${DIM}turn-notice hook: ${result.present ? 'entries present and current' : 'not installed (opt in with --turn-notice)'}${RESET}`);
   }
+}
+
+// Shared-checkout guard (T-1058): one managed PreToolUse entry, on by default,
+// matcher Bash, running scripts/mavp-shared-checkout-guard-hook.js. Recognised ONLY
+// by the sentinel prefix, so an operator-authored entry that merely names the
+// script is never touched.
+const SHARED_CHECKOUT_GUARD_SENTINEL = ': mavp-shared-checkout-guard-hook;';
+const SHARED_CHECKOUT_GUARD_SCRIPT = 'mavp-shared-checkout-guard-hook.js';
+const SHARED_CHECKOUT_GUARD_MATCHER = 'Bash';
+// Seconds the harness may spend on one run; the script's own stdin deadline and
+// git budget are the protection that does not depend on the harness honouring it.
+const SHARED_CHECKOUT_GUARD_TIMEOUT_SECONDS = 10;
+
+/**
+ * Quote a value as one POSIX shell word: wrapped in single quotes, each `'`
+ * written as `'\''`. Nothing inside single quotes is expanded or substituted,
+ * so any path (quotes, `$`, backticks, newlines) comes through as literal text.
+ */
+function shellSingleQuote(value) {
+  return `'${String(value).split("'").join("'\\''")}'`;
+}
+
+/**
+ * Build the managed guard command. Resolves the framework scripts dir like every
+ * other managed hook and passes the project root as argv[2]. The project root is
+ * the only interpolated value and is single-quoted (shellSingleQuote), so no path
+ * can break the parse or run text from the path. The body runs in a subshell that
+ * turns the script's deliberate exit 2 into 3 and everything else into 0; the
+ * outer shell passes on exit 2 only for that 3. A missing script, a missing node,
+ * a signal, or a fatal shell error inside the body (dash exits 2 on those) all
+ * give 0, so only the script's own refusal can block and the guard fails open.
+ */
+function buildSharedCheckoutGuardHookCommand(targetDir) {
+  return `${SHARED_CHECKOUT_GUARD_SENTINEL} ( MAVROOT=${shellSingleQuote(targetDir)}; if [ -f "$MAVROOT/scripts/mavp-validator.js" ]; then MAVERICKS="$MAVROOT/scripts"; else MAVERICKS="\${MAVERICKS_HOME:-$( [ -d "$HOME/.mavericks" ] && printf %s "$HOME/.mavericks" || printf %s "$HOME/Documents/mavericks" )}/scripts"; fi; [ -f "$MAVERICKS/${SHARED_CHECKOUT_GUARD_SCRIPT}" ] || exit 0; node "$MAVERICKS/${SHARED_CHECKOUT_GUARD_SCRIPT}" "$MAVROOT"; [ $? -eq 2 ] && exit 3; exit 0 ); [ $? -eq 3 ] && exit 2; exit 0`;
+}
+
+/** Identity check: "is this hook the mavericks-managed shared-checkout guard?" Sentinel only. */
+function isManagedSharedCheckoutGuardCommand(command) {
+  return typeof command === 'string' && command.startsWith(SHARED_CHECKOUT_GUARD_SENTINEL);
+}
+
+/**
+ * Merge the guard into a PreToolUse list (an array). Works on a copy and returns
+ * { list, changes, lines }: the managed hook is refreshed in place (command, type,
+ * timeout) when it sits in an entry with matcher Bash; a managed hook under another
+ * matcher is taken out of that entry (the operator's own hooks there stay as they
+ * are) and a fresh entry is appended; every managed hook after the first is
+ * removed, so exactly one survives; an entry left empty is dropped; a missing
+ * guard is appended. dryRun changes only the wording of the lines.
+ */
+function mergeSharedCheckoutGuardEntries(preToolUse, targetDir, dryRun) {
+  const command = buildSharedCheckoutGuardHookCommand(targetDir);
+  const lines = [];
+  let changes = 0;
+  let kept = false;
+  const say = (verb, now, text) => lines.push(`  ${verb === 'new' ? GREEN : YELLOW}${dryRun ? `would ${now}` : verb}${RESET}${verb === 'new' ? '     ' : '  '}.claude/settings.local.json ${DIM}(hooks.PreToolUse shared-checkout guard ${text})${RESET}`);
+  const list = [];
+  for (const original of JSON.parse(JSON.stringify(preToolUse))) {
+    const entry = original;
+    if (!entry || !Array.isArray(entry.hooks) || !entry.hooks.some((h) => h && isManagedSharedCheckoutGuardCommand(h.command))) {
+      list.push(entry);
+      continue;
+    }
+    const remaining = [];
+    for (const h of entry.hooks) {
+      if (!(h && isManagedSharedCheckoutGuardCommand(h.command))) { remaining.push(h); continue; }
+      if (kept) {
+        changes++;
+        say('removed', 'remove', 'duplicate collapsed into the single managed entry');
+        continue;
+      }
+      if (entry.matcher !== SHARED_CHECKOUT_GUARD_MATCHER) {
+        changes++;
+        say('removed', 'remove', `taken out of an entry with matcher ${JSON.stringify(entry.matcher === undefined ? null : entry.matcher)}`);
+        continue;
+      }
+      kept = true;
+      const stale = [];
+      if (h.type !== 'command') stale.push('type');
+      if (h.command !== command) stale.push('command');
+      if (h.timeout !== SHARED_CHECKOUT_GUARD_TIMEOUT_SECONDS) stale.push('timeout');
+      if (stale.length > 0) {
+        h.type = 'command';
+        h.command = command;
+        h.timeout = SHARED_CHECKOUT_GUARD_TIMEOUT_SECONDS;
+        changes++;
+        say('updated', 'refresh', `${stale.join(' and ')} ${dryRun ? 'differs' : 'refreshed'}`);
+      }
+      remaining.push(h);
+    }
+    if (remaining.length > 0) {
+      entry.hooks = remaining;
+      list.push(entry);
+    }
+  }
+  if (!kept) {
+    list.push({
+      matcher: SHARED_CHECKOUT_GUARD_MATCHER,
+      hooks: [{ type: 'command', command, timeout: SHARED_CHECKOUT_GUARD_TIMEOUT_SECONDS }],
+    });
+    changes++;
+    say('new', 'add', dryRun ? 'would be appended' : 'appended');
+  }
+  return { list, changes, lines };
+}
+
+/**
+ * --check preview of the guard: reads settings.local.json, writes nothing, prints
+ * what --update / --hooks-only would do. An unexpected shape is named in one line.
+ */
+function previewSharedCheckoutGuardHook(targetDir, guardDecision) {
+  const mode = (guardDecision && guardDecision.mode) || 'merge';
+  if (mode === 'leave') return;
+  const file = '.claude/settings.local.json';
+  const settingsLocalPath = path.join(targetDir, '.claude', 'settings.local.json');
+  let settingsLocal = {};
+  try {
+    if (fs.existsSync(settingsLocalPath)) settingsLocal = JSON.parse(fs.readFileSync(settingsLocalPath, 'utf8'));
+  } catch {
+    console.log(`  ${DIM}shared-checkout guard: ${file} is not valid JSON — nothing to preview${RESET}`);
+    return;
+  }
+  if (!isPlainObject(settingsLocal)) return;
+  const hooks = settingsLocal.hooks;
+  const notAdded = mode === 'remove' ? 'shared-checkout guard would not be removed' : 'shared-checkout guard would not be added';
+  if (hooks !== undefined && !isPlainObject(hooks)) {
+    console.log(settingsShapeSkippedLine(file, 'hooks', 'a JSON object', notAdded));
+    return;
+  }
+  const preToolUse = hooks === undefined ? undefined : hooks.PreToolUse;
+  if (preToolUse !== undefined && !Array.isArray(preToolUse)) {
+    console.log(settingsShapeSkippedLine(file, 'hooks.PreToolUse', 'an array', notAdded));
+    return;
+  }
+  if (mode === 'remove') {
+    const removal = removeSharedCheckoutGuardEntries(preToolUse || [], true);
+    for (const line of removal.lines) console.log(line);
+    if (removal.changes === 0 && guardDecision.offLine) console.log(guardDecision.offLine);
+    return;
+  }
+  const result = mergeSharedCheckoutGuardEntries(preToolUse || [], targetDir, true);
+  for (const line of result.lines) console.log(line);
+  if (result.changes === 0) console.log(`  ${DIM}shared-checkout guard: entry present and current${RESET}`);
 }
 
 // Legacy pre-T-329 validator filename — still checked as a hook-identity signal
@@ -1060,6 +1265,115 @@ function isLegacySeededValidateHookCommand(command) {
 // in both commands the installer writes for those two hook events.
 const LIFECYCLE_HOOK_IDENTITY_TOKEN = 'mavp-operator --agent';
 
+// T-1072: the two session (lifecycle) hook events and the fixed text that follows
+// the `cd <project>` word in each command the installer writes for them.
+const SESSION_HOOK_EVENTS = ['SessionStart', 'PostCompact'];
+const SESSION_HOOK_TAILS = {
+  SessionStart: ' && ./scripts/mavp-operator --agent',
+  PostCompact: " && echo '=== STATE RESTORED AFTER COMPACTION ===' && ./scripts/mavp-operator --agent",
+};
+// One word exactly as shellSingleQuote() writes it: `'...'`, each embedded quote as `'\''`.
+const SHELL_SINGLE_QUOTED_WORD_RE = /^'[^']*(?:'\\''[^']*)*'$/;
+// The path word of the unquoted session command older installers wrote (`cd <path> && ...`).
+// An absolute path drawn from the same path-shaped class as LEGACY_SEEDED_VALIDATE_HOOK_RE:
+// no character that can end the `cd` statement or start a substitution, so an
+// operator's own chained step (`cd X && npm test && ./scripts/mavp-operator --agent`)
+// can never be read as a path and rewritten.
+const LEGACY_SESSION_PATH_RE = /^\/[^&|;`$()<>\n\r\u2028\u2029\u00A0'"]*$/;
+
+/**
+ * Build the managed SessionStart or PostCompact command (T-1072). Both the fresh
+ * install and mergeManagedHooks() use it. The project path is one single-quoted
+ * shell word (shellSingleQuote), so it reaches `cd` as literal text whatever it holds.
+ */
+function buildSessionHookCommand(hookName, targetDir) {
+  const tail = SESSION_HOOK_TAILS[hookName];
+  if (tail === undefined) throw new Error(`no session hook command for ${hookName}`);
+  return `cd ${shellSingleQuote(targetDir)}${tail}`;
+}
+
+/**
+ * Identity check (T-1072): "is this SessionStart / PostCompact command exactly the
+ * installer's own generated form?" — the current form (`cd` + one shellSingleQuote()
+ * word + the fixed tail, for any path, verified by rebuilding it) or the unquoted form
+ * older installers wrote (`cd` + the path + the same tail; the path either equals
+ * targetDir or is an absolute path from LEGACY_SESSION_PATH_RE). The path need not be
+ * the current project's: an entry that still names a previous folder of a moved
+ * project is the installer's form too. Any other command, including one that holds
+ * the identity token LIFECYCLE_HOOK_IDENTITY_TOKEN in another shape, is not.
+ */
+function isInstallerSessionHookCommand(hookName, command, targetDir) {
+  const tail = SESSION_HOOK_TAILS[hookName];
+  if (tail === undefined || typeof command !== 'string') return false;
+  if (!command.startsWith('cd ') || !command.endsWith(tail) || command.length <= 3 + tail.length) return false;
+  const word = command.slice(3, command.length - tail.length);
+  if (SHELL_SINGLE_QUOTED_WORD_RE.test(word)) {
+    const unquoted = word.slice(1, -1).split("'\\''").join("'");
+    return buildSessionHookCommand(hookName, unquoted) === command;
+  }
+  if (targetDir !== undefined && word === String(targetDir)) return true;
+  return LEGACY_SESSION_PATH_RE.test(word);
+}
+
+/**
+ * Merge one session hook (SessionStart or PostCompact) into a copy of its event
+ * list (T-1072). Returns { list, changes, lines }: the first hook whose command is
+ * the installer's form (isInstallerSessionHookCommand) is rewritten to the current
+ * command, every later one is removed (an entry left empty is dropped), so exactly
+ * one managed hook survives; with none, a fresh entry is appended unless another
+ * hook already holds the identity token (an operator-shaped entry, kept as written).
+ * Every other entry is left as it is. dryRun changes only the wording of the lines.
+ */
+function mergeSessionHookEntries(list, hookName, targetDir, dryRun) {
+  const command = buildSessionHookCommand(hookName, targetDir);
+  const lines = [];
+  let changes = 0;
+  let kept = false;
+  let tokenElsewhere = false;
+  const say = (verb, now, text) => lines.push(`  ${verb === 'new' ? GREEN : YELLOW}${dryRun ? `would ${now}` : verb}${RESET}${verb === 'new' ? '     ' : '  '}.claude/settings.local.json ${DIM}(${text})${RESET}`);
+  const isOurs = (h) => !!h && isInstallerSessionHookCommand(hookName, h.command, targetDir);
+  const holdsToken = (h) => !!h && typeof h.command === 'string' && h.command.includes(LIFECYCLE_HOOK_IDENTITY_TOKEN);
+  const out = [];
+  for (const entry of JSON.parse(JSON.stringify(list))) {
+    if (!entry || !Array.isArray(entry.hooks)) { out.push(entry); continue; }
+    if (!entry.hooks.some(isOurs)) {
+      if (entry.hooks.some(holdsToken)) tokenElsewhere = true;
+      out.push(entry);
+      continue;
+    }
+    const remaining = [];
+    for (const h of entry.hooks) {
+      if (!isOurs(h)) {
+        if (holdsToken(h)) tokenElsewhere = true;
+        remaining.push(h);
+        continue;
+      }
+      if (kept) {
+        changes++;
+        say('removed', 'remove', `duplicate managed ${hookName} hook collapsed into the single managed entry`);
+        continue;
+      }
+      kept = true;
+      if (h.command !== command) {
+        h.command = command;
+        changes++;
+        say('updated', 'refresh', `hooks.${hookName} lifecycle hook command ${dryRun ? 'differs' : 'refreshed'}`);
+      }
+      remaining.push(h);
+    }
+    if (remaining.length > 0) {
+      entry.hooks = remaining;
+      out.push(entry);
+    }
+  }
+  if (!kept && !tokenElsewhere) {
+    out.push({ hooks: [{ type: 'command', command }] });
+    changes++;
+    say('new', 'add', dryRun ? `hooks.${hookName} would be added` : `hooks.${hookName} added`);
+  }
+  return { list: out, changes, lines };
+}
+
 /**
  * Read the `fragment` string out of a shipped hook fragment template
  * (templates/doc-sync-hook.fragment.json, templates/manifest-guard-hook.fragment.json).
@@ -1120,6 +1434,142 @@ function isManagedPostToolUseCommand(command) {
 }
 
 /**
+ * Merge the managed PostToolUse validator hook into a copy of the PostToolUse list.
+ * Returns { list, changes, lines }: the first hook matching isManagedPostToolUseCommand
+ * gets the freshly composed command; every later match is removed (T-488), an entry
+ * left empty is dropped; with no match, a fresh Edit|Write entry is appended. Every
+ * other entry is left as it is. dryRun changes only the wording of the lines (T-1072:
+ * the same code serves --update, --hooks-only and the --check preview).
+ */
+function mergePostToolUseEntries(list, targetDir, dryRun) {
+  const newCommand = composePostToolUseHookCommand(targetDir);
+  const lines = [];
+  let changes = 0;
+  let foundManaged = false;
+  const out = [];
+  for (const entry of JSON.parse(JSON.stringify(list))) {
+    if (!entry || !Array.isArray(entry.hooks)) {
+      out.push(entry);
+      continue;
+    }
+    const nextHooks = [];
+    for (const h of entry.hooks) {
+      if (h && isManagedPostToolUseCommand(h.command)) {
+        if (!foundManaged) {
+          foundManaged = true;
+          if (h.command !== newCommand) {
+            h.command = newCommand;
+            changes++;
+            lines.push(`  ${YELLOW}${dryRun ? 'would refresh' : 'updated'}${RESET}  .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook command ${dryRun ? 'differs' : 'refreshed'})${RESET}`);
+          }
+          nextHooks.push(h);
+        } else {
+          // A second (or later) managed-identity match — collapse it into the
+          // one already kept above instead of leaving a duplicate entry that
+          // would fire the validator twice per edit.
+          changes++;
+          lines.push(`  ${YELLOW}${dryRun ? 'would remove' : 'removed'}${RESET}  .claude/settings.local.json ${DIM}(duplicate managed PostToolUse hook collapsed into the single managed entry)${RESET}`);
+        }
+      } else {
+        nextHooks.push(h);
+      }
+    }
+    if (nextHooks.length > 0) {
+      entry.hooks = nextHooks;
+      out.push(entry);
+    }
+    // else: every hook in this entry was a duplicate managed match that got
+    // collapsed away above — drop the now-empty entry entirely.
+  }
+  if (!foundManaged) {
+    out.push({ matcher: 'Edit|Write', hooks: [{ type: 'command', command: newCommand }] });
+    changes++;
+    lines.push(`  ${GREEN}${dryRun ? 'would add' : 'new'}${RESET}     .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook ${dryRun ? 'would be ' : ''}appended)${RESET}`);
+  }
+  return { list: out, changes, lines };
+}
+
+/**
+ * Merge the opt-in transcript-archive SessionStart hook (T-422) into a copy of the
+ * SessionStart list. Returns { list, changes, lines, found }: every hook matching
+ * isManagedTranscriptArchiveCommand gets the current command; with none, an entry is
+ * appended only when optIn is true. dryRun changes only the wording of the lines.
+ */
+function mergeTranscriptArchiveEntries(list, targetDir, optIn, dryRun) {
+  const command = buildTranscriptArchiveHookCommand(targetDir);
+  const lines = [];
+  let changes = 0;
+  let found = false;
+  const out = JSON.parse(JSON.stringify(list));
+  for (const entry of out) {
+    if (!entry || !Array.isArray(entry.hooks)) continue;
+    for (const h of entry.hooks) {
+      if (h && isManagedTranscriptArchiveCommand(h.command)) {
+        found = true;
+        if (h.command !== command) {
+          h.command = command;
+          changes++;
+          lines.push(`  ${YELLOW}${dryRun ? 'would refresh' : 'updated'}${RESET}  .claude/settings.local.json ${DIM}(hooks.SessionStart transcript-archive hook command ${dryRun ? 'differs' : 'refreshed'})${RESET}`);
+        }
+      }
+    }
+  }
+  if (!found && optIn) {
+    out.push({ hooks: [{ type: 'command', command }] });
+    changes++;
+    lines.push(`  ${GREEN}${dryRun ? 'would add' : 'new'}${RESET}     .claude/settings.local.json ${DIM}(hooks.SessionStart transcript-archive sweep hook ${dryRun ? 'would be ' : ''}appended — --transcript-archive)${RESET}`);
+  }
+  return { list: out, changes, lines, found };
+}
+
+/**
+ * --check preview (T-1072) of the PostToolUse validator hook, the SessionStart and
+ * PostCompact session hooks and the transcript-archive hook: reads
+ * settings.local.json, writes nothing, prints what --update / --hooks-only would
+ * change with the same merge code they run. An unexpected shape is named in one line.
+ */
+function previewManagedHooks(targetDir, opts = {}) {
+  const file = '.claude/settings.local.json';
+  const settingsLocalPath = path.join(targetDir, '.claude', 'settings.local.json');
+  let settingsLocal = {};
+  try {
+    if (fs.existsSync(settingsLocalPath)) settingsLocal = JSON.parse(fs.readFileSync(settingsLocalPath, 'utf8'));
+  } catch {
+    console.log(`  ${DIM}managed hooks: ${file} is not valid JSON — nothing to preview${RESET}`);
+    return;
+  }
+  if (!isPlainObject(settingsLocal)) return;
+  const hooks = settingsLocal.hooks === undefined ? {} : settingsLocal.hooks;
+  // A `hooks` value that is not an object is named once, by the shared-checkout guard
+  // preview that --check runs next (T-1033: one line per key), so nothing is printed here.
+  if (!isPlainObject(hooks)) return;
+  let skippedCount = 0;
+  const listOrNull = (eventName, skipped) => {
+    const value = hooks[eventName];
+    if (value === undefined) return [];
+    if (Array.isArray(value)) return value;
+    skippedCount++;
+    console.log(settingsShapeSkippedLine(file, `hooks.${eventName}`, 'an array', skipped));
+    return null;
+  };
+  let changes = 0;
+  const show = (result) => {
+    for (const line of result.lines) console.log(line);
+    changes += result.changes;
+  };
+  const postToolUse = listOrNull('PostToolUse', 'managed validator hook merge would be skipped');
+  if (postToolUse !== null) show(mergePostToolUseEntries(postToolUse, targetDir, true));
+  const sessionLists = {};
+  for (const hookName of SESSION_HOOK_EVENTS) {
+    const skipped = hookName === 'SessionStart' ? 'lifecycle and transcript-archive hook merges would be skipped' : 'lifecycle hook merge would be skipped';
+    sessionLists[hookName] = listOrNull(hookName, skipped);
+    if (sessionLists[hookName] !== null) show(mergeSessionHookEntries(sessionLists[hookName], hookName, targetDir, true));
+  }
+  if (sessionLists.SessionStart !== null) show(mergeTranscriptArchiveEntries(sessionLists.SessionStart, targetDir, !!opts.transcriptArchive, true));
+  if (changes === 0 && skippedCount === 0) console.log(`  ${DIM}managed hooks: PostToolUse, SessionStart and PostCompact entries present and current${RESET}`);
+}
+
+/**
  * Idempotent hooks merge for `--update` (T-404). Reads (or seeds) the target
  * project's .claude/settings.local.json and:
  *   (a) replaces the command of the managed PostToolUse Edit|Write entry
@@ -1132,8 +1582,11 @@ function isManagedPostToolUseCommand(command) {
  *       match (and its containing entry, if it becomes empty as a result) is
  *       REMOVED, so exactly one managed PostToolUse entry always survives;
  *       never leaves two managed entries side by side;
- *   (c) adds SessionStart/PostCompact lifecycle hooks only if absent
- *       (identity: command contains "mavp-operator --agent");
+ *   (c) (T-1072) rewrites the SessionStart/PostCompact lifecycle hook whose command
+ *       is exactly the installer's form, current or older unquoted, for any path
+ *       (identity: isInstallerSessionHookCommand), collapses such hooks to exactly
+ *       one per event, and adds one only when no hook holds "mavp-operator --agent"
+ *       at all — an entry holding that token in any other shape is left as written;
  *   (d) never touches any entry that doesn't match an identity check —
  *       operator-authored hooks (e.g. a custom Bash-matcher entry) survive
  *       byte-identical, in original order;
@@ -1153,6 +1606,9 @@ function isManagedPostToolUseCommand(command) {
  *       turn-notice entries (SubagentStart, PostToolBatch); present entries are
  *       refreshed on every call regardless of the flag, and `.mavp/turn-notices.log`
  *       is ensured in .gitignore whenever an entry exists or is being added.
+ *   (i) on by default (T-1058): the one sentinel-identified shared-checkout guard
+ *       PreToolUse entry (matcher Bash) is appended when absent, refreshed when
+ *       stale, and collapsed to exactly one (mergeSharedCheckoutGuardEntries).
  * Returns the number of individual hook changes made (0 if none, or skipped
  * due to malformed JSON).
  */
@@ -1160,7 +1616,15 @@ function mergeManagedHooks(targetDir, opts = {}) {
   const settingsLocalPath = path.join(targetDir, '.claude', 'settings.local.json');
   let settingsLocal = {};
   if (fs.existsSync(settingsLocalPath)) {
-    const raw = fs.readFileSync(settingsLocalPath, 'utf8');
+    let raw;
+    try {
+      raw = fs.readFileSync(settingsLocalPath, 'utf8');
+    } catch (e) {
+      // T-1070: a path that cannot be read (a directory in its place) is a failed settings write, never a thrown abort.
+      reportSettingsWriteFailure('.claude/settings.local.json', 'hooks merge skipped, file could not be read', e);
+      ensureHookGitignoreEntries(targetDir);
+      return 0;
+    }
     try {
       settingsLocal = JSON.parse(raw);
     } catch (e) {
@@ -1208,70 +1672,28 @@ function mergeManagedHooks(targetDir, opts = {}) {
   // sentinel-managed entry) into the single surviving managed entry, rather
   // than refreshing every match's command in place and leaving duplicates. ---
   if (eventListOrNull('PostToolUse', 'managed validator hook merge skipped') !== null) {
-    const newCommand = composePostToolUseHookCommand(targetDir);
-    let foundManaged = false;
-    const nextPostToolUse = [];
-    for (const entry of settingsLocal.hooks.PostToolUse) {
-      if (!entry || !Array.isArray(entry.hooks)) {
-        nextPostToolUse.push(entry);
-        continue;
-      }
-      const nextHooks = [];
-      for (const h of entry.hooks) {
-        if (h && isManagedPostToolUseCommand(h.command)) {
-          if (!foundManaged) {
-            foundManaged = true;
-            if (h.command !== newCommand) {
-              h.command = newCommand;
-              changeCount++;
-              console.log(`  ${YELLOW}updated${RESET}  .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook command refreshed)${RESET}`);
-            }
-            nextHooks.push(h);
-          } else {
-            // A second (or later) managed-identity match — collapse it into the
-            // one already kept above instead of leaving a duplicate entry that
-            // would fire the validator twice per edit.
-            changeCount++;
-            console.log(`  ${YELLOW}removed${RESET}  .claude/settings.local.json ${DIM}(duplicate managed PostToolUse hook collapsed into the single managed entry)${RESET}`);
-          }
-        } else {
-          nextHooks.push(h);
-        }
-      }
-      if (nextHooks.length > 0) {
-        entry.hooks = nextHooks;
-        nextPostToolUse.push(entry);
-      }
-      // else: every hook in this entry was a duplicate managed match that got
-      // collapsed away above — drop the now-empty entry entirely.
-    }
-    settingsLocal.hooks.PostToolUse = nextPostToolUse;
-    if (!foundManaged) {
-      settingsLocal.hooks.PostToolUse.push({
-        matcher: 'Edit|Write',
-        hooks: [{ type: 'command', command: newCommand }],
-      });
-      changeCount++;
-      console.log(`  ${GREEN}new${RESET}     .claude/settings.local.json ${DIM}(hooks.PostToolUse managed validator hook appended)${RESET}`);
+    const postToolUse = mergePostToolUseEntries(settingsLocal.hooks.PostToolUse, targetDir, false);
+    for (const line of postToolUse.lines) console.log(line);
+    if (postToolUse.changes > 0) {
+      settingsLocal.hooks.PostToolUse = postToolUse.list;
+      changeCount += postToolUse.changes;
     }
   }
 
-  // --- SessionStart / PostCompact: add only if absent ---
-  const ensureLifecycleHook = (hookName, command) => {
+  // --- SessionStart / PostCompact (T-1072): the installer-shaped entry (current or
+  // older unquoted form, any path) is rewritten to the current command and collapsed
+  // to exactly one; added when absent; an entry holding the identity token in any
+  // other shape, and every operator-authored entry, is left as written. ---
+  for (const hookName of SESSION_HOOK_EVENTS) {
     const skipped = hookName === 'SessionStart' ? 'lifecycle and transcript-archive hook merges skipped' : 'lifecycle hook merge skipped';
-    if (eventListOrNull(hookName, skipped) === null) return;
-    const present = settingsLocal.hooks[hookName].some(
-      entry => entry && Array.isArray(entry.hooks) &&
-        entry.hooks.some(h => h && typeof h.command === 'string' && h.command.includes(LIFECYCLE_HOOK_IDENTITY_TOKEN))
-    );
-    if (!present) {
-      settingsLocal.hooks[hookName].push({ hooks: [{ type: 'command', command }] });
-      changeCount++;
-      console.log(`  ${GREEN}new${RESET}     .claude/settings.local.json ${DIM}(hooks.${hookName} added)${RESET}`);
+    if (eventListOrNull(hookName, skipped) === null) continue;
+    const session = mergeSessionHookEntries(settingsLocal.hooks[hookName], hookName, targetDir, false);
+    for (const line of session.lines) console.log(line);
+    if (session.changes > 0) {
+      settingsLocal.hooks[hookName] = session.list;
+      changeCount += session.changes;
     }
-  };
-  ensureLifecycleHook('SessionStart', `cd ${targetDir} && ./scripts/mavp-operator --agent`);
-  ensureLifecycleHook('PostCompact', `cd ${targetDir} && echo '=== STATE RESTORED AFTER COMPACTION ===' && ./scripts/mavp-operator --agent`);
+  }
 
   // --- SessionStart: opt-in transcript-archive sweep hook (T-422) ---
   // Unlike the lifecycle hooks above (always added if absent), this entry is
@@ -1282,30 +1704,18 @@ function mergeManagedHooks(targetDir, opts = {}) {
   // `--update`).
   // T-1033: a SessionStart value of the wrong type was already reported (once) by the lifecycle merge above.
   const sessionStartList = eventListOrNull('SessionStart', 'lifecycle and transcript-archive hook merges skipped');
-  const newTranscriptArchiveCommand = buildTranscriptArchiveHookCommand(targetDir);
-  let foundTranscriptArchive = false;
-  for (const entry of sessionStartList || []) {
-    if (!entry || !Array.isArray(entry.hooks)) continue;
-    for (const h of entry.hooks) {
-      if (h && isManagedTranscriptArchiveCommand(h.command)) {
-        foundTranscriptArchive = true;
-        if (h.command !== newTranscriptArchiveCommand) {
-          h.command = newTranscriptArchiveCommand;
-          changeCount++;
-          console.log(`  ${YELLOW}updated${RESET}  .claude/settings.local.json ${DIM}(hooks.SessionStart transcript-archive hook command refreshed)${RESET}`);
-        }
-      }
+  if (sessionStartList !== null) {
+    const archive = mergeTranscriptArchiveEntries(sessionStartList, targetDir, !!opts.transcriptArchive, false);
+    for (const line of archive.lines) console.log(line);
+    if (archive.changes > 0) {
+      settingsLocal.hooks.SessionStart = archive.list;
+      changeCount += archive.changes;
     }
-  }
-  if (sessionStartList !== null && !foundTranscriptArchive && opts.transcriptArchive) {
-    settingsLocal.hooks.SessionStart.push({ hooks: [{ type: 'command', command: newTranscriptArchiveCommand }] });
-    changeCount++;
-    console.log(`  ${GREEN}new${RESET}     .claude/settings.local.json ${DIM}(hooks.SessionStart transcript-archive sweep hook appended — --transcript-archive)${RESET}`);
-  }
-  if (sessionStartList !== null && (foundTranscriptArchive || opts.transcriptArchive)) {
-    const transcriptGitignoreResult = ensureGitignoreEntry(targetDir, '.mavp/transcripts/');
-    if (transcriptGitignoreResult !== 'exists') {
-      console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(.mavp/transcripts/ archive dir ${transcriptGitignoreResult})${RESET}`);
+    if (archive.found || opts.transcriptArchive) {
+      const transcriptGitignoreResult = ensureGitignoreEntry(targetDir, '.mavp/transcripts/');
+      if (transcriptGitignoreResult !== 'exists') {
+        console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(.mavp/transcripts/ archive dir ${transcriptGitignoreResult})${RESET}`);
+      }
     }
   }
 
@@ -1320,10 +1730,43 @@ function mergeManagedHooks(targetDir, opts = {}) {
     }
   }
 
+  // --- PreToolUse: shared-checkout guard, on by default (T-1058). T-1073: opts.guard
+  // carries the project's decision (resolveGuardOptOut()): 'merge' is the default, 'remove'
+  // takes the managed entry out and adds none, 'leave' leaves the PreToolUse list alone. ---
+  const guardMode = (opts.guard && opts.guard.mode) || 'merge';
+  if (guardMode === 'merge') {
+    if (eventListOrNull('PreToolUse', 'shared-checkout guard merge skipped') !== null) {
+      const guard = mergeSharedCheckoutGuardEntries(settingsLocal.hooks.PreToolUse, targetDir, false);
+      for (const line of guard.lines) console.log(line);
+      if (guard.changes > 0) {
+        settingsLocal.hooks.PreToolUse = guard.list;
+        changeCount += guard.changes;
+      }
+    }
+  } else if (guardMode === 'remove') {
+    let removal = { changes: 0, lines: [] };
+    // An absent list has nothing to remove and is not created.
+    if (settingsLocal.hooks.PreToolUse !== undefined && eventListOrNull('PreToolUse', 'shared-checkout guard removal skipped') !== null) {
+      removal = removeSharedCheckoutGuardEntries(settingsLocal.hooks.PreToolUse, false);
+      if (removal.changes > 0) {
+        settingsLocal.hooks.PreToolUse = removal.list;
+        changeCount += removal.changes;
+      }
+    }
+    for (const line of removal.lines) console.log(line);
+    if (removal.changes === 0 && opts.guard.offLine) console.log(opts.guard.offLine);
+  }
+
   if (changeCount > 0) {
-    const claudeDirForHooks = path.dirname(settingsLocalPath);
-    if (!fs.existsSync(claudeDirForHooks)) fs.mkdirSync(claudeDirForHooks, { recursive: true });
-    fs.writeFileSync(settingsLocalPath, JSON.stringify(settingsLocal, null, 2) + '\n', 'utf8');
+    try {
+      const claudeDirForHooks = path.dirname(settingsLocalPath);
+      if (!fs.existsSync(claudeDirForHooks)) fs.mkdirSync(claudeDirForHooks, { recursive: true });
+      fs.writeFileSync(settingsLocalPath, JSON.stringify(settingsLocal, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      // T-1070: the hook lines printed above were not saved; report, count, and make no change claim.
+      reportSettingsWriteFailure('.claude/settings.local.json', 'the hook changes listed above were not saved', e);
+      changeCount = 0;
+    }
   }
 
   ensureHookGitignoreEntries(targetDir);
@@ -1404,15 +1847,31 @@ const VSCODE_EXCLUDE_KEY_PATTERNS = [
  * PARENT folders, not the SUBFOLDER nested-repo case `.claude/worktrees/`
  * actually is.
  *
+ * A file-system error while reading or writing .vscode/settings.json (a regular file
+ * where .vscode belongs, a directory where settings.json belongs) is reported through
+ * reportSettingsWriteFailure() — one "not written" line, counted in the closing line,
+ * exit status 1 — and the function returns 0, so the installer finishes its remaining
+ * steps (T-1074). A malformed or non-object file keeps its warning and is not counted.
+ *
  * Returns the number of individual glob-key additions made (0 if none — all
- * three already present as `true`, or malformed JSON caused an early return).
+ * three already present as `true`, malformed JSON caused an early return, or the
+ * file could not be read or written).
  */
 function mergeVscodeWorktreeExclusions(targetDir) {
   const vscodeDir = path.join(targetDir, '.vscode');
   const settingsPath = path.join(vscodeDir, 'settings.json');
   let settings = {};
   if (fs.existsSync(settingsPath)) {
-    const raw = fs.readFileSync(settingsPath, 'utf8');
+    let raw;
+    try {
+      raw = fs.readFileSync(settingsPath, 'utf8');
+    } catch (e) {
+      // A read that fails with a file-system error is reported, not thrown (T-1074), so the
+      // installer goes on with its remaining steps.
+      if (!isFsError(e)) throw e;
+      reportSettingsWriteFailure('.vscode/settings.json', 'VS Code worktree-exclusion merge skipped, file could not be read', e);
+      return 0;
+    }
     try {
       settings = JSON.parse(raw);
     } catch (e) {
@@ -1446,8 +1905,14 @@ function mergeVscodeWorktreeExclusions(targetDir) {
   }
 
   if (changeCount > 0) {
-    if (!fs.existsSync(vscodeDir)) fs.mkdirSync(vscodeDir, { recursive: true });
-    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
+    try {
+      if (!fs.existsSync(vscodeDir)) fs.mkdirSync(vscodeDir, { recursive: true });
+      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      if (!isFsError(e)) throw e;
+      reportSettingsWriteFailure('.vscode/settings.json', 'the additions listed above were not saved', e);
+      return 0;
+    }
   }
 
   return changeCount;
@@ -1467,6 +1932,51 @@ function ensureGitignoreEntry(targetDir, entry) {
   const sep = base.length && !base.endsWith('\n') ? '\n' : '';
   fs.writeFileSync(gitignorePath, base + sep + entry + '\n', 'utf8');
   return existing === null ? 'created' : 'added';
+}
+
+/**
+ * The context-bundle folder (T-1060). --emit-bundle output is written there and the
+ * rules call the folder gitignored, so install and --update ensure the line in the
+ * project's .gitignore and report, in one line, any bundle files git already tracks.
+ * The installer never untracks anything: the line only names the command.
+ */
+const CONTEXT_DIR_GITIGNORE_ENTRY = '.mavp/context/';
+const CONTEXT_DIR_UNTRACK_COMMAND = 'git rm -r --cached .mavp/context';
+
+/** Number of files under .mavp/context that git tracks in targetDir; 0 when not a work tree or on any git error. */
+function countTrackedContextFiles(targetDir) {
+  try {
+    const out = execFileSync('git', ['ls-files', '-z', '--', '.mavp/context'], { cwd: targetDir, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+    return out.split('\0').filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * The T-1060 step as one unit: ensure the .gitignore line (or, with dryRun, only say
+ * whether it would be added, writing nothing) and print the one tracked-files line
+ * when bundle files are still tracked. Never changes what git tracks.
+ */
+function runContextGitignoreStep(targetDir, opts = {}) {
+  const dryRun = !!(opts && opts.dryRun);
+  const gitignorePath = path.join(targetDir, '.gitignore');
+  if (dryRun) {
+    const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : null;
+    const present = existing !== null && existing.split('\n').map(l => l.trim()).includes(CONTEXT_DIR_GITIGNORE_ENTRY);
+    if (!present) {
+      console.log(`  ${GREEN}would add${RESET}  .gitignore ${DIM}(${CONTEXT_DIR_GITIGNORE_ENTRY} context bundles ${existing === null ? 'would be created' : 'would be added'})${RESET}`);
+    }
+  } else {
+    const result = ensureGitignoreEntry(targetDir, CONTEXT_DIR_GITIGNORE_ENTRY);
+    if (result !== 'exists') {
+      console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(${CONTEXT_DIR_GITIGNORE_ENTRY} context bundles ${result})${RESET}`);
+    }
+  }
+  const tracked = countTrackedContextFiles(targetDir);
+  if (tracked > 0) {
+    console.log(`  ${YELLOW}notice${RESET}   ${tracked} file(s) under ${CONTEXT_DIR_GITIGNORE_ENTRY} are still tracked by git ${DIM}(left tracked — to stop tracking them, run: ${CONTEXT_DIR_UNTRACK_COMMAND})${RESET}`);
+  }
 }
 
 /**
@@ -1907,8 +2417,9 @@ function mergeSharedDenyRules(targetDir, opts) {
     if (fs.existsSync(settingsPath)) {
       settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
     }
-  } catch {
-    return { state: 'invalid', added: [] };
+  } catch (e) {
+    // T-1070: a path that cannot be read (a directory in its place) is not "invalid JSON".
+    return { state: isFsError(e) ? 'unwritable' : 'invalid', added: [], error: isFsError(e) ? e : undefined };
   }
   if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
     return { state: 'invalid', added: [] };
@@ -1932,8 +2443,8 @@ function mergeSharedDenyRules(targetDir, opts) {
       const claudeDirShared = path.dirname(settingsPath);
       if (!fs.existsSync(claudeDirShared)) fs.mkdirSync(claudeDirShared, { recursive: true });
       fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
-    } catch {
-      return { state: 'unwritable', added: [] };
+    } catch (e) {
+      return { state: 'unwritable', added: [], error: e };
     }
   }
   return { state: 'added', added };
@@ -1951,6 +2462,10 @@ function mergeSharedDenyRules(targetDir, opts) {
  * add-only: it never deletes an entry from the settings file.
  */
 const DENY_OPTOUT_ID = 'pkill-killall-deny';
+// T-1073: the second declined default-on step, the shared-checkout guard. Same record,
+// same reader and writer; the id names the step, never the flag.
+const GUARD_OPTOUT_ID = 'shared-checkout-guard';
+const KNOWN_OPTOUT_IDS = Object.freeze([DENY_OPTOUT_ID, GUARD_OPTOUT_ID]);
 const INSTALLER_OPTOUTS_KEY = 'installer_optouts';
 
 /**
@@ -1976,22 +2491,24 @@ function readInstallerOptouts(targetDir) {
 }
 
 /**
- * Add (add=true) or remove (add=false) DENY_OPTOUT_ID in installer_optouts, written
- * the way the version stamp writes the file (two-space JSON, trailing newline), so
- * every other key keeps its value and position and a new key goes at the end.
- * Removing the last id deletes the key. Returns true when the file was written.
+ * Add (add=true) or remove (add=false) one id in installer_optouts, written the way
+ * the version stamp writes the file (two-space JSON, trailing newline), so every
+ * other key keeps its value and position and a new key goes at the end. Other ids in
+ * the list keep their order; removing the last id deletes the key. Returns true when
+ * the file was written. One writer for every recorded step (T-1073: the id is an
+ * argument, the deny and guard steps share it).
  */
-function writeDenyOptout(targetDir, add) {
+function writeInstallerOptout(targetDir, id, add) {
   const psPath = path.join(targetDir, 'PROCESS_STATE.json');
   try {
     const ps = JSON.parse(fs.readFileSync(psPath, 'utf8'));
     const list = Array.isArray(ps[INSTALLER_OPTOUTS_KEY]) ? ps[INSTALLER_OPTOUTS_KEY] : [];
     if (add) {
-      if (list.includes(DENY_OPTOUT_ID)) return false;
-      ps[INSTALLER_OPTOUTS_KEY] = [...list, DENY_OPTOUT_ID];
+      if (list.includes(id)) return false;
+      ps[INSTALLER_OPTOUTS_KEY] = [...list, id];
     } else {
-      if (!list.includes(DENY_OPTOUT_ID)) return false;
-      const rest = list.filter(id => id !== DENY_OPTOUT_ID);
+      if (!list.includes(id)) return false;
+      const rest = list.filter(entry => entry !== id);
       if (rest.length > 0) ps[INSTALLER_OPTOUTS_KEY] = rest;
       else delete ps[INSTALLER_OPTOUTS_KEY];
     }
@@ -2023,7 +2540,7 @@ function resolveDenyOptOut(targetDir, opts) {
   let skipEntries = optedOut;
 
   if (rec.state === 'ok') {
-    const unknown = rec.ids.filter(id => id !== DENY_OPTOUT_ID);
+    const unknown = rec.ids.filter(id => !KNOWN_OPTOUT_IDS.includes(id));
     if (unknown.length > 0) {
       lines.push(`  ${YELLOW}unknown${RESET}  PROCESS_STATE.json ${INSTALLER_OPTOUTS_KEY} id ${unknown.map(id => JSON.stringify(id)).join(', ')} ${DIM}(not recognised by this installer; kept as it is)${RESET}`);
     }
@@ -2039,7 +2556,7 @@ function resolveDenyOptOut(targetDir, opts) {
     } else if (!optedOut) {
       if (dryRun) {
         lines.push(`  ${DIM}would record${RESET}  an --update with --no-deny-rules would record ${DENY_OPTOUT_ID} under ${INSTALLER_OPTOUTS_KEY} in PROCESS_STATE.json and add no entry`);
-      } else if (writeDenyOptout(targetDir, true)) {
+      } else if (writeInstallerOptout(targetDir, DENY_OPTOUT_ID, true)) {
         wrote = true;
         optedOut = true;
         lines.push(`  ${GREEN}updated${RESET}  PROCESS_STATE.json ${DIM}(${INSTALLER_OPTOUTS_KEY}: recorded ${DENY_OPTOUT_ID})${RESET}`);
@@ -2054,7 +2571,7 @@ function resolveDenyOptOut(targetDir, opts) {
       lines.push(`  ${DIM}would clear${RESET}  an --update with --deny-rules would clear ${DENY_OPTOUT_ID} from ${INSTALLER_OPTOUTS_KEY} and add the missing entries`);
       optedOut = false;
       skipEntries = false;
-    } else if (writeDenyOptout(targetDir, false)) {
+    } else if (writeInstallerOptout(targetDir, DENY_OPTOUT_ID, false)) {
       wrote = true;
       optedOut = false;
       skipEntries = false;
@@ -2118,8 +2635,128 @@ function runDenyRulesStep(targetDir, opts) {
     log(`  ${YELLOW}skipped${RESET}  .claude/settings.json ${DIM}(${result.key} is not ${result.key === 'permissions' ? 'a JSON object' : 'an array'}: permissions.deny entries were not added, value left unchanged)${RESET}`);
   } else if (result.state === 'invalid') {
     log(`  ${YELLOW}skipped${RESET}  .claude/settings.json ${DIM}(file is not a valid JSON object: permissions.deny entries were not added, file left unchanged)${RESET}`);
+  } else if (result.state === 'unwritable') {
+    // T-1070: this state printed nothing before; the project is left without the pkill/killall guard.
+    settingsWriteFailures++;
+    log(`  ${RED}${BOLD}not written${RESET}  .claude/settings.json ${DIM}(permissions.deny entries were not added: ${fsErrorReason(result.error)})${RESET}`);
   }
   return changed;
+}
+
+/**
+ * Remembered opt-out for the shared-checkout guard (T-1073).
+ *
+ * Same record as the deny entries (GUARD_OPTOUT_ID in installer_optouts of
+ * PROCESS_STATE.json, read by readInstallerOptouts(), written by
+ * writeInstallerOptout()), a different step: the guard is a managed hook entry in
+ * settings.local.json, so a declined guard is honoured where the hooks are merged
+ * (--update, --hooks-only), previewed by --check and left out of a fresh seed. An
+ * opted-out project has the managed entry removed (recognised by its sentinel; no
+ * other PreToolUse entry is touched) and none added.
+ *
+ * Unlike the deny step, --hooks-only reads and writes the record: the guard is a
+ * hook, and --hooks-only is the command that merges hooks.
+ *
+ * opts: { noFlag, yesFlag, dryRun, announceUnreadable }. dryRun (--check) writes
+ * nothing. announceUnreadable prints the "is not a list" line for a caller whose
+ * mode does not already run the deny step (which prints it) - --hooks-only.
+ * Returns { mode, lines, wrote, offLine }:
+ *   mode    'merge'  - the guard is on: the managed entry is added or refreshed
+ *           'remove' - the project declined it: the managed entry is removed, none added
+ *           'leave'  - --no-shared-checkout-guard could not be recorded: the settings
+ *                      file is left exactly as it was (no add, no refresh, no removal)
+ *   lines   report lines, printed by the caller
+ *   wrote   PROCESS_STATE.json was written
+ *   offLine the steady-state line for a project that declined the guard in an earlier
+ *           run (null when this run printed a line about the record, or the guard is on)
+ */
+function resolveGuardOptOut(targetDir, opts) {
+  const noFlag = !!(opts && opts.noFlag);
+  const yesFlag = !!(opts && opts.yesFlag);
+  const dryRun = !!(opts && opts.dryRun);
+  const announceUnreadable = !!(opts && opts.announceUnreadable);
+  const lines = [];
+  let wrote = false;
+  const rec = readInstallerOptouts(targetDir);
+  let recorded = rec.state === 'ok' && rec.ids.includes(GUARD_OPTOUT_ID);
+  const recordedBefore = recorded;
+  let mode = 'merge';
+
+  if (noFlag) {
+    if (rec.state !== 'ok') {
+      const why = rec.state === 'missing' ? 'PROCESS_STATE.json is missing'
+        : rec.state === 'invalid' ? 'PROCESS_STATE.json is not valid JSON'
+          : `${INSTALLER_OPTOUTS_KEY} in PROCESS_STATE.json is not a list`;
+      lines.push(`  ${YELLOW}not recorded${RESET}  --no-shared-checkout-guard: ${why}, so the choice could not be recorded and the settings file is left as it was`);
+      mode = 'leave';
+    } else if (recorded) {
+      mode = 'remove';
+    } else if (dryRun) {
+      lines.push(`  ${DIM}would record${RESET}  an --update with --no-shared-checkout-guard would record ${GUARD_OPTOUT_ID} under ${INSTALLER_OPTOUTS_KEY} in PROCESS_STATE.json and remove the managed entry`);
+      mode = 'remove';
+    } else if (writeInstallerOptout(targetDir, GUARD_OPTOUT_ID, true)) {
+      wrote = true;
+      recorded = true;
+      mode = 'remove';
+      lines.push(`  ${GREEN}updated${RESET}  PROCESS_STATE.json ${DIM}(${INSTALLER_OPTOUTS_KEY}: recorded ${GUARD_OPTOUT_ID})${RESET}`);
+    } else {
+      lines.push(`  ${YELLOW}not recorded${RESET}  --no-shared-checkout-guard: PROCESS_STATE.json could not be written, so the choice could not be recorded and the settings file is left as it was`);
+      mode = 'leave';
+    }
+  } else if (rec.state === 'notlist') {
+    if (announceUnreadable) {
+      lines.push(`  ${YELLOW}ignored${RESET}  ${INSTALLER_OPTOUTS_KEY} in PROCESS_STATE.json is not a list ${DIM}(treated as no opt-out recorded)${RESET}`);
+    }
+  } else if (yesFlag && recorded) {
+    if (dryRun) {
+      lines.push(`  ${DIM}would clear${RESET}  an --update with --shared-checkout-guard would clear ${GUARD_OPTOUT_ID} from ${INSTALLER_OPTOUTS_KEY} and add the managed entry`);
+      recorded = false;
+    } else if (writeInstallerOptout(targetDir, GUARD_OPTOUT_ID, false)) {
+      wrote = true;
+      recorded = false;
+      lines.push(`  ${GREEN}updated${RESET}  PROCESS_STATE.json ${DIM}(${INSTALLER_OPTOUTS_KEY}: cleared ${GUARD_OPTOUT_ID})${RESET}`);
+    } else {
+      lines.push(`  ${YELLOW}not cleared${RESET}  --shared-checkout-guard: PROCESS_STATE.json could not be written, so the guard stays declined`);
+    }
+  }
+  if (!noFlag && recorded) mode = 'remove';
+  const offLine = mode === 'remove' && recordedBefore && lines.length === 0 ? guardOffLine() : null;
+  return { mode, lines, wrote, offLine };
+}
+
+/** The steady-state line of a project that declined the guard: not dim, not counted as an update. */
+function guardOffLine() {
+  return `  ${YELLOW}declined${RESET}  .claude/settings.local.json hooks.PreToolUse (shared-checkout guard is OFF for this project by the project's choice: recorded in PROCESS_STATE.json ${INSTALLER_OPTOUTS_KEY}; --update --shared-checkout-guard switches it back on)`;
+}
+
+/**
+ * Take the managed guard out of a PreToolUse list (T-1073). Recognised by the
+ * sentinel only; every other hook and entry keeps its value and position, and an
+ * entry left with no hooks because of the removal is dropped. Works on a copy and
+ * returns { list, changes, lines }; changes is the number of managed hooks removed.
+ * dryRun changes only the wording of the line.
+ */
+function removeSharedCheckoutGuardEntries(preToolUse, dryRun) {
+  const list = [];
+  let removed = 0;
+  for (const entry of JSON.parse(JSON.stringify(preToolUse))) {
+    if (!entry || !Array.isArray(entry.hooks) || !entry.hooks.some((h) => h && isManagedSharedCheckoutGuardCommand(h.command))) {
+      list.push(entry);
+      continue;
+    }
+    const remaining = entry.hooks.filter((h) => !(h && isManagedSharedCheckoutGuardCommand(h.command)));
+    removed += entry.hooks.length - remaining.length;
+    if (remaining.length > 0) {
+      entry.hooks = remaining;
+      list.push(entry);
+    }
+  }
+  const lines = [];
+  if (removed > 0) {
+    const what = removed === 1 ? 'the managed entry' : `${removed} managed entries`;
+    lines.push(`  ${YELLOW}${dryRun ? 'would remove' : 'removed'}${RESET}  .claude/settings.local.json ${DIM}(hooks.PreToolUse shared-checkout guard: ${what} ${dryRun ? 'would be removed' : 'removed'}, the project declined the guard)${RESET}`);
+  }
+  return { list, changes: removed, lines };
 }
 
 /**
@@ -2164,8 +2801,9 @@ function seedWorktreeBaseRef(targetDir, opts) {
   let settings = {};
   try {
     if (fs.existsSync(settingsPath)) settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-  } catch {
-    return { state: 'invalid' };
+  } catch (e) {
+    // T-1070: a path that cannot be read (a directory in its place) is not "invalid JSON".
+    return isFsError(e) ? { state: 'unwritable', error: e } : { state: 'invalid' };
   }
   if (!isPlainObject(settings)) return { state: 'invalid' };
   const worktree = containerOrNull(settings, 'worktree', 'object');
@@ -2177,8 +2815,8 @@ function seedWorktreeBaseRef(targetDir, opts) {
     const dir = path.dirname(settingsPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
-  } catch {
-    return { state: 'unwritable' };
+  } catch (e) {
+    return { state: 'unwritable', error: e };
   }
   return { state: 'added' };
 }
@@ -2215,6 +2853,8 @@ function runWorktreeBaseRefStep(targetDir, opts) {
       log(settingsShapeSkippedLine('.claude/settings.json', 'worktree', 'a JSON object', 'worktree.baseRef was not added'));
       return 0;
     case 'unwritable':
+      // T-1070: the line was already printed; the failure is now counted for the closing line and the exit status.
+      if (!dryRun) settingsWriteFailures++;
       log(`  ${YELLOW}skipped${RESET}  .claude/settings.json ${DIM}(file could not be written: worktree.baseRef was not added, file left unchanged)${RESET}`);
       return 0;
     default:
@@ -2254,6 +2894,14 @@ function buildInstallerUsage() {
     '                         Never deletes an entry. With --check it only reports. Works on a fresh install,',
     '                         --update and --check; --hooks-only never reads or writes the record. Not with --deny-rules.',
     '  --deny-rules           Switch the guard back on: clears the record and adds the missing entries.',
+    '  --no-shared-checkout-guard',
+    '                         Switch the shared-checkout guard (the managed PreToolUse entry) off for this project:',
+    '                         removes the managed entry and records shared-checkout-guard under installer_optouts in',
+    '                         PROCESS_STATE.json, so every later run leaves it out and prints that it is off. Works on',
+    '                         a fresh install, --update, --hooks-only and --check (which only reports). Not with',
+    '                         --shared-checkout-guard.',
+    '  --shared-checkout-guard',
+    '                         Switch the guard back on: clears the record and adds the managed entry.',
     '  --transcript-archive   Also activate the transcript-archive hook (fresh install, --update, --hooks-only).',
     '  --turn-notice          Also activate the turn-budget notice hook: SubagentStart and PostToolBatch entries',
     '                         (fresh install, --update, --hooks-only). Needs a harness that raises PostToolBatch.',
@@ -2265,6 +2913,7 @@ function buildInstallerUsage() {
 }
 
 async function main() {
+  settingsWriteFailures = 0;
   const args = process.argv.slice(2);
   // T-918: help is the first statement of main() — before the banner and before
   // any guard (so no git fetch is started) — and it wins in every mode. Without
@@ -2292,6 +2941,14 @@ async function main() {
   // any write, naming both on one line.
   if (noDenyRulesFlag && denyRulesFlag) {
     console.error('--no-deny-rules and --deny-rules cannot be used together: the first switches the pkill/killall guard off, the second switches it back on; nothing was changed.');
+    process.exitCode = 1;
+    return;
+  }
+  // T-1073: the same pair for the shared-checkout guard; same refusal, same moment.
+  const noSharedCheckoutGuardFlag = args.includes('--no-shared-checkout-guard');
+  const sharedCheckoutGuardFlag = args.includes('--shared-checkout-guard');
+  if (noSharedCheckoutGuardFlag && sharedCheckoutGuardFlag) {
+    console.error('--no-shared-checkout-guard and --shared-checkout-guard cannot be used together: the first switches the shared-checkout guard off, the second switches it back on; nothing was changed.');
     process.exitCode = 1;
     return;
   }
@@ -2388,8 +3045,17 @@ async function main() {
   // self-install case above.
   if (hooksOnlyMode) {
     console.log(`${BOLD}Hooks-only mode${RESET} — syncing managed hooks only\n`);
-    const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag, turnNotice: turnNoticeFlag });
-    console.log(`\n${GREEN}✓ Hooks-only sync complete.${RESET} ${hookChanges} change(s) made to .claude/settings.local.json.\n`);
+    // T-1073: --hooks-only reads the guard record (and takes both flags): it is the command that merges hooks.
+    const guardHooksOnly = resolveGuardOptOut(targetDir, { noFlag: noSharedCheckoutGuardFlag, yesFlag: sharedCheckoutGuardFlag, announceUnreadable: true });
+    for (const line of guardHooksOnly.lines) console.log(line);
+    const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag, turnNotice: turnNoticeFlag, guard: guardHooksOnly });
+    if (settingsWriteFailures > 0) {
+      // T-1070: never an unqualified success; the exit status follows the count.
+      console.log(`\n${RED}${BOLD}✗ Hooks-only sync finished with ${settingsWriteFailureSummary()}.${RESET} ${hookChanges} change(s) made to .claude/settings.local.json.\n`);
+      process.exitCode = 1;
+    } else {
+      console.log(`\n${GREEN}✓ Hooks-only sync complete.${RESET} ${hookChanges} change(s) made to .claude/settings.local.json.\n`);
+    }
     return;
   }
 
@@ -2437,8 +3103,18 @@ async function main() {
     runDenyRulesStep(targetDir, { noDenyRules: noDenyRulesFlag, denyRules: denyRulesFlag, dryRun: true });
     // T-1037: preview the worktree base setting; read-only (dryRun).
     runWorktreeBaseRefStep(targetDir, { dryRun: true });
+    // T-1072: preview the PostToolUse, SessionStart, PostCompact and transcript-archive
+    // entries with the merge code --update / --hooks-only run; read-only.
+    previewManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag });
     // T-1008: preview the turn-notice entries; read-only.
     previewTurnNoticeHooks(targetDir, turnNoticeFlag);
+    // T-1058: preview the shared-checkout guard entry; read-only.
+    // T-1073: an opted-out project previews the removal / the off line; the flags are only reported on.
+    const guardCheck = resolveGuardOptOut(targetDir, { noFlag: noSharedCheckoutGuardFlag, yesFlag: sharedCheckoutGuardFlag, dryRun: true });
+    for (const line of guardCheck.lines) console.log(line);
+    previewSharedCheckoutGuardHook(targetDir, guardCheck);
+    // T-1060: preview the context-bundle gitignore line and the tracked-files report; read-only.
+    runContextGitignoreStep(targetDir, { dryRun: true });
   }
   console.log('');
 
@@ -2617,6 +3293,18 @@ async function main() {
 
     // Backfill reasoning settings in .claude/settings.local.json (idempotent — add only if absent)
     const settingsLocalPath = path.join(targetDir, '.claude', 'settings.local.json');
+    // T-1070: with --no-hooks nothing else reads this file, so a file holding invalid JSON would be
+    // skipped by both backfills without a word; say so once, with the wording of the hooks merge.
+    // A project with no .claude directory yet has nothing to back-fill into: the write fails with a
+    // missing-directory error, which has always been skipped here (the hooks merge below creates the
+    // directory and the file), so only a failure with the directory present is a failed write.
+    const claudeDirExistsForBackfill = () => fs.existsSync(path.dirname(settingsLocalPath));
+    let malformedLocalReported = false;
+    const reportMalformedLocalUnderNoHooks = (e) => {
+      if (malformedLocalReported) return;
+      malformedLocalReported = true;
+      console.log(`  ${RED}${BOLD}WARNING:${RESET} ${RED}.claude/settings.local.json is malformed JSON — reasoning defaults and fallbackModel backfills skipped (${e.message})${RESET}`);
+    };
     try {
       const REASONING_DEFAULTS = { effortLevel: 'high', alwaysThinkingEnabled: true };
       let settingsLocal = {};
@@ -2637,8 +3325,11 @@ async function main() {
         console.log(`  ${GREEN}updated${RESET}  .claude/settings.local.json ${DIM}(reasoning defaults backfilled)${RESET}`);
         updatedCount++;
       }
-    } catch {
-      // malformed or missing settings.local.json — skip silently
+    } catch (e) {
+      // Malformed JSON stays as it was (the hooks merge below reports it; T-1070 also reports it
+      // under --no-hooks). A failed read or write is reported and counted (T-1070).
+      if (isFsError(e) && claudeDirExistsForBackfill()) reportSettingsWriteFailure('.claude/settings.local.json', 'reasoning defaults not backfilled', e);
+      else if (e instanceof SyntaxError && noHooksFlag) reportMalformedLocalUnderNoHooks(e);
     }
 
     // Backfill fallbackModel opus safety chain in .claude/settings.local.json
@@ -2671,23 +3362,33 @@ async function main() {
         console.log(`  ${GREEN}updated${RESET}  .claude/settings.local.json ${DIM}(fallbackModel migrated: old seeded default claude-opus-4-8 → opus)${RESET}`);
         updatedCount++;
       }
-    } catch {
-      // malformed or missing settings.local.json — skip silently
+    } catch (e) {
+      if (isFsError(e) && claudeDirExistsForBackfill()) reportSettingsWriteFailure('.claude/settings.local.json', 'fallbackModel not backfilled', e);
+      else if (e instanceof SyntaxError && noHooksFlag) reportMalformedLocalUnderNoHooks(e);
     }
 
     // Merge managed hooks into settings.local.json (T-404) — idempotent: replaces
     // the managed PostToolUse validator hook command (composed fresh from
     // buildPostToolUseHookCommand + the doc-sync/manifest-guard fragments, so this
     // single step also upgrades pre-T-329 validator-name references and picks up
-    // fragment additions), appends it if absent, adds SessionStart/PostCompact only
-    // if absent, and never touches any other hook entry (operator-authored hooks
-    // survive byte-identical). Skipped entirely with --no-hooks.
+    // fragment additions), appends it if absent, refreshes or adds the installer-shaped
+    // SessionStart/PostCompact entries (T-1072), and never touches any other hook entry
+    // (operator-authored hooks survive byte-identical). Skipped entirely with --no-hooks.
+    // T-1073: the guard decision is resolved (and recorded) on every --update, --no-hooks included:
+    // the record is the project's choice, not a hook change. Under --no-hooks the merge below is
+    // skipped, so the managed entry is taken out by the next --update without it.
+    const guardUpdate = resolveGuardOptOut(targetDir, { noFlag: noSharedCheckoutGuardFlag, yesFlag: sharedCheckoutGuardFlag });
+    for (const line of guardUpdate.lines) console.log(line);
+    if (guardUpdate.wrote) updatedCount++;
     if (noHooksFlag) {
       console.log(`  ${DIM}--no-hooks — skipping hooks merge into .claude/settings.local.json${RESET}`);
     } else {
-      const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag, turnNotice: turnNoticeFlag });
+      const hookChanges = mergeManagedHooks(targetDir, { transcriptArchive: transcriptArchiveFlag, turnNotice: turnNoticeFlag, guard: guardUpdate });
       updatedCount += hookChanges;
     }
+
+    // T-1060: independent of --no-hooks (a gitignore line, not a hook).
+    runContextGitignoreStep(targetDir);
 
     // Merge VS Code worktree-exclusion settings (T-577) — idempotent, additive:
     // see mergeVscodeWorktreeExclusions() above for the full contract. Independent
@@ -2733,8 +3434,10 @@ async function main() {
       }
       // else: defaultMode is some other deliberate value (e.g. 'plan', 'default',
       // 'dontAsk', already 'bypassPermissions') — leave untouched, this is the opt-out.
-    } catch {
-      // malformed settings.json — skip silently
+    } catch (e) {
+      // Malformed JSON: left as it was, reported by the deny-rules and worktree steps below.
+      // A failed read or write is reported and counted (T-1070).
+      if (isFsError(e)) reportSettingsWriteFailure('.claude/settings.json', 'permissions.defaultMode not backfilled', e);
     }
 
     // Merge the pkill/killall permission deny entries into shared .claude/settings.json
@@ -2767,7 +3470,13 @@ async function main() {
       }
     }
 
-    console.log(`\n${GREEN}✓ Update complete.${RESET} ${updatedCount} file(s) synced from mavericks.`);
+    if (settingsWriteFailures > 0) {
+      // T-1070: never an unqualified success; the exit status follows the count.
+      console.log(`\n${RED}${BOLD}✗ Update finished with ${settingsWriteFailureSummary()}.${RESET} ${updatedCount} file(s) synced from mavericks.`);
+      process.exitCode = 1;
+    } else {
+      console.log(`\n${GREEN}✓ Update complete.${RESET} ${updatedCount} file(s) synced from mavericks.`);
+    }
     if (seededCount > 0) {
       console.log(`${DIM}seeded ${seededCount} missing project artifact(s) from templates${RESET}\n`);
     } else {
@@ -3040,6 +3749,11 @@ async function main() {
   // already carries the record gets no entries in a settings file created now.
   const freshDeny = resolveDenyOptOut(targetDir, { noDenyRules: noDenyRulesFlag, denyRules: denyRulesFlag });
   for (const line of freshDeny.lines) console.log(line);
+  // T-1073: and the guard opt-out. A fresh seed gets no guard entry when the project declined it,
+  // or when --no-shared-checkout-guard was given and could not be recorded (it applies to this seed).
+  const freshGuard = resolveGuardOptOut(targetDir, { noFlag: noSharedCheckoutGuardFlag, yesFlag: sharedCheckoutGuardFlag });
+  for (const line of freshGuard.lines) console.log(line);
+  if (freshGuard.wrote) artifactsCreated++;
 
   // Bootstrap .claude/settings.json (shared, committed) if missing.
   // Machine-independent policy (e.g. permissions.defaultMode) belongs here, NOT in
@@ -3048,27 +3762,36 @@ async function main() {
   // override per Claude Code's settings precedence, so this is a safe framework default.
   const sharedSettingsPath = path.join(targetDir, '.claude', 'settings.json');
   if (!fs.existsSync(sharedSettingsPath)) {
-    const claudeDirShared = path.join(targetDir, '.claude');
-    if (!fs.existsSync(claudeDirShared)) fs.mkdirSync(claudeDirShared, { recursive: true });
     const sharedSettings = { permissions: { defaultMode: 'bypassPermissions' } };
     // T-998: seed the pkill/killall deny entries too, unless the project opted out (T-1011).
     if (!freshDeny.skipEntries) sharedSettings.permissions.deny = [...DENY_RULE_ENTRIES];
     // T-1037: and the worktree base setting, so sub-agent worktrees start from the local HEAD.
     sharedSettings.worktree = { baseRef: WORKTREE_BASE_REF_VALUE };
-    fs.writeFileSync(sharedSettingsPath, JSON.stringify(sharedSettings, null, 2) + '\n', 'utf8');
-    console.log(`  ${GREEN}✓${RESET} .claude/settings.json ${DIM}(shared default: permissions.defaultMode = bypassPermissions${freshDeny.skipEntries ? '' : '; permissions.deny = pkill/killall'}; worktree.baseRef = ${WORKTREE_BASE_REF_VALUE})${RESET}`);
-    artifactsCreated++;
+    // T-1070: a failed write is reported and counted, and the install carries on to its closing line.
+    let sharedWritten = true;
+    try {
+      const claudeDirShared = path.join(targetDir, '.claude');
+      if (!fs.existsSync(claudeDirShared)) fs.mkdirSync(claudeDirShared, { recursive: true });
+      fs.writeFileSync(sharedSettingsPath, JSON.stringify(sharedSettings, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      sharedWritten = false;
+      reportSettingsWriteFailure('.claude/settings.json', 'shared default permissions and worktree base not seeded', e);
+    }
+    if (sharedWritten) {
+      console.log(`  ${GREEN}✓${RESET} .claude/settings.json ${DIM}(shared default: permissions.defaultMode = bypassPermissions${freshDeny.skipEntries ? '' : '; permissions.deny = pkill/killall'}; worktree.baseRef = ${WORKTREE_BASE_REF_VALUE})${RESET}`);
+      artifactsCreated++;
+    }
   } else {
     // T-1037: a settings file that predates this install still gets the key when absent.
     artifactsCreated += runWorktreeBaseRefStep(targetDir);
   }
   if (freshDeny.optedOut) console.log(denyOffLine(targetDir));
+  if (freshGuard.offLine) console.log(freshGuard.offLine);
 
   // Bootstrap .claude/settings.local.json if missing
   const settingsPath = path.join(targetDir, '.claude', 'settings.local.json');
   if (!fs.existsSync(settingsPath)) {
     const claudeDir = path.join(targetDir, '.claude');
-    if (!fs.existsSync(claudeDir)) fs.mkdirSync(claudeDir, { recursive: true });
     const settings = {
       effortLevel: 'high',
       alwaysThinkingEnabled: true,
@@ -3077,13 +3800,13 @@ async function main() {
         SessionStart: [{
           hooks: [{
             type: 'command',
-            command: `cd ${targetDir} && ./scripts/mavp-operator --agent`,
+            command: buildSessionHookCommand('SessionStart', targetDir),
           }],
         }],
         PostCompact: [{
           hooks: [{
             type: 'command',
-            command: `cd ${targetDir} && echo '=== STATE RESTORED AFTER COMPACTION ===' && ./scripts/mavp-operator --agent`,
+            command: buildSessionHookCommand('PostCompact', targetDir),
           }],
         }],
         PostToolUse: [{
@@ -3105,9 +3828,21 @@ async function main() {
     }
     // --turn-notice (T-1008, opt-in, default off): the two turn-notice entries at seed time.
     if (turnNoticeFlag) mergeTurnNoticeEntries(settings, targetDir, true, false);
-    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
-    console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks: SessionStart, PostCompact, PostToolUse [hardened: file-filter + debounce + auto-sync]; fallbackModel: opus)${RESET}`);
-    artifactsCreated++;
+    // T-1058: the shared-checkout guard, on by default.
+    if (freshGuard.mode === 'merge') settings.hooks.PreToolUse = mergeSharedCheckoutGuardEntries([], targetDir, false).list;
+    // T-1070: a failed write is reported and counted, and the install carries on to its closing line.
+    let localWritten = true;
+    try {
+      if (!fs.existsSync(claudeDir)) fs.mkdirSync(claudeDir, { recursive: true });
+      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      localWritten = false;
+      reportSettingsWriteFailure('.claude/settings.local.json', 'hooks and reasoning defaults not seeded', e);
+    }
+    if (localWritten) {
+      console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks: SessionStart, PostCompact, PostToolUse [hardened: file-filter + debounce + auto-sync]${freshGuard.mode === 'merge' ? ', PreToolUse [shared-checkout guard]' : ''}; fallbackModel: opus)${RESET}`);
+      artifactsCreated++;
+    }
 
     const gitignoreResult = ensureHookDebounceGitignoreEntry(targetDir);
     if (gitignoreResult !== 'exists') {
@@ -3115,7 +3850,7 @@ async function main() {
     }
 
     if (turnNoticeFlag) {
-      console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks.SubagentStart + hooks.PostToolBatch: turn-notice hook — --turn-notice)${RESET}`);
+      if (localWritten) console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks.SubagentStart + hooks.PostToolBatch: turn-notice hook — --turn-notice)${RESET}`);
       const turnNoticeGitignoreFresh = ensureGitignoreEntry(targetDir, TURN_NOTICE_LOG_ENTRY);
       if (turnNoticeGitignoreFresh !== 'exists') {
         console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(${TURN_NOTICE_LOG_ENTRY} turn-notice log ${turnNoticeGitignoreFresh})${RESET}`);
@@ -3123,12 +3858,16 @@ async function main() {
     }
 
     if (transcriptArchiveFlag) {
-      console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks.SessionStart: transcript-archive sweep hook — --transcript-archive)${RESET}`);
+      if (localWritten) console.log(`  ${GREEN}✓${RESET} .claude/settings.local.json ${DIM}(hooks.SessionStart: transcript-archive sweep hook — --transcript-archive)${RESET}`);
       const transcriptGitignoreResult = ensureGitignoreEntry(targetDir, '.mavp/transcripts/');
       if (transcriptGitignoreResult !== 'exists') {
         console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(.mavp/transcripts/ archive dir ${transcriptGitignoreResult})${RESET}`);
       }
     }
+  } else if (!fs.statSync(settingsPath).isFile()) {
+    // T-1070: an existing path that is not a file (a directory in its place) is never opened by
+    // this install, so the settings it should hold were not written; say so instead of staying silent.
+    reportSettingsWriteFailure('.claude/settings.local.json', 'hooks and reasoning defaults not seeded', new Error('the path exists and is not a file'));
   }
 
   // T-809: HANDOFF.md gitignore entry on fresh install — outside the settings-missing
@@ -3139,6 +3878,9 @@ async function main() {
       console.log(`  ${GREEN}✓${RESET} .gitignore ${DIM}(HANDOFF.md single-use handoff file ${handoffGitignoreFresh})${RESET}`);
     }
   }
+
+  // T-1060: the context-bundle folder is gitignored; tracked bundle files are reported, never untracked.
+  runContextGitignoreStep(targetDir);
 
   // Merge VS Code worktree-exclusion settings (T-577) — unconditional on fresh
   // install (unlike the settings.local.json block above, not gated behind "only
@@ -3223,6 +3965,13 @@ async function main() {
     console.log(`  ${GREEN}✓${RESET} git config core.hooksPath .claude/hooks/`);
   }
 
+  if (settingsWriteFailures > 0) {
+    // T-1070: never an unqualified success; the exit status follows the count and the next steps wait for the fix.
+    console.log(`\n${RED}${BOLD}✗ Mavericks install finished with ${settingsWriteFailureSummary()}.${RESET}`);
+    console.log(`${DIM}Fix the path named above, then re-run with --update to write the missing settings.${RESET}\n`);
+    process.exitCode = 1;
+    return;
+  }
   console.log(`\n${GREEN}✓ Mavericks is installed in this project.${RESET}\n`);
   console.log(`${BOLD}Next steps:${RESET}`);
   console.log(`1. Restart your editor (Claude Code or VS Code) so it picks up the new setup.`);
@@ -3254,7 +4003,24 @@ module.exports = {
   readInstallerOptouts,
   resolveDenyOptOut,
   runDenyRulesStep,
+  GUARD_OPTOUT_ID,
+  writeInstallerOptout,
+  resolveGuardOptOut,
+  removeSharedCheckoutGuardEntries,
   seedWorktreeBaseRef,
   runWorktreeBaseRefStep,
   WORKTREE_BASE_REF_VALUE,
+  SHARED_CHECKOUT_GUARD_SENTINEL,
+  buildSharedCheckoutGuardHookCommand,
+  isManagedSharedCheckoutGuardCommand,
+  mergeSharedCheckoutGuardEntries,
+  // T-1072: the remaining managed hook builders and the session-hook identity/merge helpers.
+  shellSingleQuote,
+  buildTranscriptArchiveHookCommand,
+  isManagedTranscriptArchiveCommand,
+  buildTurnNoticeHookCommand,
+  isManagedTurnNoticeCommand,
+  buildSessionHookCommand,
+  isInstallerSessionHookCommand,
+  mergeSessionHookEntries,
 };

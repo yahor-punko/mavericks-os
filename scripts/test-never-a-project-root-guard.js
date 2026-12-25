@@ -78,6 +78,18 @@
 //  21. Unit: the MAVERICKS_ALLOW_NEVER_PROJECT_ROOT override still bypasses
 //      discriminator (d) (checked in guardMutatingRoot() BEFORE any
 //      discriminator runs — ordering unchanged by T-743).
+//
+// T-1084 additions - the worktree remedy names the subshell form:
+//  22. (extended) the placeholder and dot_mavericks refusals are pinned byte
+//      for byte.
+//  23. A coordinator standing in a linked worktree: the guard blocks and both
+//      worktree discriminators print the whole contract refusal, subshell
+//      statement included; the same call with the caller at the primary
+//      checkout (what the advised subshell does) is not blocked.
+//
+// T-1091 addition - the step when the harness refuses the subshell too:
+//  23. (extended) both worktree remedies close with that statement, after the
+//      subshell statement, on the same one line.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -902,6 +914,17 @@ function envFor(root, extra) {
         assert.ok(!/cd into|re-run/.test(lines[1]), `Test 22 FAIL (${c.name}, ${stream}): the remedy must not tell a caller to re-run in the primary:\n${text}`);
       } else {
         assert.ok(lines[1].includes("project's own checkout"), `Test 22 FAIL (${c.name}, ${stream}): the remedy must name the project's own checkout:\n${text}`);
+        // T-1084: the worktree-only statement must not reach these refusals.
+        const discriminatorText = c.name === 'placeholder'
+          ? `PROCESS_STATE.json's mavericks_version is the shipped placeholder "${NEVER_PROJECT_VERSION_PLACEHOLDER}" (never installed/adopted)`
+          : 'root resolves to $HOME/.mavericks (the adopter-resolved framework-source clone)';
+        assert.strictEqual(text, [
+          `REFUSED: ${CMD} refuses to run against a never-a-project repo root.`,
+          `  remedy: run ${CMD} from the project's own checkout, not from this tree.`,
+          `  resolved path: ${c.root}`,
+          `  matched discriminator: ${discriminatorText}`,
+          `  override (not the fix for a wrong directory): ${NEVER_PROJECT_ROOT_OVERRIDE_ENV}=1 exists only for deliberately operating on such a tree by hand.`,
+        ].join('\n') + '\n', `Test 22 FAIL (${c.name}, ${stream}): the refusal must be byte-identical to the contract text`);
       }
     }
 
@@ -932,4 +955,72 @@ function envFor(root, extra) {
   fs.rmSync(FAKE_HOME, { recursive: true, force: true });
 }
 
-console.log('\nAll T-624/T-670/T-743/T-1026 assertions passed.');
+// ---------------------------------------------------------------------------
+// Part 23 — T-1084: a coordinator whose shell stands in a linked worktree is
+// told how to run the command without moving that shell. Both worktree
+// discriminators print the whole contract refusal (five lines, one remedy
+// line, the primary path once on it); the same guard call with the caller at
+// the primary checkout - where the advised subshell stands - is not blocked.
+// ---------------------------------------------------------------------------
+{
+  const PRIMARY = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 't1084-primary-')));
+  initGitRepoWithCommit(PRIMARY);
+  writeAdoptedProcessState(PRIMARY, 'T-1084 primary fixture');
+  const LINKED_PARENT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 't1084-linked-')));
+  const LINKED = path.join(LINKED_PARENT, 'wt');
+  runGit(['worktree', 'add', '-q', LINKED, '-b', 't1084-linked-branch'], PRIMARY);
+  writeAdoptedProcessState(LINKED, 'T-1084 linked fixture');
+  const INSIDE_LINKED = path.join(LINKED, 'nested');
+  fs.mkdirSync(INSIDE_LINKED);
+
+  const CMD = '--set-status';
+  const SUBSHELL_STATEMENT = 'A coordinator whose shell stands in a worktree runs it from the primary checkout inside a parenthesised subshell, which leaves the shell where it is, and reads a worktree with git -C, an absolute path or a subshell instead of cd.';
+  const REFUSED_SUBSHELL_STATEMENT = 'If the harness refuses that subshell too, the coordinator stops retrying, tells the operator once that its shell stands in a worktree and that the return needs the operator\'s approval, and does not set the override.';
+  const expectedRemedy = `  remedy: a coordinator runs ${CMD} from the primary checkout at ${PRIMARY}; a sub-agent working in a worktree does not run it and reports the change it needs to the coordinator. ${SUBSHELL_STATEMENT} ${REFUSED_SUBSHELL_STATEMENT}`;
+
+  const cases = [
+    {
+      name: 'caller_in_linked_worktree',
+      root: PRIMARY,
+      cwd: INSIDE_LINKED,
+      discriminatorText: `caller is inside the linked (non-primary) git worktree at ${LINKED}, targeting that repo's primary checkout at ${PRIMARY}`,
+    },
+    {
+      name: 'linked_worktree',
+      root: LINKED,
+      cwd: PRIMARY,
+      discriminatorText: `root is a linked (non-primary) git worktree; the primary checkout is at ${PRIMARY}`,
+    },
+  ];
+
+  for (const c of cases) {
+    let result;
+    const captured = captureStdoutAndStderr(() => { result = guardMutatingRoot(c.root, CMD, { cwd: c.cwd, env: {} }); });
+    assert.strictEqual(result.blocked, true, `Test 23 FAIL (${c.name}): the guard must block`);
+    assert.strictEqual(result.discriminator, c.name, `Test 23 FAIL (${c.name}): wrong discriminator ${result.discriminator}`);
+    for (const [stream, text] of [['stdout', captured.out], ['stderr', captured.err]]) {
+      const lines = text.replace(/\n$/, '').split('\n');
+      assert.ok(lines[1].includes(SUBSHELL_STATEMENT), `Test 23 FAIL (${c.name}, ${stream}): the remedy line must hold the subshell statement:\n${text}`);
+      assert.ok(lines[1].endsWith(`${SUBSHELL_STATEMENT} ${REFUSED_SUBSHELL_STATEMENT}`), `Test 23 FAIL (${c.name}, ${stream}): the remedy line must close with the refused-subshell statement, after the subshell statement (T-1091):\n${text}`);
+      assert.deepStrictEqual(lines, [
+        `REFUSED: ${CMD} refuses to run against a never-a-project repo root.`,
+        expectedRemedy,
+        `  resolved path: ${c.root}`,
+        `  matched discriminator: ${c.discriminatorText}`,
+        `  override (not the fix for a wrong directory): ${NEVER_PROJECT_ROOT_OVERRIDE_ENV}=1 exists only for deliberately operating on such a tree by hand.`,
+      ], `Test 23 FAIL (${c.name}, ${stream}): the refusal must be the contract text`);
+    }
+  }
+
+  let fromPrimary;
+  const quiet = captureStdoutAndStderr(() => { fromPrimary = guardMutatingRoot(PRIMARY, CMD, { cwd: PRIMARY, env: {} }); });
+  assert.deepStrictEqual(fromPrimary, { blocked: false }, 'Test 23 FAIL: the same call with the caller at the primary checkout must not be blocked');
+  assert.strictEqual(quiet.out + quiet.err, '', 'Test 23 FAIL: a call from the primary checkout must print nothing');
+
+  console.log('Test 23 (T-1084) passed: from inside a linked worktree both worktree refusals carry the subshell statement and then the refused-subshell statement (T-1091) on the one remedy line; the same call from the primary checkout is not blocked');
+  runGit(['worktree', 'remove', '--force', LINKED], PRIMARY);
+  fs.rmSync(PRIMARY, { recursive: true, force: true });
+  fs.rmSync(LINKED_PARENT, { recursive: true, force: true });
+}
+
+console.log('\nAll T-624/T-670/T-743/T-1026/T-1084/T-1091 assertions passed.');

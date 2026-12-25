@@ -30,6 +30,10 @@
 //   C3  an unexpected shape (hooks not a plain object, either event not an array) is
 //       left byte-identical with `--turn-notice`: neither entry is added, one line
 //       names the key, the exit code is unchanged; the usual shape behaves as before
+//   (T-1072)
+//   D1  both entries the previous version wrote, with the project path in double quotes,
+//       are rewritten by `--hooks-only` to the command that carries the path as one
+//       single-quoted word, one updated line each; `--check` previews both first
 //
 // Plain node, no npm deps. Every gated installer call passes --stale-source-ok (the
 // installer is the means here, and the behind-upstream guard does a live fetch).
@@ -308,6 +312,34 @@ try {
   for (const ev of EVENTS) assert.strictEqual(managedEntries(usualAfter, ev).length, 1, `C3 usual shape ${ev}: entry added`);
   assert.deepStrictEqual(usualAfter.hooks.SubagentStart[0], { hooks: [{ type: 'command', command: opCommand }] }, 'C3: operator entry untouched');
   console.log('C3 passed: unexpected shapes are left byte-identical with one naming line; the usual shape still gets both entries');
+
+  // D1 (T-1072): previous-version entries (path in double quotes) are rewritten.
+  {
+    const { buildTurnNoticeHookCommand } = require('./mavp-install.js');
+    const parent = scratch('mavp-tn-install-d1-');
+    const d = path.join(parent, 'fixture "dq" dir');
+    fs.mkdirSync(d);
+    assert.strictEqual(install([d, '--turn-notice']).status, 0);
+    const current = buildTurnNoticeHookCommand(d);
+    const quoted = "'" + d.split("'").join("'\\''") + "'";
+    assert.ok(current.includes(` MAVROOT=${quoted}; `), 'D1: the turn-notice command carries the path single-quoted\n' + current);
+    const prev = current.replace(`MAVROOT=${quoted};`, `MAVROOT="${d}";`);
+    assert.notStrictEqual(prev, current, 'D1: sanity, the previous-version command differs');
+    const st = readSettings(d);
+    for (const ev of EVENTS) managedEntries(st, ev)[0].command = prev;
+    fs.writeFileSync(settingsPath(d), JSON.stringify(st, null, 2) + '\n', 'utf8');
+    const rawPrev = readRaw(d);
+    const chk = install(['--check', d]);
+    for (const ev of EVENTS) assert.strictEqual(chk.out.split('\n').filter((l) => l.includes('would refresh') && l.includes(`hooks.${ev} turn-notice hook command differs`)).length, 1, `D1 ${ev}: --check previews the refresh\n` + chk.out);
+    assert.strictEqual(readRaw(d), rawPrev, 'D1: --check wrote nothing');
+    const r = install(['--hooks-only', d]);
+    assert.strictEqual(r.status, 0, r.out);
+    for (const ev of EVENTS) {
+      assert.deepStrictEqual(managedEntries(readSettings(d), ev).map((h) => h.command), [current], `D1 ${ev}: rewritten to the current command`);
+      assert.strictEqual(r.out.split('\n').filter((l) => l.includes(`hooks.${ev} turn-notice hook command refreshed`)).length, 1, `D1 ${ev}: one updated line\n` + r.out);
+    }
+  }
+  console.log('D1 passed: previous-version entries are rewritten to the single-quoted command, one line each; --check previews them');
 
   console.log('\nAll T-1008 installer turn-notice assertions passed.');
 } finally {

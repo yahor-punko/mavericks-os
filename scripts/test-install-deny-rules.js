@@ -176,7 +176,7 @@ check('--check on a directory with no settings.json creates no file; --check --u
 check('--check --no-deny-rules does not preview the entries', (dir) => {
   seed(dir, fixture());
   const res = run(['--check', dir, '--no-deny-rules']);
-  assert.ok(!/would add/.test(res.out), res.out);
+  assert.ok(!/would add.*permissions\.deny/.test(res.out), res.out);
 });
 
 check('--hooks-only adds no entries and creates no settings.json', (dir) => {
@@ -201,7 +201,7 @@ check('a settings file that is not valid JSON is never overwritten (--update and
   assert.ok(!/permissions\.deny: added/.test(upd.out), upd.out);
   const chk = run(['--check', dir]);
   assert.strictEqual(bytes(dir), broken, '--check overwrote an invalid settings file');
-  assert.ok(!/would add/.test(chk.out), chk.out);
+  assert.ok(!/would add.*permissions\.deny/.test(chk.out), chk.out);
 });
 
 check('a deny value that is not an array is left alone', (dir) => {
@@ -374,7 +374,7 @@ check('(5) --check --no-deny-rules on a project not opted out says an update wou
   assert.strictEqual(psBytes(dir), p1);
   const out = strip(res.out);
   assert.ok(/would record/.test(out) && out.includes('--no-deny-rules') && out.includes(OPTOUT_ID), out);
-  assert.ok(!/would add/.test(out), out);
+  assert.ok(!/would add.*permissions\.deny/.test(out), out);
 });
 
 check('(6) a fresh install with --no-deny-rules writes settings without the entries and PROCESS_STATE.json with the id', (dir) => {

@@ -140,7 +140,7 @@ const wave = dir => JSON.parse(fs.readFileSync(path.join(dir, 'PROCESS_STATE.jso
 const head = dir => git(dir, 'rev-parse', 'HEAD');
 const decomposition =
   '<!-- mavp-decomposition-start -->\ntitle: One more task\nowner_role: developer\nverification_type: unit\n' +
-  'problem: P.\nacceptance_criteria: C.\n<!-- mavp-decomposition-end -->\n';
+  'problem: P.\nacceptance_criteria: C.\nrepo: fixture\n<!-- mavp-decomposition-end -->\n';
 
 /**
  * Each case builds its own fixture, runs one command and names the lines the

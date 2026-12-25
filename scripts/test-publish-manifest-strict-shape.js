@@ -13,14 +13,16 @@
 // own Test 13/14/15) with a named defect on stderr and a non-zero exit,
 // never a silent default and never an unhandled exception.
 //
-// Fixtures are minimal, git-free where possible: the shape refusal fires
-// BEFORE either consumer ever calls `git` (the checker's tracked-file scan,
-// the assembler's HEAD-tree extraction), so a malformed-manifest fixture
-// needs only a scripts/ directory containing the script under test, its
-// mavp-publish-verify-provenance.js dependency, and the manifest itself —
-// no `git init` required. The one exception is the TOLERATED-shape control
-// near the bottom, which exercises the real happy path end-to-end and
-// therefore needs a real (tiny) git repo.
+// Fixtures are minimal. The checker's shape refusal fires BEFORE the checker
+// calls `git` (its tracked-file scan), so a checker fixture needs only a
+// scripts/ directory containing the script under test, its
+// mavp-publish-verify-provenance.js dependency, and the manifest itself — no
+// `git init`. The assembler is different (T-1040, commit 6b8dbf98): it asks git
+// for its protected roots BEFORE it loads the manifest, so a fixture that is
+// not a repository is refused for that reason and never reaches the shape
+// check — the assembler fixtures are git repositories (`git init -b main`).
+// The TOLERATED-shape control near the bottom exercises the real happy path
+// end-to-end, and so also commits into that repository.
 
 const assert = require('node:assert');
 const fs = require('node:fs');

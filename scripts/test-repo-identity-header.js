@@ -13,6 +13,8 @@
 //      fixture's absolute path and wave number as the FIRST output line.
 //   6. Spot-check a second mutating command (--update-status) also prints
 //      the header as its first line.
+//   7. Unit: control and direction-changing characters in the path, the wave
+//      and the initiative print as visible escapes; ordinary text is unchanged.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -156,6 +158,36 @@ function writeFixture(root, taskId, status) {
     printRepoIdentityHeader(bogusRoot);
   }, 'Test 4 FAIL: printRepoIdentityHeader must never throw');
   console.log('Test 4 passed: printRepoIdentityHeader never throws for a nonexistent root');
+}
+
+// ---------------------------------------------------------------------------
+// Part 7 — unit (T-1112): the three values are printed through safeText().
+// ---------------------------------------------------------------------------
+{
+  const rlo = String.fromCodePoint(0x202e);
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 't1112-header-'));
+  const dir = path.join(parent, 'a\x1b[2Kb');
+  fs.mkdirSync(dir);
+  const headerFor = (root, state) => {
+    writeUtf8(path.join(root, 'PROCESS_STATE.json'), JSON.stringify(state));
+    return captureStdout(() => printRepoIdentityHeader(root));
+  };
+  assert.strictEqual(
+    headerFor(dir, { wave: '7\r8', initiative: `x\x1b[31m${rlo}y\nrepo: forged` }),
+    `repo: ${parent}${path.sep}a\\x1b[2Kb | wave: 7\\x0d8 | initiative: x\\x1b[31m\\u202ey\\x0arepo: forged\n`,
+    'Test 7 FAIL: control characters must print as escapes'
+  );
+  fs.rmSync(path.join(dir, 'PROCESS_STATE.json'));
+  assert.strictEqual(captureStdout(() => printRepoIdentityHeader(dir)), `repo: ${parent}${path.sep}a\\x1b[2Kb\n`, 'Test 7 FAIL: path-only line');
+  for (const [state, tail] of [
+    [{ wave: 121, initiative: 'Ship it — "fast" \\ safe, naïve 日本 😀' }, 'wave: 121 | initiative: Ship it — "fast" \\ safe, naïve 日本 😀'],
+    [{ wave: null, initiative: '' }, 'wave: null | initiative: '],
+    [{ wave: 3 }, 'wave: 3 | initiative: unknown'],
+  ]) {
+    assert.strictEqual(headerFor(parent, state), `repo: ${parent} | ${tail}\n`, 'Test 7 FAIL: ordinary values must be unchanged');
+  }
+  console.log('Test 7 passed: the header escapes control characters and leaves ordinary values unchanged');
+  fs.rmSync(parent, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------

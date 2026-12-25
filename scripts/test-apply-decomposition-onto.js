@@ -11,6 +11,7 @@
 //   (d) every refusal exits 1 with both artifacts byte-identical
 //   (e) no --onto -> parseCliArgs keeps its two-key shape
 //   plus the lib helpers the command builds on (bounded paragraph / removal).
+// T-1083: repo resolution under --onto (end of file).
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -113,7 +114,9 @@ function makeRoot(name, opts = {}) {
   return root;
 }
 
-const wrap = (...tasks) => `<!-- mavp-decomposition-start -->\n${tasks.join('\n---\n')}\n<!-- mavp-decomposition-end -->`;
+const wrapRaw = (...tasks) => `<!-- mavp-decomposition-start -->\n${tasks.join('\n---\n')}\n<!-- mavp-decomposition-end -->`;
+// A task with no repo refuses the run (T-1083), so every fixture block carries one.
+const wrap = (...tasks) => wrapRaw(...tasks.map((t) => `${t}\nrepo: fixture-repo`));
 const FULL = [
   'title: New title',
   'owner_role: developer',
@@ -608,7 +611,7 @@ const block = (doc, id) => lib.locateTaskBlock(doc, id).rawBlock;
         const lines = res.stderr.split('\n').filter((l) => l.includes('depends_on'));
         assert.strictEqual(lines.length, 1, `${label} FAIL: exactly one offending-entry line, got:\n${res.stderr}`);
         assert.ok(lines[0].includes(taskPart) && lines[0].includes(expected), `${label} FAIL: line must name the task and the text:\n${lines[0]}`);
-        assert.ok(lines[0].includes('a task id (T-NNN)') && lines[0].includes('the exact title of another task in this block') && lines[0].includes('em-dash'), `${label} FAIL: the three accepted forms must be named:\n${lines[0]}`);
+        assert.ok(lines[0].includes('a task id (T-NNN)') && lines[0].includes('the exact title of another task in this block') && lines[0].includes('a placeholder bound by a task of this block') && lines[0].includes('em-dash'), `${label} FAIL: the four accepted forms must be named:\n${lines[0]}`);
         assert.ok(res.stderr.includes('nothing written'), `${label} FAIL: closing refusal line missing:\n${res.stderr}`);
         assert.deepStrictEqual(ARTIFACTS.map((f) => sha(path.join(root, f))), before, `${label} FAIL: BACKLOG.md, TASK_STATUS.md and PROCESS_STATE.json must be byte-identical`);
         assert.ok(!fs.existsSync(path.join(root, '.mavp')), `${label} FAIL: no context bundle may be written`);
@@ -632,6 +635,196 @@ const block = (doc, id) => lib.locateTaskBlock(doc, id).rawBlock;
     assert.deepStrictEqual(out.tasks.map((t) => t.depends_on), [undefined, 'T-901', 'T-123, T-901', '—', '-', 'T-9', undefined], 'T-1022 (4) FAIL: Depends on values');
     console.log('Test T-1022 (4) passed: ids, em-dashes and comma-free titles resolve as before');
   }
+}
+
+// ---------------------------------------------------------------------------
+// T-1083: repo resolution under --onto. A `new` entry follows the plain path; a
+// re-scoped task with neither a block value nor --repo keeps a declared repo,
+// else takes the only docs/REPO_MAP.md entry, else the run is refused. An empty
+// repo value counts as absent.
+// ---------------------------------------------------------------------------
+{
+  const mk = (title, extra) => `title: ${title}\nowner_role: developer\nverification_type: unit${extra || ''}`;
+  const ARTIFACTS = ['BACKLOG.md', 'TASK_STATUS.md', 'PROCESS_STATE.json'];
+  const TOUCHES = '- **Touches:** old/file.js\n';
+  // `repoLines` are added to the fixture's T-5 block; `mapIds` become docs/REPO_MAP.md.
+  const repoRoot = (name, repoLines, mapIds) => {
+    const root = makeRoot('t1083-' + name);
+    fs.writeFileSync(path.join(root, 'BACKLOG.md'), read(root, 'BACKLOG.md').replace(TOUCHES, TOUCHES + repoLines), 'utf8');
+    if (mapIds) {
+      fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'docs', 'REPO_MAP.md'), mapIds.map((id) => `## ${id}\n\n- **label:** ${id}\n`).join('\n'), 'utf8');
+    }
+    return root;
+  };
+  const reportLine = (out) => out.split('\n').find((l) => l.includes('re-scoped "Repo case"'));
+  const repoLinesOf = (root, id) => block(read(root, 'BACKLOG.md'), id).split('\n').filter((l) => /^- \*\*Repos?:\*\*/.test(l));
+  // The validator's own predicate: set the touched tasks in_progress and read its findings.
+  const missingRepoFindings = (root, ids) => {
+    for (const name of ['BACKLOG.md', 'TASK_STATUS.md']) {
+      let doc = read(root, name);
+      for (const id of ids) {
+        const loc = lib.locateTaskBlock(doc, id);
+        doc = doc.slice(0, loc.startIndex) + lib.setBlockField(loc.rawBlock, 'Status', 'in_progress') + doc.slice(loc.endIndex);
+      }
+      fs.writeFileSync(path.join(root, name), doc, 'utf8');
+    }
+    const res = spawnSync(process.execPath, [VALIDATOR, root, '--json'], { encoding: 'utf8' });
+    const { findings } = JSON.parse(res.stdout).comparison;
+    return findings.filter((f) => f.checkName === 'missing_repo_field' && ids.includes(f.taskId)).map((f) => f.taskId);
+  };
+  const applied = (name, root, text, args, ids) => {
+    const res = run(root, text, args);
+    assert.strictEqual(res.status, 0, `T-1083 ${name} FAIL: exit ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const lines = Object.fromEntries(ids.map((id) => [id, repoLinesOf(root, id)]));
+    assert.deepStrictEqual(missingRepoFindings(root, ids), [], `T-1083 ${name} FAIL: missing_repo_field:\n${read(root, 'BACKLOG.md')}`);
+    return { res, lines };
+  };
+
+  // A declared repo is left untouched and unlisted, although the map names another one.
+  for (const [name, declared] of [['keep-single', '- **Repo:** kept-repo'], ['keep-plural', '- **Repos:** kept-a, kept-b']]) {
+    for (const [variant, extra] of [['absent', ''], ['empty', '\nrepo:']]) {
+      const root = repoRoot(`${name}-${variant}`, declared + '\n', ['mapped-repo']);
+      const { res, lines } = applied(`${name}/${variant}`, root, wrapRaw(mk('Repo case', extra)), ['--onto', 'T-5'], ['T-5']);
+      assert.deepStrictEqual(lines['T-5'], [declared], `T-1083 ${name}/${variant} FAIL: line must be left as it was`);
+      assert.ok(!reportLine(res.stdout).split('replaced:')[1].includes('Repo'), `T-1083 ${name}/${variant} FAIL: Repo must not be listed: ${reportLine(res.stdout)}`);
+      assert.ok(!res.stdout.includes('mapped-repo'), `T-1083 ${name}/${variant} FAIL: no default line`);
+    }
+    // No map at all: the declared repo is still enough.
+    const root = repoRoot(`${name}-no-map`, declared + '\n');
+    const { lines } = applied(`${name}/no-map`, root, wrapRaw(mk('Repo case', '\nrepo:')), ['--onto', 'T-5'], ['T-5']);
+    assert.deepStrictEqual(lines['T-5'], [declared], `T-1083 ${name}/no-map FAIL: an empty repo value must not remove the line`);
+  }
+  console.log('T-1083 --onto passed: a declared Repo/Repos is left untouched and unlisted (absent and empty repo value)');
+
+  // A block value or --repo is written over a declared repo, as before.
+  {
+    let root = repoRoot('block-value', '- **Repo:** kept-repo\n', ['mapped-repo']);
+    let out = applied('block-value', root, wrapRaw(mk('Repo case', '\nrepo: block-repo')), ['--onto', 'T-5'], ['T-5']);
+    assert.deepStrictEqual(out.lines['T-5'], ['- **Repo:** block-repo']);
+    assert.ok(reportLine(out.res.stdout).endsWith(', Repo'), `T-1083 block-value FAIL: ${reportLine(out.res.stdout)}`);
+    for (const [name, extra] of [['batch-value', ''], ['batch-empty-key', '\nrepo:']]) {
+      root = repoRoot(name, '- **Repo:** kept-repo\n', ['mapped-repo']);
+      out = applied(name, root, wrapRaw(mk('Repo case', extra)), ['--onto', 'T-5', '--repo', 'batch-repo'], ['T-5']);
+      assert.deepStrictEqual(out.lines['T-5'], ['- **Repo:** batch-repo'], `T-1083 ${name} FAIL`);
+      assert.ok(reportLine(out.res.stdout).endsWith(', Repo'), `T-1083 ${name} FAIL: ${reportLine(out.res.stdout)}`);
+    }
+    console.log('T-1083 --onto passed: a block value or --repo is written and listed');
+  }
+
+  // No declared value (none, empty line, template placeholder): the map default is written and listed.
+  const UNDECLARED = [['none', ''], ['empty-line', '- **Repo:**\n'], ['placeholder', '- **Repo:** [repo-name]\n'], ['placeholder-plural', '- **Repos:** [repo-a, repo-b]\n']];
+  for (const [name, declared] of UNDECLARED) {
+    const root = repoRoot(`default-${name}`, declared, ['mapped-repo']);
+    const { res, lines } = applied(`default-${name}`, root, wrapRaw(mk('Repo case'), mk('Fresh case')), ['--onto', 'T-5,new'], ['T-5', 'T-007']);
+    assert.deepStrictEqual(lines['T-5'], ['- **Repo:** mapped-repo'], `T-1083 default-${name} FAIL: re-scoped task`);
+    assert.deepStrictEqual(lines['T-007'], ['- **Repo:** mapped-repo'], `T-1083 default-${name} FAIL: new task`);
+    assert.ok(reportLine(res.stdout).endsWith(', Repo'), `T-1083 default-${name} FAIL: Repo must be listed: ${reportLine(res.stdout)}`);
+    assert.ok(res.stdout.split('\n').includes('apply-decomposition: Repo "mapped-repo" taken from docs/REPO_MAP.md (its only entry) for 2 task(s): "Repo case", "Fresh case"'), `T-1083 default-${name} FAIL: default line:\n${res.stdout}`);
+  }
+  console.log('T-1083 --onto passed: with no declared repo the single map entry is written and listed');
+
+  // No default available: refused, nothing written.
+  {
+    const cases = [
+      ...UNDECLARED.map(([name, declared]) => [`rescope-${name}`, declared, null, [mk('Repo case')], 'T-5', 'Repo case']),
+      ['rescope-empty-key', '', null, [mk('Repo case', '\nrepo:')], 'T-5', 'Repo case'],
+      ['rescope-two-entry-map', '', ['repo-a', 'repo-b'], [mk('Repo case')], 'T-5', 'Repo case'],
+      ['new-entry', '- **Repo:** kept-repo\n', null, [mk('Repo case'), mk('Fresh case')], 'T-5,new', 'Fresh case'],
+    ];
+    for (const [name, declared, mapIds, tasks, onto, refused] of cases) {
+      const root = repoRoot(`refuse-${name}`, declared, mapIds);
+      const before = ARTIFACTS.map((f) => sha(path.join(root, f)));
+      const res = run(root, wrapRaw(...tasks), ['--onto', onto]);
+      assert.strictEqual(res.status, 1, `T-1083 refuse-${name} FAIL: expected exit 1, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+      const noRepo = res.stderr.split('\n').filter((l) => l.includes('no repo'));
+      assert.deepStrictEqual(noRepo, [`apply-decomposition: task "${refused}" — no repo; give one with a "repo:" key in the block, --repo <name> for the whole batch, or a docs/REPO_MAP.md with exactly one entry`], `T-1083 refuse-${name} FAIL:\n${res.stderr}`);
+      assert.ok(res.stderr.includes('apply-decomposition: --onto refused — nothing written.'), `T-1083 refuse-${name} FAIL:\n${res.stderr}`);
+      assert.deepStrictEqual(ARTIFACTS.map((f) => sha(path.join(root, f))), before, `T-1083 refuse-${name} FAIL: artifacts must be byte-identical`);
+      assert.ok(!fs.existsSync(path.join(root, '.mavp')), `T-1083 refuse-${name} FAIL: no context bundle may be written`);
+    }
+    console.log('T-1083 --onto passed: no repo anywhere refuses the run with nothing written');
+  }
+
+  // A bracket-wrapped placeholder in the block or in --repo counts as absent.
+  {
+    const ph = '\nrepo: [repo-name]';
+    // It does not overwrite a declared repo.
+    for (const [name, extra, args] of [['block', ph, []], ['batch', '', ['--repo', '[repo-name]']]]) {
+      const root = repoRoot(`ph-keep-${name}`, '- **Repo:** kept-repo\n', ['mapped-repo']);
+      const { res, lines } = applied(`ph-keep-${name}`, root, wrapRaw(mk('Repo case', extra)), ['--onto', 'T-5', ...args], ['T-5']);
+      assert.deepStrictEqual(lines['T-5'], ['- **Repo:** kept-repo'], `T-1083 ph-keep-${name} FAIL: declared repo must stay`);
+      assert.ok(!reportLine(res.stdout).split('replaced:')[1].includes('Repo'), `T-1083 ph-keep-${name} FAIL: ${reportLine(res.stdout)}`);
+    }
+    // With no declared repo the map default applies, to a re-scoped and a new entry.
+    for (const [name, extra, args] of [['block', ph, []], ['batch', '', ['--repo', '[repo-name]']]]) {
+      const root = repoRoot(`ph-default-${name}`, '', ['mapped-repo']);
+      const { lines } = applied(`ph-default-${name}`, root, wrapRaw(mk('Repo case', extra), mk('Fresh case', extra)), ['--onto', 'T-5,new', ...args], ['T-5', 'T-007']);
+      assert.deepStrictEqual(lines['T-5'], ['- **Repo:** mapped-repo'], `T-1083 ph-default-${name} FAIL: re-scoped task`);
+      assert.deepStrictEqual(lines['T-007'], ['- **Repo:** mapped-repo'], `T-1083 ph-default-${name} FAIL: new task`);
+    }
+    // Without a map the run is refused, nothing written.
+    for (const [name, extra, args, onto] of [['block-rescope', ph, [], 'T-5'], ['batch-rescope', '', ['--repo', '[repo-name]'], 'T-5'], ['block-new', ph, [], 'new']]) {
+      const root = repoRoot(`ph-refuse-${name}`, '');
+      const before = ARTIFACTS.map((f) => sha(path.join(root, f)));
+      const res = run(root, wrapRaw(mk('Repo case', extra)), ['--onto', onto, ...args]);
+      assert.strictEqual(res.status, 1, `T-1083 ph-refuse-${name} FAIL: expected exit 1, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+      assert.ok(res.stderr.includes('task "Repo case" — no repo'), `T-1083 ph-refuse-${name} FAIL:\n${res.stderr}`);
+      assert.deepStrictEqual(ARTIFACTS.map((f) => sha(path.join(root, f))), before, `T-1083 ph-refuse-${name} FAIL: artifacts must be byte-identical`);
+      assert.ok(!fs.existsSync(path.join(root, '.mavp')), `T-1083 ph-refuse-${name} FAIL: no context bundle may be written`);
+    }
+    console.log('T-1083 --onto passed: a placeholder repo value counts as absent');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// T-1110: under --onto a re-scoped task cannot depend on itself, only a `new`
+// entry is a registration, and the re-scoped tasks are left out of the
+// title comparison.
+// ---------------------------------------------------------------------------
+{
+  const mk = (title, extra = '') => `title: ${title}\nowner_role: developer\nverification_type: unit${extra}`;
+  const ARTIFACTS = ['BACKLOG.md', 'TASK_STATUS.md', 'PROCESS_STATE.json'];
+  const own = (stderr) => stderr.split('\n').filter((l) => l.startsWith('apply-decomposition:'));
+  const refused = (name, tasks, args, expected) => {
+    const root = makeRoot(`t1110-${name}`);
+    const before = ARTIFACTS.map((f) => sha(path.join(root, f)));
+    const res = run(root, wrap(...tasks), args);
+    assert.strictEqual(res.status, 1, `T-1110 ${name} FAIL: expected exit 1, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    assert.deepStrictEqual(own(res.stderr), [...expected, 'apply-decomposition: --onto refused — nothing written.'], `T-1110 ${name} FAIL:\n${res.stderr}`);
+    assert.deepStrictEqual(ARTIFACTS.map((f) => sha(path.join(root, f))), before, `T-1110 ${name} FAIL: artifacts must be byte-identical`);
+    assert.ok(!fs.existsSync(path.join(root, '.mavp')), `T-1110 ${name} FAIL: no context bundle may be written`);
+  };
+  const FORMS = 'a task id (T-NNN), the exact title of another task in this block, a placeholder bound by a task of this block (T-new-<digits>), or an em-dash (—)';
+
+  for (const [name, extra, quoted] of [['id', '\ndepends_on: T-5', 'T-5'], ['padded-id', '\ndepends_on: T-4, T-005', 'T-005'], ['placeholder', '\nref: T-new-1\ndepends_on: T-new-1', 'T-new-1']]) {
+    refused(`self-${name}`, [mk('Re-scoped', extra)], ['--onto', 'T-5'], [
+      `apply-decomposition: task "Re-scoped" — depends_on "${quoted}" names the task itself; use ${FORMS}`,
+    ]);
+  }
+  // A shared title: a re-scoped task is named by its registered id, a new one by
+  // its place in the block.
+  for (const [name, onto, who] of [['one-registered', 'T-5,new,new', 'T-5 and task 2 of this block'], ['none-registered', 'new,new,T-5', 'tasks 1 and 2 of this block']]) {
+    refused(`shared-${name}`, [mk('Twin'), mk('Twin'), mk('Dep', '\ndepends_on: Twin')], ['--onto', onto], [
+      `apply-decomposition: task "Dep" — depends_on "Twin" is ambiguous (title shared by ${who}); use ${FORMS}`,
+    ]);
+  }
+  refused('title-new', [mk('Old title'), mk('after TASK')], ['--onto', 'T-5,new'], [
+    'apply-decomposition: task "after TASK" — the title is that of open task T-6 (planned) "After task"; --onto changes that task, and a task that is meant as new needs a title of its own',
+  ]);
+
+  // A `new` entry may take the title the re-scoped task had, a re-scoped task may
+  // take the title of another open task, and its ref id is ignored.
+  for (const [name, tasks] of [
+    ['left-out', [mk('Renamed away'), mk('Old title')]],
+    ['rescoped-title', [mk('After task', '\nref: T-6'), mk('Something fresh')]],
+  ]) {
+    const root = makeRoot(`t1110-${name}`);
+    const res = run(root, wrap(...tasks), ['--onto', 'T-5,new']);
+    assert.strictEqual(res.status, 0, `T-1110 ${name} FAIL: exit ${res.status}\n${res.stdout}\n${res.stderr}`);
+    assert.strictEqual(lib.locateTaskBlock(read(root, 'BACKLOG.md'), 'T-007').count, 1, `T-1110 ${name} FAIL: new task registered`);
+  }
+  console.log('T-1110 --onto passed: self-dependency and a new entry with an open title refused; re-scoped tasks left out');
 }
 
 console.log('apply-decomposition --onto: all tests passed');

@@ -342,4 +342,196 @@ const FAKE_ABS_PATH = ['/Users', 'octocat', 'private-notes.txt'].join('/');
   );
 }
 
-console.log('\nAll T-600/T-762 private-names-guard assertions passed.');
+// ---------------------------------------------------------------------------
+// Tests 9 to 11 (T-1068): the names file may hold one name per line. Before
+// this task the parser split on commas only, so a two-line file became ONE
+// entry holding a line break, which no scanned line can match: the guard ran,
+// found nothing and let the commit through. Every name below is built at
+// runtime, so no contiguous name sits in this file's text.
+// ---------------------------------------------------------------------------
+const NAME_ONE = ['zzzfake', 'alpha', 'corp'].join('');
+const NAME_TWO = ['zzzfake', 'beta', 'corp'].join('');
+
+// Test 9: LF, CRLF and a trailing comma on each line, with the leaking name
+// being the SECOND one of the file (the name a comma-only parser never reaches).
+for (const [label, raw] of [
+  ['LF', `${NAME_ONE}\n${NAME_TWO}\n`],
+  ['CRLF', `${NAME_ONE}\r\n${NAME_TWO}\r\n`],
+  ['trailing comma on each line, LF', `${NAME_ONE},\n${NAME_TWO},\n`],
+  ['trailing comma on each line, CRLF', `${NAME_ONE},\r\n${NAME_TWO},\r\n`],
+  ['no final line break', `${NAME_ONE}\n${NAME_TWO}`],
+  ['blank lines between names', `${NAME_ONE}\n\n\n${NAME_TWO}\n`],
+]) {
+  const root = makeFixture(`test9-per-line-${label.replace(/[^a-z]+/gi, '-')}`);
+  writeNamesFile(root, raw);
+  fs.writeFileSync(path.join(root, 'README.md'), `hello world\nsee ${NAME_TWO} for details\n`, 'utf8');
+  gitAdd(root, ['README.md']);
+
+  const result = commit(root, `test 9 one name per line (${label})`);
+  const out = `${result.stdout}${result.stderr}`;
+  assert.notStrictEqual(result.status, 0, `Test 9 FAIL (${label}): expected the commit to be BLOCKED, got exit ${result.status}:\n${out}`);
+  assert.ok(out.includes('README.md:2'), `Test 9 FAIL (${label}): expected a finding at README.md:2, got:\n${out}`);
+  assert.ok(out.includes('[Private repo name]'), `Test 9 FAIL (${label}): expected the private-name category, got:\n${out}`);
+}
+console.log('Test 9 passed: a names file with one name per line (LF, CRLF, trailing commas, blank lines) blocks a commit that holds its second name');
+
+// Test 10: control — the first name of the same file also blocks, and a clean
+// file does not (the fix is not "block everything").
+{
+  const root = makeFixture('test10-per-line-control');
+  writeNamesFile(root, `${NAME_ONE}\n${NAME_TWO}\n`);
+  fs.writeFileSync(path.join(root, 'README.md'), 'hello world\nnothing private here\n', 'utf8');
+  gitAdd(root, ['README.md']);
+  const clean = commit(root, 'test 10 clean content');
+  assert.strictEqual(clean.status, 0, `Test 10 FAIL: a clean commit must proceed, got exit ${clean.status}:\n${clean.stdout}${clean.stderr}`);
+
+  fs.writeFileSync(path.join(root, 'README.md'), `hello world\nsee ${NAME_ONE} for details\n`, 'utf8');
+  gitAdd(root, ['README.md']);
+  const first = commit(root, 'test 10 first name');
+  assert.notStrictEqual(first.status, 0, `Test 10 FAIL: the first name of the file must block too, got exit ${first.status}`);
+  console.log('Test 10 passed: the first name of a one-per-line file blocks, a clean commit proceeds');
+}
+
+// Test 11: an unusable entry on the SECOND line of a one-per-line file. Since the
+// T-1078 fix round this FAILS CLOSED (it used to fail open under T-605): the
+// guard exits non-zero with a BLOCKED line that names the position over the
+// pieces the parser produced and never prints the entry.
+{
+  const root = makeFixture('test11-per-line-unusable-entry');
+  const unusable = String.fromCharCode(0x44f, 0x434, 0x440, 0x43e);
+  writeNamesFile(root, `${NAME_ONE}\n${unusable}\n`);
+  fs.writeFileSync(path.join(root, 'README.md'), 'hello world\n', 'utf8');
+  gitAdd(root, ['README.md']);
+  const guard = spawnSync(process.execPath, [path.join(root, 'scripts', 'mavp-private-names-guard.js')], {
+    cwd: root,
+    encoding: 'utf8',
+    env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'MAVP_PRIVATE_NAMES')),
+  });
+  assert.notStrictEqual(guard.status, 0, `Test 11 FAIL: the guard must fail closed, got exit ${guard.status}:\n${guard.stderr}`);
+  assert.ok(/BLOCKED/.test(guard.stderr) && !/failing open/.test(guard.stderr), `Test 11 FAIL: the BLOCKED line must print and not the fail-open warning, got: ${guard.stderr}`);
+  assert.ok(/at position 2 /.test(guard.stderr), `Test 11 FAIL: the entry on line 2 is piece 2, got: ${guard.stderr}`);
+  assert.ok(!guard.stderr.includes(unusable) && !guard.stderr.includes(NAME_ONE), `Test 11 FAIL: no entry may be printed, got: ${guard.stderr}`);
+  console.log('Test 11 passed: an unusable entry on line 2 is reported as position 2, fails closed, and no entry is printed');
+}
+
+// ---------------------------------------------------------------------------
+// Tests 12 and 13 (T-1078): the line separator, the paragraph separator, the
+// next-line control, the vertical tab and the form feed also separate names,
+// and an entry holding a control character is refused by position. All
+// special characters are built from code points at runtime.
+// ---------------------------------------------------------------------------
+// Test 12: each added separator, the leaking name being the SECOND of the list.
+for (const [label, code] of [
+  ['line separator', 0x2028],
+  ['paragraph separator', 0x2029],
+  ['next-line control', 0x85],
+  ['vertical tab', 0x0b],
+  ['form feed', 0x0c],
+]) {
+  const root = makeFixture(`test12-separator-${label.replace(/[^a-z]+/gi, '-')}`);
+  writeNamesFile(root, `${NAME_ONE}${String.fromCodePoint(code)}${NAME_TWO}`);
+  fs.writeFileSync(path.join(root, 'README.md'), `hello world\nsee ${NAME_TWO} for details\n`, 'utf8');
+  gitAdd(root, ['README.md']);
+  const result = commit(root, `test 12 separator (${label})`);
+  const out = `${result.stdout}${result.stderr}`;
+  assert.notStrictEqual(result.status, 0, `Test 12 FAIL (${label}): expected the commit to be BLOCKED, got exit ${result.status}:\n${out}`);
+  assert.ok(out.includes('README.md:2'), `Test 12 FAIL (${label}): expected a finding at README.md:2, got:\n${out}`);
+  assert.ok(out.includes('[Private repo name]'), `Test 12 FAIL (${label}): expected the private-name category, got:\n${out}`);
+}
+console.log('Test 12 passed: names separated by U+2028, U+2029, U+0085, a vertical tab or a form feed block a commit that holds the second name');
+
+// Test 13: a tab INSIDE an entry on line 2 is refused by position (guard fails
+// closed, T-1078 fix round) and the message does not contain the entry.
+{
+  const root = makeFixture('test13-control-in-entry');
+  const broken = `${NAME_TWO.slice(0, 6)}${String.fromCodePoint(9)}${NAME_TWO.slice(6)}`;
+  writeNamesFile(root, `${NAME_ONE}\n${broken}\n`);
+  fs.writeFileSync(path.join(root, 'README.md'), 'hello world\n', 'utf8');
+  gitAdd(root, ['README.md']);
+  const guard = spawnSync(process.execPath, [path.join(root, 'scripts', 'mavp-private-names-guard.js')], {
+    cwd: root,
+    encoding: 'utf8',
+    env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'MAVP_PRIVATE_NAMES')),
+  });
+  assert.notStrictEqual(guard.status, 0, `Test 13 FAIL: the guard must fail closed, got exit ${guard.status}:\n${guard.stderr}`);
+  assert.ok(/BLOCKED/.test(guard.stderr) && !/failing open/.test(guard.stderr), `Test 13 FAIL: the BLOCKED line must print and not the fail-open warning, got: ${guard.stderr}`);
+  assert.ok(/at position 2 /.test(guard.stderr), `Test 13 FAIL: the entry on line 2 is piece 2, got: ${guard.stderr}`);
+  assert.ok(!guard.stderr.includes(NAME_TWO.slice(0, 6)) && !guard.stderr.includes(NAME_TWO.slice(6)) && !guard.stderr.includes(NAME_ONE), `Test 13 FAIL: no entry may be printed, got: ${guard.stderr}`);
+  console.log('Test 13 passed: a control character inside an entry is reported as its position, fails closed like a punctuation-only entry, and the entry is not printed');
+}
+
+// ---------------------------------------------------------------------------
+// Tests 14 to 16 (T-1078 fix round, security review): a names list that cannot
+// be parsed must FAIL CLOSED. Before this round the guard's top-level catch
+// turned the parser's refusal into "failing open", so a tab pasted into a name
+// let a commit holding another, valid name through and skipped every other
+// category too. Names and special characters are built at runtime.
+// ---------------------------------------------------------------------------
+const GUARD_PATH_IN = (root) => path.join(root, 'scripts', 'mavp-private-names-guard.js');
+const envWithoutNames = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'MAVP_PRIVATE_NAMES'));
+
+// Test 14: names `<valid>,<name with a tab inside>` and a staged ship file that
+// holds the VALID name -> the real git commit is BLOCKED, the message names the
+// position only, and prints neither the entries nor the tab.
+{
+  const root = makeFixture('test14-tab-blocks-commit');
+  const validName = NAME_ONE;
+  const tabbed = `${NAME_TWO.slice(0, 6)}${String.fromCodePoint(9)}${NAME_TWO.slice(6)}`;
+  writeNamesFile(root, `${validName},${tabbed}`);
+  fs.writeFileSync(path.join(root, 'README.md'), `hello world\nsee ${validName} for details\n`, 'utf8');
+  gitAdd(root, ['README.md']);
+  const result = commit(root, 'test 14 tab in a name');
+  const out = `${result.stdout}${result.stderr}`;
+  assert.notStrictEqual(result.status, 0, `Test 14 FAIL: the commit must be BLOCKED, got exit ${result.status}:\n${out}`);
+  assert.ok(/BLOCKED: mavp-private-names-guard/.test(out), `Test 14 FAIL: expected the BLOCKED line, got:\n${out}`);
+  assert.ok(!/failing open/.test(out), `Test 14 FAIL: the guard must not fail open, got:\n${out}`);
+  assert.ok(/at position 2 /.test(out), `Test 14 FAIL: expected position 2, got:\n${out}`);
+  assert.ok(/Remedy: fix the names file/.test(out), `Test 14 FAIL: expected the one-line remedy, got:\n${out}`);
+  for (const secret of [validName, NAME_TWO.slice(0, 6), NAME_TWO.slice(6), String.fromCodePoint(9)]) {
+    assert.ok(!out.includes(secret), `Test 14 FAIL: no entry or control character may be printed, got:\n${out}`);
+  }
+  console.log('Test 14 passed: a tab inside a name blocks a commit that holds the valid name, position only, entries and tab never printed');
+}
+
+// Test 15: an invisible format character gluing two names into one entry is
+// refused by position (and so blocks), for the zero-width space, the word
+// joiner and the right-to-left override.
+for (const [label, code] of [
+  ['zero-width space', 0x200b],
+  ['word joiner', 0x2060],
+  ['right-to-left override', 0x202e],
+  ['byte order mark inside a name', 0xfeff],
+]) {
+  const root = makeFixture(`test15-format-${label.replace(/[^a-z]+/gi, '-')}`);
+  const glued = `${NAME_ONE}${String.fromCodePoint(code)}${NAME_TWO}`;
+  writeNamesFile(root, `${NAME_ONE},${glued}`);
+  fs.writeFileSync(path.join(root, 'README.md'), `hello world\nsee ${NAME_ONE} for details\n`, 'utf8');
+  gitAdd(root, ['README.md']);
+  const guard = spawnSync(process.execPath, [GUARD_PATH_IN(root)], { cwd: root, encoding: 'utf8', env: envWithoutNames() });
+  assert.notStrictEqual(guard.status, 0, `Test 15 FAIL (${label}): the guard must fail closed, got exit ${guard.status}:\n${guard.stderr}`);
+  assert.ok(/BLOCKED/.test(guard.stderr) && /at position 2 /.test(guard.stderr), `Test 15 FAIL (${label}): expected BLOCKED at position 2, got: ${guard.stderr}`);
+  assert.ok(!guard.stderr.includes(NAME_ONE) && !guard.stderr.includes(NAME_TWO) && !guard.stderr.includes(String.fromCodePoint(code)), `Test 15 FAIL (${label}): no entry may be printed, got: ${guard.stderr}`);
+}
+console.log('Test 15 passed: names glued by U+200B, U+2060, U+202E or an inner U+FEFF are refused by position (the guard fails closed), nothing printed');
+
+// Test 16: control — a BOM around the file, an ordinary space inside a
+// multi-word name and a clean staged file do NOT block (the guard is not
+// "block everything"), and the multi-word name is still detected.
+{
+  const root = makeFixture('test16-bom-and-space-allowed');
+  const multiWord = `${NAME_ONE} ${NAME_TWO}`;
+  writeNamesFile(root, `${String.fromCodePoint(0xfeff)}${multiWord}${String.fromCodePoint(0xfeff)}`);
+  fs.writeFileSync(path.join(root, 'README.md'), 'hello world\nnothing private here\n', 'utf8');
+  gitAdd(root, ['README.md']);
+  const clean = commit(root, 'test 16 clean');
+  assert.strictEqual(clean.status, 0, `Test 16 FAIL: a clean commit must proceed, got exit ${clean.status}:\n${clean.stdout}${clean.stderr}`);
+  fs.writeFileSync(path.join(root, 'README.md'), `hello world\nsee ${multiWord} for details\n`, 'utf8');
+  gitAdd(root, ['README.md']);
+  const leak = commit(root, 'test 16 leak');
+  const out = `${leak.stdout}${leak.stderr}`;
+  assert.notStrictEqual(leak.status, 0, `Test 16 FAIL: the multi-word name must still block, got exit ${leak.status}:\n${out}`);
+  assert.ok(out.includes('README.md:2') && out.includes('[Private repo name]'), `Test 16 FAIL: expected a name finding at README.md:2, got:\n${out}`);
+  console.log('Test 16 passed: a BOM around the list and a space inside a multi-word name are accepted, and the multi-word name is detected');
+}
+
+console.log('\nAll T-600/T-762/T-1068/T-1078 private-names-guard assertions passed.');

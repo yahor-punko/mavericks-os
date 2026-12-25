@@ -43,6 +43,12 @@
  * its tip, so a branch more than one commit ahead of HEAD is refused naming
  * --branch (T-970).
  *
+ * --branch names a local branch (T-1111). The value is accepted only when
+ * refs/heads/<name> exists as exactly that ref: a value that merely resolves to
+ * a commit (<name>~1, <name>^) is refused as not a local branch. The range and
+ * every comparison use the full ref, so a tag or another ref of the same name is
+ * never read. The positional form resolves its argument as git does.
+ *
  * Refusals, all before any pick (T-970): a spec or --branch value beginning
  * with a dash (before any git call); --branch together with a positional spec;
  * a branch more than one commit ahead given positionally; a range whose left
@@ -53,8 +59,8 @@
  * --branch only, a source branch checked out in a linked worktree that has
  * uncommitted or untracked files.
  *
- * Two omissions from the plan, in all three forms (T-1024), each printed as
- * one line before the count:
+ * Three omissions from the plan, in all three forms (T-1024, T-1097), each
+ * printed as one line before the count:
  *   - a commit already landed. A commit in HEAD's history (the carrier) must
  *     hold the whole-line origin record `cherry-pick -x` writes, naming the
  *     commit's FULL hash, AND have the same author timestamp and the same
@@ -73,6 +79,11 @@
  *     tree equal to the tree `git merge-tree --write-tree` writes for them
  *     (exit 0; needs git 2.38 or later). Printed as `not picked: <short>
  *     <subject> ...`. A merge is never picked.
+ *   - an empty commit: one parent and that parent's tree (isEmptyCommit() in
+ *     mavp-operator-lib.js, decided from git objects, never from the message;
+ *     a developer's hold commit is one). Printed as `not picked: <short>
+ *     <subject> is an empty commit ...`. A commit that changes a file or a file
+ *     mode is picked whatever its subject says.
  * Refusals before any pick, with HEAD untouched: any other merge in a branch or
  * range plan (its tree differs from the automatic merge, its parents conflict,
  * it has other than two parents, or git cannot check it), and a merge named
@@ -83,7 +94,8 @@
  * although automatic. With --branch, a source worktree holding uncommitted or
  * untracked files is refused even when nothing is left to pick. When every
  * commit is left out the command exits 0 with a nothing-to-integrate line,
- * followed by one line on the revert limit above.
+ * followed, when a commit was already landed, by one line on the revert limit
+ * above.
  * Re-run route: after a conflict is resolved and `git cherry-pick --continue`
  * has landed the commit, run the same --integrate command again; landed commits
  * are skipped and only the missing ones are picked.
@@ -139,6 +151,7 @@ const {
   locateTaskBlock,
   handleHelpFlag,
   landedStatuses,
+  isEmptyCommit,
   safeText,
 } = require('./mavp-operator-lib.js');
 
@@ -196,6 +209,9 @@ const INTEGRATE_USAGE = [
   'given; --branch <name> lands every commit in HEAD..<name>, oldest first; base..tip excludes base (use',
   'first^..tip to include the first commit). The plan (count, short hash and subject per commit) prints before',
   'the first pick.',
+  '--branch names a local branch: the range and every comparison use its full ref refs/heads/<name>, so a tag or',
+  'another ref of the same name is never read. A value that is not exactly a local branch (such as NAME~1 or',
+  'NAME^) is refused as not a local branch, exit 1, no pick started.',
   'Refuses before any pick (no pick is started): a spec or --branch value beginning with a dash; --branch with',
   'a positional spec; a branch more than one commit ahead given positionally (use --branch); a range whose left',
   'endpoint is neither an ancestor of HEAD nor a recorded pick origin (use first^..tip); an index that differs',
@@ -212,6 +228,9 @@ const INTEGRATE_USAGE = [
   'merge named positionally, is refused with no ready-to-run command. With --branch a source worktree holding',
   'uncommitted or untracked files is refused even when nothing is left to pick. After a resolved conflict and',
   'git cherry-pick --continue, run the same command again.',
+  'Also left out, one printed line naming its short hash: an empty commit (one parent and that parent\'s tree,',
+  'whatever its subject says), such as a developer\'s hold commit. When nothing else is left the command exits 0',
+  'with the nothing-to-integrate line.',
   '--help prints this text and exits 0 before reading or writing anything.',
 ];
 
@@ -294,7 +313,21 @@ function sourceWorktreeFor(name) {
   return null;
 }
 
-/** True when refs/heads/<name> exists. */
+/**
+ * True only when a local branch is named exactly `name` (T-1111): the --branch
+ * test. `rev-parse` would also accept a revision expression on a branch
+ * (<name>~1, <name>^), so the ref list is read and compared name for name.
+ */
+function isExactLocalBranch(name) {
+  const ref = `refs/heads/${name}`;
+  try {
+    return runGit(['for-each-ref', '--format=%(refname)', ref], ROOT).split('\n').includes(ref);
+  } catch {
+    return false;
+  }
+}
+
+/** True when refs/heads/<name> resolves to a commit: the positional form's test. */
 function isLocalBranch(name) {
   try {
     runGit(['rev-parse', '--verify', '--quiet', `refs/heads/${name}^{commit}`], ROOT);
@@ -391,7 +424,7 @@ function mergeVerdict(commit, git) {
  * out. Pure over the git runner. Never places a merge in `toPick`.
  */
 function classifyPlan(commits, positionalMerges, git) {
-  const plan = { alreadyLanded: [], recordIgnored: [], mergesNotPicked: [], mergeRefusals: [], toPick: [] };
+  const plan = { alreadyLanded: [], recordIgnored: [], emptyNotPicked: [], mergesNotPicked: [], mergeRefusals: [], toPick: [] };
   const statuses = landedStatuses(commits.filter((c) => !positionalMerges.has(c)), git);
   for (const commit of commits) {
     if (positionalMerges.has(commit)) {
@@ -401,6 +434,12 @@ function classifyPlan(commits, positionalMerges, git) {
     const st = statuses.get(commit);
     if (st.landed) {
       plan.alreadyLanded.push({ commit, carrier: st.landed.carrier });
+      continue;
+    }
+    // T-1097: git cherry-pick stops on an empty commit (an equivalence under
+    // today's git, not a guarantee), so one is never placed in the plan.
+    if (isEmptyCommit(commit, git)) {
+      plan.emptyNotPicked.push(commit);
       continue;
     }
     if (parentCount(commit, git) > 1) {
@@ -516,18 +555,21 @@ function main() {
   // is picked until the whole plan is known good. A range (containing "..") is
   // expanded via `git rev-list --reverse`, oldest first; a single ref is
   // resolved to its full hash so a bad ref is caught before any cherry-pick.
-  const specs = branch !== null ? [`HEAD..${branch}`] : positional;
+  // T-1111: git is handed the branch's full ref, since it resolves a short name
+  // to a tag before the branch; `shownSpecs` is what the printed lines say.
+  const specs = branch !== null ? [`HEAD..refs/heads/${branch}`] : positional;
+  const shownSpecs = branch !== null ? [`HEAD..${branch}`] : positional;
   const commits = [];
   const positionalMerges = new Set();
-  let currentSpec = specs[0];
+  let currentSpec = shownSpecs[0];
   try {
-    if (branch !== null && !isLocalBranch(branch)) {
+    if (branch !== null && !isExactLocalBranch(branch)) {
       console.error(`${RED}Error: "${branch}" is not a local branch in ${ROOT}.${RESET}`);
       process.exitCode = 1;
       return;
     }
-    for (const spec of specs) {
-      currentSpec = spec;
+    for (const [i, spec] of specs.entries()) {
+      currentSpec = shownSpecs[i];
       const range = /^(.*?)\.\.(\.?)(.*)$/.exec(spec);
       if (range) {
         if (range[1] !== '' && range[2] === '' && !leftEndpointAccepted(range[1])) {
@@ -590,7 +632,7 @@ function main() {
 
   if (commits.length === 0) {
     if (refuseDirtySource(true)) return;
-    console.log(`${YELLOW}No commits in range "${specs.join(' ')}" — nothing to integrate.${RESET}`);
+    console.log(`${YELLOW}No commits in range "${shownSpecs.join(' ')}" — nothing to integrate.${RESET}`);
     process.exitCode = 0;
     return;
   }
@@ -601,7 +643,7 @@ function main() {
   // mergeVerdict() for the automatic-merge test; the git behaviours each relies
   // on are named there as equivalences under today's git, not as guarantees.
   const plan = classifyPlan(commits, positionalMerges, gitRoot);
-  const { alreadyLanded, recordIgnored, mergesNotPicked, mergeRefusals, toPick } = plan;
+  const { alreadyLanded, recordIgnored, emptyNotPicked, mergesNotPicked, mergeRefusals, toPick } = plan;
   if (refuseDirtySource(toPick.length === 0)) return;
   if (mergeRefusals.length > 0) {
     refuse(mergeRefusalLines(plan, gitRoot));
@@ -619,12 +661,22 @@ function main() {
     for (const m of mergesNotPicked) {
       console.log(`not picked: ${describeCommit(m)} is a merge equal to the automatic merge of its two parents`);
     }
+    for (const c of emptyNotPicked) {
+      console.log(`not picked: ${describeCommit(c)} is an empty commit (one parent, same tree)`);
+    }
   };
   if (toPick.length === 0) {
     printOmissions();
-    const why = mergesNotPicked.length === 0
+    let why = mergesNotPicked.length === 0
       ? `All ${alreadyLanded.length} commit(s) were already landed`
       : `${alreadyLanded.length} commit(s) were already landed and ${mergesNotPicked.length} merge(s) are automatic merges`;
+    if (emptyNotPicked.length > 0) {
+      const parts = [];
+      if (alreadyLanded.length > 0) parts.push(`${alreadyLanded.length} commit(s) were already landed`);
+      if (mergesNotPicked.length > 0) parts.push(`${mergesNotPicked.length} merge(s) are automatic merges`);
+      parts.push(`${emptyNotPicked.length} commit(s) are empty`);
+      why = parts.join(' and ');
+    }
     console.log(`${YELLOW}${why} — nothing to integrate.${RESET}`);
     if (alreadyLanded.length > 0) {
       console.log('A pick that was later reverted still counts as landed; reverting the revert re-lands it.');

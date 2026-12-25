@@ -20,13 +20,16 @@ const { execFileSync, spawnSync } = require('node:child_process');
 
 const {
   classifyWorktrees,
+  findMergeAhead,
   formatWorktreeHygieneAdvisory,
   formatWorktreePruneSuggestion,
+  formatRecentWorktreeWork,
   getPatchEquivalenceStatus,
+  listRecentWorktreeWork,
   UnresolvableMainRefError,
   WORKTREE_PRUNE_MTIME_THRESHOLD_MS,
 } = require('./mavp-operator-lib.js');
-const { buildWorktreeHygieneAdvisory } = require('./mavp-operator-close-session.js');
+const { buildWorktreeHygieneAdvisory, buildRecentWorktreeWorkBlock } = require('./mavp-operator-close-session.js');
 
 const PRUNE_SCRIPT = path.join(__dirname, 'mavp-operator-prune-worktrees.js');
 const CLOSE_SESSION_SCRIPT = path.join(__dirname, 'mavp-operator-close-session.js');
@@ -713,7 +716,7 @@ function makeMasterDefaultWorktreeFixture() {
     `Test 10 FAIL: close-session must still complete on an unresolvable mainRef (stdout: ${result.stdout}\nstderr: ${result.stderr})`
   );
   assert.ok(
-    /Worktree hygiene: unable to classify — mainRef 'main' does not resolve to a commit/.test(result.stdout),
+    /Worktree hygiene: unable to classify — mainRef 'main' is not a local branch/.test(result.stdout),
     `Test 10 FAIL: expected the degraded single-line advisory naming 'main' (stdout: ${result.stdout})`
   );
   assert.ok(
@@ -1003,7 +1006,7 @@ function runIntegrateCli(mainDir, argv) {
   });
 }
 
-/** A primary repo whose shared.txt has ten numbered lines; worktrees live as siblings under tmp. */
+/** A primary repo whose shared.txt has ten numbered lines; addPickWorktree() puts worktrees inside its agent directory. */
 function makePickFixture() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mavp-t899-fixture-'));
   const mainDir = path.join(tmp, 'main');
@@ -1020,7 +1023,7 @@ function makePickFixture() {
 }
 
 function addPickWorktree(fx, name) {
-  const dir = path.join(fx.tmp, name);
+  const dir = path.join(fx.mainDir, '.claude', 'worktrees', name);
   git(['worktree', 'add', '-q', '-b', `branch-${name}`, dir], fx.mainDir);
   return { dir, branch: `branch-${name}` };
 }
@@ -1257,7 +1260,7 @@ function assertRecordedPickOnly(fx, wt, label) {
 // integrated worktree and for a worktree with no commits ahead, null for dirty and unintegrated.
 {
   const fx = makeWorktreeFixture();
-  const empty = path.join(fx.tmp, 'agent-no-commits');
+  const empty = path.join(fx.mainDir, '.claude', 'worktrees', 'agent-no-commits');
   git(['worktree', 'add', '-q', '-b', 'worktree-agent-no-commits', empty], fx.mainDir);
   const byBranch = new Map(classifyWorktrees(fx.mainDir, { mainRef: 'main' }).map((e) => [e.branch, e]));
   assert.strictEqual(byBranch.get('worktree-agent-integrated').integratedVia, 'patch-equivalence', 'Test 23 FAIL: patch-equivalent pick');
@@ -1447,6 +1450,630 @@ function assertRecordedPickOnly(fx, wt, label) {
   assert.strictEqual(git(['rev-parse', `refs/heads/${branch}`], fx.mainDir).trim(), fullTip, 'Test 28 FAIL: git branch <name> <hash> brings the branch back at its tip');
 
   console.log('Test 28 passed: dry run and removal lines carry the tip hash, one line says how to restore, and the printed hash restores the branch.');
+  cleanup(fx.tmp);
+}
+
+// ===========================================================================
+// T-1097 — the hold commit. An empty commit (one parent, the parent's tree) is not
+// work; an empty `mavp-hold: T-NNN` commit for an unfinished task makes the
+// worktree never prunable.
+// ===========================================================================
+
+const HOLD_SUBJECT = 'mavp-hold: T-5';
+
+/** BACKLOG.md text with T-5 at `status`; the heading is built at runtime (reserved shape). */
+function backlogWith(status, id = 'T-5') {
+  return ['# Backlog', '', '## Active Wave', '', `${'#'.repeat(3)} ${id} — Sample`, `- **Status:** ${status}`, ''].join('\n');
+}
+
+function setBacklog(fx, text) {
+  const file = path.join(fx.mainDir, 'BACKLOG.md');
+  if (text === null) fs.rmSync(file, { force: true });
+  else fs.writeFileSync(file, text);
+}
+
+function emptyCommit(dir, message) {
+  git(['commit', '-q', '--allow-empty', '-m', message], dir);
+  return git(['rev-parse', 'HEAD'], dir).trim();
+}
+
+function fileCommit(dir, name, message) {
+  fs.writeFileSync(path.join(dir, name), 'work\n');
+  git(['add', name], dir);
+  git(['commit', '-q', '-m', message], dir);
+}
+
+/** classification, heldFor and prunable through the library, the report line and the dry run, all past the window. */
+function observeHold(fx, wt) {
+  ageWorktreeDirectory(wt.dir);
+  const entry = entryFor(fx, wt.branch, { mtimeThresholdMs: 0 });
+  const report = runWorktreeReportCli(fx.mainDir, ['--mtime-threshold', '0']);
+  const reportLines = report.stdout.split('\n');
+  const at = reportLines.findIndex((l) => l.includes(`[${wt.branch}]`));
+  const dry = runPruneCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.strictEqual(report.status, 0, `report exit (stderr: ${report.stderr})`);
+  assert.strictEqual(dry.status, 0, `dry run exit (stderr: ${dry.stderr})`);
+  return { entry, reportLine: reportLines[at + 1], dryLine: dry.stdout.split('\n').find((l) => l.includes(`[${wt.branch}]`)) };
+}
+
+// Test 29 (T-1097) — a branch holding only the hold commit: held while the task is unfinished, released
+// otherwise; the dry run, the real run, the counts and the suggestion agree.
+{
+  const fx = makePickFixture();
+  const wt = addPickWorktree(fx, 'held');
+  emptyCommit(wt.dir, HOLD_SUBJECT);
+
+  setBacklog(fx, backlogWith('in_progress'));
+  const held = observeHold(fx, wt);
+  console.log(`Test 29 in_progress: ${held.entry.classification} heldFor=${JSON.stringify(held.entry.heldFor)} prunable=${held.entry.prunable}\n  report: ${held.reportLine}\n  dry-run line: ${held.dryLine}`);
+  assert.strictEqual(held.entry.classification, 'clean-and-integrated', 'Test 29 FAIL: an empty commit is not work');
+  assert.strictEqual(held.entry.integratedVia, 'patch-equivalence', 'Test 29 FAIL: via as for a branch with nothing ahead');
+  assert.strictEqual(held.entry.patchStatus, 'integrated', 'Test 29 FAIL: patchStatus leaves empty commits out');
+  assert.deepStrictEqual(held.entry.heldFor, { taskId: 'T-5', status: 'in_progress', reason: null }, 'Test 29 FAIL: heldFor names the task and status');
+  assert.strictEqual(held.entry.prunable, false, 'Test 29 FAIL: an in_progress task holds its worktree even with a zero mtime threshold');
+  assert.ok(/prunable=false held-for=T-5(\x1b|$)/.test(held.reportLine), `Test 29 FAIL: the report line token, got ${held.reportLine}`);
+  assert.strictEqual(held.dryLine, undefined, 'Test 29 FAIL: the dry run has no line for a held worktree');
+  assert.ok(/1 clean-and-integrated \(0 prunable\)/.test(formatWorktreeHygieneAdvisory([held.entry])), 'Test 29 FAIL: counts');
+  assert.strictEqual(formatWorktreePruneSuggestion([held.entry]), null, 'Test 29 FAIL: no suggestion when only held');
+
+  // The real run agrees, with a second, released worktree beside it.
+  const other = addPickWorktree(fx, 'released');
+  emptyCommit(other.dir, 'some other empty commit');
+  ageWorktreeDirectory(other.dir);
+  const report = runWorktreeReportCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.ok(/preview 1 removable worktree\(s\) \(1 more clean-and-integrated held for an unfinished task\)/.test(report.stdout), `Test 29 FAIL: the suggestion names one removable (stdout: ${report.stdout})`);
+  assert.ok(!/mtime safety window/.test(report.stdout), 'Test 29 FAIL: the held one is not attributed to the mtime window');
+  console.log(`Test 29 suggestion: ${report.stdout.split('\n').find((l) => l.includes('Suggested:'))}`);
+  const real = runPruneCli(fx.mainDir, ['--yes', '--mtime-threshold', '0']);
+  assert.strictEqual(real.status, 0, `Test 29 FAIL: real prune exit (stdout: ${real.stdout}\nstderr: ${real.stderr})`);
+  assert.ok(fs.existsSync(wt.dir), 'Test 29 FAIL: a real prune leaves the held worktree');
+  assert.ok(!fs.existsSync(other.dir), 'Test 29 FAIL: a real prune removes the released one');
+
+  for (const [label, text] of [
+    ['merged', backlogWith('merged')],
+    ['deferred', backlogWith('deferred')],
+    ['deprecated', backlogWith('deprecated')],
+    ['absent from BACKLOG.md', backlogWith('in_progress', 'T-50')],
+    ['no BACKLOG.md', null],
+  ]) {
+    setBacklog(fx, text);
+    const seen = observeHold(fx, wt);
+    console.log(`Test 29 ${label}: heldFor=${JSON.stringify(seen.entry.heldFor)} prunable=${seen.entry.prunable} listed=${Boolean(seen.dryLine)}`);
+    assert.strictEqual(seen.entry.classification, 'clean-and-integrated', `Test 29 FAIL (${label}): classification`);
+    assert.strictEqual(seen.entry.heldFor, null, `Test 29 FAIL (${label}): heldFor null`);
+    assert.strictEqual(seen.entry.prunable, true, `Test 29 FAIL (${label}): prunable`);
+    assert.ok(seen.dryLine, `Test 29 FAIL (${label}): the dry run lists it`);
+    assert.ok(!seen.reportLine.includes('held-for'), `Test 29 FAIL (${label}): no token`);
+  }
+  console.log('Test 29 passed: the hold keeps an unfinished task\'s worktree and releases it otherwise.');
+  cleanup(fx.tmp);
+}
+
+// Test 30 (T-1097) — the hold commit plus a landed file commit: still held until the task is merged, on both
+// bases (a drifted pick reads recorded-pick, a clean pick reads patch-equivalence).
+{
+  for (const drifted of [true, false]) {
+    const label = drifted ? 'drifted pick' : 'clean pick';
+    const fx = makePickFixture();
+    const wt = addPickWorktree(fx, 'landed');
+    emptyCommit(wt.dir, HOLD_SUBJECT);
+    if (drifted) {
+      editSharedLine(wt.dir, 5, 'worktree five');
+      commitShared(wt.dir, 'work after the hold');
+      editSharedLine(fx.mainDir, 3, 'main three');
+      commitShared(fx.mainDir, 'main edits a line two lines away');
+    } else {
+      fileCommit(wt.dir, 'new.txt', 'work after the hold');
+    }
+    const pick = runIntegrateCli(fx.mainDir, ['--branch', wt.branch]);
+    assert.strictEqual(pick.status, 0, `Test 30 FAIL (${label}): --integrate (stdout: ${pick.stdout}\nstderr: ${pick.stderr})`);
+
+    setBacklog(fx, backlogWith('dev_done'));
+    const held = observeHold(fx, wt);
+    console.log(`Test 30 ${label} dev_done: ${held.entry.classification} via=${held.entry.integratedVia} prunable=${held.entry.prunable}\n  report: ${held.reportLine}`);
+    assert.strictEqual(held.entry.classification, 'clean-and-integrated', `Test 30 FAIL (${label}): classification`);
+    assert.strictEqual(held.entry.integratedVia, drifted ? 'recorded-pick' : 'patch-equivalence', `Test 30 FAIL (${label}): via`);
+    assert.strictEqual(held.entry.prunable, false, `Test 30 FAIL (${label}): held at dev_done`);
+    assert.strictEqual(held.dryLine, undefined, `Test 30 FAIL (${label}): not listed`);
+
+    setBacklog(fx, backlogWith('merged'));
+    const released = observeHold(fx, wt);
+    assert.strictEqual(released.entry.prunable, true, `Test 30 FAIL (${label}): prunable once merged`);
+    assert.ok(released.dryLine, `Test 30 FAIL (${label}): listed once merged`);
+    cleanup(fx.tmp);
+  }
+  console.log('Test 30 passed: landed work behind a hold commit stays held until the task is merged.');
+}
+
+// Test 31 (T-1097) — a subject alone never makes a worktree integrated, work is still work behind a hold
+// commit, and the subject is matched whole.
+{
+  const fx = makePickFixture();
+  setBacklog(fx, backlogWith('in_progress'));
+  const unlanded = addPickWorktree(fx, 'unlanded');
+  emptyCommit(unlanded.dir, HOLD_SUBJECT);
+  fileCommit(unlanded.dir, 'unlanded.txt', 'work not landed');
+  const forged = addPickWorktree(fx, 'forged');
+  fileCommit(forged.dir, 'forged.txt', HOLD_SUBJECT);
+  const other = addPickWorktree(fx, 'other');
+  emptyCommit(other.dir, 'trigger a build');
+  const partial = addPickWorktree(fx, 'partial');
+  emptyCommit(partial.dir, `${HOLD_SUBJECT} and T-6`);
+
+  const b = observeHold(fx, forged);
+  console.log(`Test 31 hold subject on a file change: ${b.entry.classification} heldFor=${JSON.stringify(b.entry.heldFor)} prunable=${b.entry.prunable}`);
+  assert.strictEqual(b.entry.classification, 'unintegrated', 'Test 31 FAIL: a hold-subject commit that changes a file is work');
+  assert.strictEqual(b.entry.heldFor, null, 'Test 31 FAIL: it is not a hold commit');
+  assert.strictEqual(b.entry.prunable, false, 'Test 31 FAIL: unlanded work is not prunable');
+  const a = observeHold(fx, unlanded);
+  assert.strictEqual(a.entry.classification, 'unintegrated', 'Test 31 FAIL: hold commit plus unlanded work is unintegrated');
+  assert.strictEqual(a.entry.prunable, false, 'Test 31 FAIL: unlanded work is not prunable');
+  for (const [label, wt] of [['other subject', other], ['subject with extra text', partial]]) {
+    const c = observeHold(fx, wt);
+    console.log(`Test 31 ${label}: ${c.entry.classification} heldFor=${JSON.stringify(c.entry.heldFor)} prunable=${c.entry.prunable}`);
+    assert.strictEqual(c.entry.classification, 'clean-and-integrated', `Test 31 FAIL (${label}): classification`);
+    assert.strictEqual(c.entry.heldFor, null, `Test 31 FAIL (${label}): heldFor null`);
+    assert.strictEqual(c.entry.prunable, true, `Test 31 FAIL (${label}): prunable`);
+  }
+  const json = JSON.parse(runWorktreeReportCli(fx.mainDir, ['--json']).stdout);
+  assert.ok(json.entries.every((e) => Object.prototype.hasOwnProperty.call(e, 'heldFor')), 'Test 31 FAIL: --json carries heldFor');
+  console.log('Test 31 passed: a subject alone never makes a worktree integrated or held.');
+  cleanup(fx.tmp);
+}
+
+/** A directory holding a `git` wrapper that runs `body` (POSIX sh) before the real git; returns the env to use it. */
+function gitShim(fx, name, body) {
+  const dir = path.join(fx.tmp, `shim-${name}`);
+  fs.mkdirSync(dir);
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\n${body}\nexec "${real}" "$@"\n`);
+  fs.chmodSync(path.join(dir, 'git'), 0o755);
+  return { ...process.env, MAVERICKS_PROJECT_ROOT: fx.mainDir, PATH: `${dir}${path.delimiter}${process.env.PATH}` };
+}
+
+function runCliWith(env, script, argv) {
+  return spawnSync(process.execPath, [script, ...argv], { cwd: env.MAVERICKS_PROJECT_ROOT, env, encoding: 'utf8' });
+}
+
+/** Commit a file on main so a merge of main into a branch is a real merge. */
+function moveMain(fx) {
+  fileCommit(fx.mainDir, 'main-moves.txt', 'main moves');
+}
+
+/** A merge of main into the worktree branch that carries a change of its own. */
+function mergeWithOwnChange(dir) {
+  git(['merge', '-q', '--no-ff', '--no-commit', 'main'], dir);
+  fileCommit(dir, 'own.txt', 'merge with its own change');
+  assert.strictEqual(git(['rev-list', '--min-parents=2', '--count', 'HEAD', '^main'], dir).trim(), '1', 'fixture error: a merge commit');
+}
+
+// Test 32 (T-1097 fix round) — git cherry never lists a merge: a merge carrying its own change keeps the
+// worktree, also once the task is merged (since T-1108 the merge itself withholds, whatever the empty commits).
+{
+  const shapes = {
+    'hold commit then merge': (fx, wt) => {
+      emptyCommit(wt.dir, HOLD_SUBJECT);
+      moveMain(fx);
+      mergeWithOwnChange(wt.dir);
+    },
+    'merge then ordinary empty commit': (fx, wt) => {
+      moveMain(fx);
+      mergeWithOwnChange(wt.dir);
+      emptyCommit(wt.dir, 'trigger a build');
+    },
+    'hold commit, recorded pick, merge': (fx, wt) => {
+      emptyCommit(wt.dir, HOLD_SUBJECT);
+      editSharedLine(wt.dir, 5, 'worktree five');
+      commitShared(wt.dir, 'work after the hold');
+      editSharedLine(fx.mainDir, 3, 'main three');
+      commitShared(fx.mainDir, 'main edits a line two lines away');
+      const pick = runIntegrateCli(fx.mainDir, ['--branch', wt.branch]);
+      assert.strictEqual(pick.status, 0, `fixture error: --integrate (stderr: ${pick.stderr})`);
+      assert.strictEqual(entryFor(fx, wt.branch).integratedVia, 'recorded-pick', 'fixture error: a recorded pick before the merge');
+      mergeWithOwnChange(wt.dir);
+    },
+  };
+  for (const [label, build] of Object.entries(shapes)) {
+    const fx = makePickFixture();
+    const wt = addPickWorktree(fx, 'merged-in');
+    build(fx, wt);
+    setBacklog(fx, backlogWith('merged'));
+    const tip = git(['rev-parse', `refs/heads/${wt.branch}`], fx.mainDir).trim();
+    const seen = observeHold(fx, wt);
+    console.log(`Test 32 ${label}: ${seen.entry.classification} prunable=${seen.entry.prunable} heldFor=${JSON.stringify(seen.entry.heldFor)}`);
+    assert.strictEqual(seen.entry.classification, 'unintegrated', `Test 32 FAIL (${label}): classification`);
+    assert.strictEqual(seen.entry.prunable, false, `Test 32 FAIL (${label}): prunable`);
+    assert.strictEqual(seen.dryLine, undefined, `Test 32 FAIL (${label}): not listed`);
+    const real = runPruneCli(fx.mainDir, ['--yes', '--mtime-threshold', '0']);
+    assert.strictEqual(real.status, 0, `Test 32 FAIL (${label}): real prune exit`);
+    assert.ok(fs.existsSync(path.join(wt.dir, 'own.txt')), `Test 32 FAIL (${label}): a real prune keeps the worktree`);
+    assert.strictEqual(git(['rev-parse', `refs/heads/${wt.branch}`], fx.mainDir).trim(), tip, `Test 32 FAIL (${label}): and the branch`);
+    cleanup(fx.tmp);
+  }
+
+  // A worktree with real unlanded work asks git no merge question; one with a discounted empty commit asks once.
+  const fx = makePickFixture();
+  const busy = addPickWorktree(fx, 'busy');
+  fileCommit(busy.dir, 'busy.txt', 'unlanded work');
+  const calls = path.join(fx.tmp, 'calls.log');
+  const env = gitShim(fx, 'count', `printf '%s\\n' "$*" >> "${calls}"`);
+  const mergeQuestions = () => fs.readFileSync(calls, 'utf8').split('\n').filter((l) => l.includes('--min-parents=2')).length;
+  assert.strictEqual(runCliWith(env, WORKTREE_REPORT_SCRIPT, []).status, 0, 'Test 32 FAIL: report');
+  assert.strictEqual(mergeQuestions(), 0, 'Test 32 FAIL: an ordinary worktree pays nothing');
+  const twoEmpties = addPickWorktree(fx, 'two-empties');
+  emptyCommit(twoEmpties.dir, 'first');
+  emptyCommit(twoEmpties.dir, 'second');
+  fs.writeFileSync(calls, '');
+  assert.strictEqual(runCliWith(env, WORKTREE_REPORT_SCRIPT, []).status, 0, 'Test 32 FAIL: report');
+  assert.strictEqual(mergeQuestions(), 1, 'Test 32 FAIL: asked once for the worktree with empty commits');
+  console.log('Test 32 passed: a merge ahead of main keeps the worktree.');
+  cleanup(fx.tmp);
+}
+
+// Test 33 (T-1097 fix round) — signature text does not lose the hold, and a hold that cannot be read withholds.
+{
+  const fx = makePickFixture();
+  const wt = addPickWorktree(fx, 'signed');
+  emptyCommit(wt.dir, HOLD_SUBJECT);
+  setBacklog(fx, backlogWith('in_progress'));
+  ageWorktreeDirectory(wt.dir);
+  const jsonEntry = (env) => JSON.parse(runCliWith(env, WORKTREE_REPORT_SCRIPT, ['--json']).stdout).entries[0];
+
+  // What log.showSignature=true does to a signed commit: text in front of the record unless the flag refuses it.
+  const signed = gitShim(fx, 'signed', 'if [ "$1" = log ]; then case " $* " in *" --no-show-signature "*) ;; *) echo "gpg: Signature made";; esac; fi');
+  assert.deepStrictEqual(jsonEntry(signed).heldFor, { taskId: 'T-5', status: 'in_progress', reason: null }, 'Test 33 FAIL: the hold is read behind signature text');
+
+  const unreadable = { taskId: null, status: 'hold could not be read', reason: 'git' };
+  const lookup = 'case "$*" in "log -z --no-show-signature "*)';
+  for (const [label, body] of [
+    ['failed lookup', `${lookup} exit 128;; esac`],
+    ['record does not parse', `${lookup} printf 'gpg: Signature made\\nnot a record\\0'; exit 0;; esac`],
+  ]) {
+    const env = gitShim(fx, label.replace(/ /g, '-'), body);
+    const entry = jsonEntry(env);
+    const report = runCliWith(env, WORKTREE_REPORT_SCRIPT, []).stdout;
+    const real = runCliWith(env, PRUNE_SCRIPT, ['--yes', '--mtime-threshold', '0']);
+    console.log(`Test 33 ${label}: heldFor=${JSON.stringify(entry.heldFor)} prunable=${entry.prunable}`);
+    assert.deepStrictEqual(entry.heldFor, unreadable, `Test 33 FAIL (${label}): heldFor`);
+    assert.strictEqual(entry.prunable, false, `Test 33 FAIL (${label}): prunable`);
+    assert.ok(/prunable=false held-for=unreadable/.test(report), `Test 33 FAIL (${label}): report token (${report})`);
+    assert.ok(/1 worktree\(s\) held because the hold could not be read\./.test(real.stdout), `Test 33 FAIL (${label}): prune says so (${real.stdout})`);
+    assert.ok(fs.existsSync(wt.dir), `Test 33 FAIL (${label}): the worktree stays`);
+  }
+
+  fs.rmSync(path.join(fx.mainDir, 'BACKLOG.md'));
+  fs.mkdirSync(path.join(fx.mainDir, 'BACKLOG.md'));
+  const noRead = entryFor(fx, wt.branch, { mtimeThresholdMs: 0 });
+  assert.deepStrictEqual(noRead.heldFor, { ...unreadable, reason: 'backlog' }, 'Test 33 FAIL: a BACKLOG.md that exists and cannot be read withholds');
+  assert.strictEqual(noRead.prunable, false, 'Test 33 FAIL: and is not prunable');
+
+  const suggestion = formatWorktreePruneSuggestion([noRead, { classification: 'clean-and-integrated', prunable: true, heldFor: null }]);
+  console.log(`Test 33 suggestion: ${suggestion}`);
+  assert.ok(/preview 1 removable worktree\(s\) \(1 more clean-and-integrated held because the hold could not be read, failed on git: 0, on BACKLOG\.md: 1\)/.test(suggestion), 'Test 33 FAIL: suggestion');
+  console.log('Test 33 passed: signature text does not lose the hold, and an unread hold withholds.');
+  cleanup(fx.tmp);
+}
+
+// Test 34 (T-1097 fix round) — an ambiguous task withholds: a duplicated heading, or a block with no Status.
+{
+  const fx = makePickFixture();
+  const wt = addPickWorktree(fx, 'ambiguous');
+  emptyCommit(wt.dir, HOLD_SUBJECT);
+  const heading = `${'#'.repeat(3)} T-5 — Sample`;
+  for (const [label, text, status, reason] of [
+    ['duplicate heading', `${backlogWith('merged')}\n${backlogWith('merged')}`, 'duplicate heading', 'duplicate-heading'],
+    ['no Status line', ['# Backlog', '', '## Active Wave', '', heading, '- **Owner role:** developer', ''].join('\n'), 'no status', 'no-status'],
+  ]) {
+    setBacklog(fx, text);
+    const seen = observeHold(fx, wt);
+    console.log(`Test 34 ${label}: heldFor=${JSON.stringify(seen.entry.heldFor)} prunable=${seen.entry.prunable}`);
+    assert.deepStrictEqual(seen.entry.heldFor, { taskId: 'T-5', status, reason }, `Test 34 FAIL (${label}): heldFor`);
+    assert.strictEqual(seen.entry.prunable, false, `Test 34 FAIL (${label}): prunable`);
+    assert.strictEqual(seen.dryLine, undefined, `Test 34 FAIL (${label}): not listed`);
+    assert.ok(seen.reportLine.includes('held-for=T-5'), `Test 34 FAIL (${label}): token`);
+  }
+  console.log('Test 34 passed: an ambiguous task keeps the worktree.');
+  cleanup(fx.tmp);
+}
+
+// Test 35 (T-1097 fix round) — a held worktree stays in the close/handoff list whatever its age, and a dry run
+// that lists nothing counts the held ones.
+{
+  const fx = makePickFixture();
+  const wt = addPickWorktree(fx, 'waiting');
+  emptyCommit(wt.dir, HOLD_SUBJECT);
+  const later = Date.now() + 3 * 60 * 60 * 1000;
+  setBacklog(fx, backlogWith('in_progress'));
+  ageWorktreeDirectory(wt.dir);
+
+  const listed = listRecentWorktreeWork(fx.mainDir, { now: later });
+  const fmt = formatRecentWorktreeWork(listed, fx.mainDir);
+  console.log(`Test 35 list: ${fmt && fmt.headline}\n  ${fmt && fmt.entryLines.join('\n  ')}`);
+  assert.strictEqual(listed.length, 1, 'Test 35 FAIL: the old held worktree is listed');
+  assert.ok(fmt.entryLines[0].startsWith(`${wt.branch} — held for T-5 (in_progress) — last change `), 'Test 35 FAIL: labelled as held');
+  assert.ok(fmt.headline.includes('or held for a task (1):'), 'Test 35 FAIL: headline');
+  assert.ok(fmt.noteLines[0].startsWith('This lists recent work and held worktrees; it cannot tell'), 'Test 35 FAIL: note');
+  const block = buildRecentWorktreeWorkBlock(fx.mainDir, { now: later });
+  assert.deepStrictEqual([block.count, block.held], [1, 1], 'Test 35 FAIL: --close-session block');
+
+  fs.writeFileSync(path.join(wt.dir, 'draft.txt'), 'uncommitted\n');
+  const dirty = formatRecentWorktreeWork(listRecentWorktreeWork(fx.mainDir, { now: later }), fx.mainDir);
+  assert.ok(dirty.entryLines[0].includes('— uncommitted changes, held for T-5 (in_progress) —'), `Test 35 FAIL: dirty label (${dirty.entryLines[0]})`);
+  fs.rmSync(path.join(wt.dir, 'draft.txt'));
+
+  const dry = runPruneCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.ok(/No prunable worktrees/.test(dry.stdout), 'Test 35 FAIL: nothing listed');
+  assert.ok(/1 worktree\(s\) held for an unfinished task/.test(dry.stdout), `Test 35 FAIL: the dry run counts the held one (${dry.stdout})`);
+
+  setBacklog(fx, backlogWith('merged'));
+  assert.deepStrictEqual(listRecentWorktreeWork(fx.mainDir, { now: later }), [], 'Test 35 FAIL: released and old is not listed');
+  console.log('Test 35 passed: a held worktree is named by the close/handoff list and counted by the dry run.');
+  cleanup(fx.tmp);
+}
+
+// ===========================================================================
+// T-1108 — a merge commit ahead of main keeps a worktree out of the prune list.
+// ===========================================================================
+
+const headOf = (dir) => git(['rev-parse', 'HEAD'], dir).trim();
+const plain = (text) => text.replace(/\x1b\[[0-9;]*m/g, '');
+
+/** Run every named check and fail once, naming all that failed. */
+function checkEach(testName, checks) {
+  const failed = [];
+  for (const [label, check] of Object.entries(checks)) {
+    try {
+      check();
+    } catch (err) {
+      failed.push(label);
+      console.log(`${testName} ${label}: FAILED — ${err.message.split('\n')[0]}`);
+    }
+  }
+  assert.deepStrictEqual(failed, [], `${testName} FAIL: ${failed.join(', ')}`);
+}
+
+/** Entry, report line and dry-run line of one worktree (on a branch or detached), at a zero mtime threshold. */
+function observeMerge(fx, wt) {
+  const dir = fs.realpathSync(wt.dir);
+  const entry = classifyWorktrees(fx.mainDir, { mainRef: 'main', mtimeThresholdMs: 0 })
+    .find((e) => fs.realpathSync(e.path) === dir);
+  const key = `[${entry.branch || entry.head}]`;
+  const report = runWorktreeReportCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.strictEqual(report.status, 0, `report exit (stderr: ${report.stderr})`);
+  const lines = plain(report.stdout).split('\n');
+  const dry = runPruneCli(fx.mainDir, ['--mtime-threshold', '0']);
+  assert.strictEqual(dry.status, 0, `dry run exit (stderr: ${dry.stderr})`);
+  return {
+    entry,
+    reportLine: lines[lines.findIndex((l) => l.includes(key)) + 1],
+    dryLine: plain(dry.stdout).split('\n').find((l) => l.includes(key)),
+  };
+}
+
+/** The four values of a withheld merge, the report token, no dry-run line, and a real prune that leaves it. */
+function assertMergeWithholds(label, fx, wt, mergeHash) {
+  const seen = observeMerge(fx, wt);
+  const { classification, integratedVia, prunable, mergeAhead } = seen.entry;
+  console.log(`Test 37 ${label}: ${classification} via=${integratedVia} prunable=${prunable} mergeAhead=${JSON.stringify(mergeAhead)}\n  merge: ${mergeHash}\n  report: ${seen.reportLine.trim()}\n  dry-run line: ${seen.dryLine}`);
+  assert.deepStrictEqual(
+    { classification, integratedVia, prunable, mergeAhead },
+    { classification: 'unintegrated', integratedVia: null, prunable: false, mergeAhead: { commit: mergeHash } },
+    `${label}: the four values`
+  );
+  const token = / merge-ahead=([0-9a-f]{8,64})$/.exec(seen.reportLine);
+  assert.ok(token && mergeHash.startsWith(token[1]), `${label}: the report line ends with the token (${seen.reportLine})`);
+  assert.strictEqual(seen.dryLine, undefined, `${label}: the dry run has no line`);
+  const real = runPruneCli(fx.mainDir, ['--yes', '--mtime-threshold', '0']);
+  assert.strictEqual(real.status, 0, `${label}: real prune exit (${real.stderr})`);
+  assert.ok(fs.existsSync(wt.dir), `${label}: the directory survives --yes`);
+}
+
+/** Build one input in its own fixture, check it, clean up. */
+function mergeInput(label, build) {
+  return () => {
+    const fx = makePickFixture();
+    try {
+      const wt = addPickWorktree(fx, 'merge-input');
+      const { mergeHash, after } = build(fx, wt);
+      assertMergeWithholds(label, fx, wt, mergeHash);
+      if (after) after(fx, wt);
+    } finally {
+      cleanup(fx.tmp);
+    }
+  };
+}
+
+/** The own-change input: main gains a commit, the branch merges it and adds own.txt in the merge commit. */
+function buildOwnChange(fx, wt) {
+  moveMain(fx);
+  mergeWithOwnChange(wt.dir);
+  return headOf(wt.dir);
+}
+
+function buildAutomaticMerge(fx, wt) {
+  moveMain(fx);
+  git(['merge', '-q', '--no-ff', '--no-edit', 'main'], wt.dir);
+  return headOf(wt.dir);
+}
+
+// Test 36 (T-1108) — findMergeAhead() takes only empty output as "no merge": a failed call or any other output is
+// unreadable, never null.
+{
+  const hash40 = 'a1'.repeat(20);
+  const hash64 = 'b2'.repeat(32);
+  const prints = (out) => findMergeAhead(() => out, 'main', 'refs/heads/sample');
+  const asked = [];
+  assert.strictEqual(findMergeAhead((args) => { asked.push(args); return ''; }, 'main', 'refs/heads/sample'), null, 'Test 36 FAIL: empty output');
+  assert.deepStrictEqual(asked, [['rev-list', '--min-parents=2', '--max-count=1', 'main..refs/heads/sample', '--']], 'Test 36 FAIL: one argv call');
+  assert.strictEqual(prints(`${hash40}\n`), hash40, 'Test 36 FAIL: a 40-digit hash');
+  assert.strictEqual(prints(`${hash64}\n`), hash64, 'Test 36 FAIL: a 64-digit hash');
+  checkEach('Test 36', {
+    'runner that throws': () => {
+      const result = findMergeAhead(() => { throw new Error('boom'); }, 'main', 'refs/heads/sample');
+      assert.strictEqual(result, 'unreadable', `got ${result}`);
+    },
+    'runner that prints a line that is not a hash': () => {
+      const result = prints('gpg: Signature made\n');
+      assert.strictEqual(result, 'unreadable', `got ${result}`);
+    },
+    'two hashes': () => assert.strictEqual(prints(`${hash40}\n${hash40}\n`), 'unreadable'),
+    'text before a hash': () => assert.strictEqual(prints(`note ${hash40}\n`), 'unreadable'),
+    'short hash': () => assert.strictEqual(prints('a1b2c3d\n'), 'unreadable'),
+    'upper-case hash': () => assert.strictEqual(prints(`${hash40.toUpperCase()}\n`), 'unreadable'),
+    'blank line': () => assert.strictEqual(prints('\n'), 'unreadable'),
+  });
+  console.log('Test 36 passed: only empty output means no merge; a failed or unparsable answer is unreadable.');
+}
+
+// Test 37 (T-1108) — every shape of an unheld merge ahead of main withholds, an automatic merge included.
+{
+  checkEach('Test 37', {
+    'own-change': mergeInput('own-change', (fx, wt) => ({
+      mergeHash: buildOwnChange(fx, wt),
+      after: () => {
+        assert.strictEqual(git(['rev-parse', `refs/heads/${wt.branch}`], fx.mainDir).trim(), headOf(wt.dir), 'own-change: the branch survives --yes');
+        const log = git(['log', '--all', '--oneline', '--', 'own.txt'], fx.mainDir).trim();
+        console.log(`Test 37 own-change git log --all --oneline -- own.txt: ${log}`);
+        assert.ok(log.includes('merge with its own change'), 'own-change: git log --all still lists the merge');
+      },
+    })),
+    automatic: mergeInput('automatic', (fx, wt) => ({ mergeHash: buildAutomaticMerge(fx, wt) })),
+    landed: mergeInput('landed', (fx, wt) => {
+      const mergeHash = buildAutomaticMerge(fx, wt);
+      fileCommit(wt.dir, 'landed.txt', 'work after the merge');
+      const pick = runIntegrateCli(fx.mainDir, ['--branch', wt.branch]);
+      assert.strictEqual(pick.status, 0, `fixture error: --integrate (${pick.stdout}\n${pick.stderr})`);
+      const out = plain(pick.stdout);
+      console.log(`Test 37 landed --integrate:\n  ${out.split('\n').filter((l) => /^(not picked|integrated):/.test(l)).join('\n  ')}`);
+      assert.ok(out.includes(`not picked: ${mergeHash.slice(0, 7)}`), 'fixture error: the not picked line for the merge');
+      assert.ok(/^integrated: [0-9a-f]+/m.test(out), 'fixture error: an integrated line for the commit');
+      return { mergeHash };
+    }),
+    octopus: mergeInput('octopus', (fx, wt) => {
+      for (const side of ['side-one', 'side-two']) {
+        git(['checkout', '-q', '-b', side, 'main'], fx.mainDir);
+        fileCommit(fx.mainDir, `${side}.txt`, `${side} work`);
+        git(['checkout', '-q', 'main'], fx.mainDir);
+      }
+      moveMain(fx);
+      git(['cherry-pick', 'side-one', 'side-two'], fx.mainDir);
+      git(['merge', '-q', '--no-ff', '--no-edit', 'side-one', 'side-two'], wt.dir);
+      const parents = git(['rev-list', '--parents', '-n1', 'HEAD'], wt.dir).trim().split(' ').length - 1;
+      console.log(`Test 37 octopus parents: ${parents}`);
+      assert.strictEqual(parents, 3, 'fixture error: an octopus merge');
+      assert.strictEqual(getPatchEquivalenceStatus(fx.mainDir, 'main', `refs/heads/${wt.branch}`), 'integrated', 'fixture error: main holds both side patches');
+      return { mergeHash: headOf(wt.dir) };
+    }),
+    detached: mergeInput('detached', (fx, wt) => {
+      const mergeHash = buildOwnChange(fx, wt);
+      git(['checkout', '-q', '--detach'], wt.dir);
+      git(['branch', '-q', '-D', wt.branch], fx.mainDir);
+      const entry = classifyWorktrees(fx.mainDir).find((e) => e.head === mergeHash);
+      assert.ok(entry && entry.branch === null, 'fixture error: a detached worktree at the merge');
+      return { mergeHash };
+    }),
+    hold: mergeInput('hold', (fx, wt) => {
+      emptyCommit(wt.dir, HOLD_SUBJECT);
+      const mergeHash = buildOwnChange(fx, wt);
+      setBacklog(fx, backlogWith('merged'));
+      return { mergeHash };
+    }),
+  });
+  console.log('Test 37 passed: a merge ahead of main withholds on every shape.');
+}
+
+// Test 38 (T-1108) — no merge ahead: the values of before, with mergeAhead null.
+{
+  const fx = makePickFixture();
+  const merged = addPickWorktree(fx, 'real-merge');
+  buildOwnChange(fx, merged);
+  git(['merge', '-q', '--no-ff', '--no-edit', merged.branch], fx.mainDir);
+  const bare = addPickWorktree(fx, 'nothing-ahead');
+  const picked = addPickWorktree(fx, 'recorded');
+  editSharedLine(picked.dir, 5, 'worktree five');
+  commitShared(picked.dir, 'work to pick');
+  editSharedLine(fx.mainDir, 3, 'main three');
+  commitShared(fx.mainDir, 'main edits a line two lines away');
+  const pick = runIntegrateCli(fx.mainDir, ['--branch', picked.branch]);
+  assert.strictEqual(pick.status, 0, `fixture error: --integrate (${pick.stderr})`);
+  const unlanded = addPickWorktree(fx, 'unlanded');
+  fileCommit(unlanded.dir, 'unlanded.txt', 'work not landed');
+  const dirty = addPickWorktree(fx, 'dirty');
+  fs.writeFileSync(path.join(dirty.dir, 'draft.txt'), 'uncommitted\n');
+
+  checkEach('Test 38', Object.fromEntries([
+    ['real-merge', merged, 'clean-and-integrated', 'patch-equivalence', true],
+    ['no commit ahead', bare, 'clean-and-integrated', 'patch-equivalence', true],
+    ['recorded pick', picked, 'clean-and-integrated', 'recorded-pick', true],
+    ['unlanded file commit', unlanded, 'unintegrated', null, false],
+    ['dirty', dirty, 'dirty', null, false],
+  ].map(([label, wt, classification, integratedVia, prunable]) => [label, () => {
+    const entry = entryFor(fx, wt.branch, { mtimeThresholdMs: 0 });
+    const seen = { classification: entry.classification, integratedVia: entry.integratedVia, prunable: entry.prunable, mergeAhead: entry.mergeAhead };
+    console.log(`Test 38 ${label}: ${JSON.stringify(seen)}`);
+    assert.deepStrictEqual(seen, { classification, integratedVia, prunable, mergeAhead: null });
+  }])));
+  console.log('Test 38 passed: without a merge ahead the values are those of before.');
+  cleanup(fx.tmp);
+}
+
+// Test 39 (T-1108) — the merge question is asked only for a worktree that would otherwise read
+// clean-and-integrated, once; an unreadable answer withholds; the surfaces name the merge.
+{
+  const fx = makePickFixture();
+  const bare = addPickWorktree(fx, 'nothing-ahead');
+  const unlanded = addPickWorktree(fx, 'unlanded');
+  fileCommit(unlanded.dir, 'unlanded.txt', 'work not landed');
+  const dirty = addPickWorktree(fx, 'dirty');
+  fs.writeFileSync(path.join(dirty.dir, 'draft.txt'), 'uncommitted\n');
+  const calls = path.join(fx.tmp, 'calls.log');
+  const counting = gitShim(fx, 'count', `printf '%s\\n' "$*" >> "${calls}"`);
+  assert.strictEqual(runCliWith(counting, WORKTREE_REPORT_SCRIPT, []).status, 0, 'Test 39 FAIL: report');
+  const asked = fs.readFileSync(calls, 'utf8').split('\n').filter((l) => l.includes('--min-parents=2'));
+  console.log(`Test 39 merge questions: ${JSON.stringify(asked)}`);
+  assert.deepStrictEqual(asked, [`rev-list --min-parents=2 --max-count=1 refs/heads/main..refs/heads/${bare.branch} --`], 'Test 39 FAIL: only the worktree with nothing ahead is asked, once');
+
+  const question = 'case "$*" in "rev-list --min-parents=2 "*)';
+  for (const [label, body] of [
+    ['failed', `${question} exit 128;; esac`],
+    ['not-a-hash', `${question} echo 'gpg: Signature made'; exit 0;; esac`],
+  ]) {
+    const env = gitShim(fx, label, body);
+    const json = JSON.parse(runCliWith(env, WORKTREE_REPORT_SCRIPT, ['--json', '--mtime-threshold', '0']).stdout);
+    const entry = json.entries.find((e) => e.branch === bare.branch);
+    const lines = plain(runCliWith(env, WORKTREE_REPORT_SCRIPT, ['--mtime-threshold', '0']).stdout).split('\n');
+    const line = lines[lines.findIndex((l) => l.includes(`[${bare.branch}]`)) + 1];
+    console.log(`Test 39 ${label} answer: ${entry.classification} mergeAhead=${JSON.stringify(entry.mergeAhead)}\n  report: ${line.trim()}`);
+    assert.strictEqual(entry.classification, 'unintegrated', `Test 39 FAIL (${label}): classification`);
+    assert.strictEqual(entry.integratedVia, null, `Test 39 FAIL (${label}): via`);
+    assert.strictEqual(entry.prunable, false, `Test 39 FAIL (${label}): prunable`);
+    assert.deepStrictEqual(entry.mergeAhead, { commit: null }, `Test 39 FAIL (${label}): mergeAhead`);
+    assert.ok(line.endsWith(' merge-ahead=unreadable'), `Test 39 FAIL (${label}): token (${line})`);
+    assert.strictEqual(json.entries.find((e) => e.branch === dirty.branch).classification, 'dirty', `Test 39 FAIL (${label}): dirty keeps precedence`);
+    const real = runCliWith(env, PRUNE_SCRIPT, ['--yes', '--mtime-threshold', '0']);
+    assert.strictEqual(real.status, 0, `Test 39 FAIL (${label}): prune exit`);
+    assert.ok(fs.existsSync(bare.dir), `Test 39 FAIL (${label}): the worktree stays`);
+  }
+
+  // held-for and merge-ahead together, and the suggestion beside one prunable worktree.
+  const both = addPickWorktree(fx, 'both');
+  emptyCommit(both.dir, HOLD_SUBJECT);
+  const mergeHash = buildOwnChange(fx, both);
+  setBacklog(fx, backlogWith('in_progress'));
+  const seen = observeMerge(fx, both);
+  console.log(`Test 39 held and merged: ${seen.reportLine.trim()}`);
+  assert.ok(seen.reportLine.endsWith(` prunable=false held-for=T-5 merge-ahead=${mergeHash.slice(0, 12)}`), `Test 39 FAIL: token order (${seen.reportLine})`);
+  setBacklog(fx, backlogWith('merged'));
+  const pair = classifyWorktrees(fx.mainDir, { mtimeThresholdMs: 0 }).filter((e) => [bare.branch, both.branch].includes(e.branch));
+  assert.deepStrictEqual(pair.map((e) => e.prunable).sort(), [false, true], 'fixture error: one withheld, one prunable');
+  const suggestion = formatWorktreePruneSuggestion(pair);
+  console.log(`Test 39 suggestion: ${suggestion}`);
+  assert.ok(suggestion.includes('to preview 1 removable worktree(s); re-run'), `Test 39 FAIL: one removable and no held-back clause (${suggestion})`);
+
+  const reportHelp = runWorktreeReportCli(fx.mainDir, ['--help']).stdout;
+  assert.ok(reportHelp.includes('merge-ahead=<hash|unreadable>') && !reportHelp.includes('counts as work'), `Test 39 FAIL: report usage (${reportHelp})`);
+  assert.ok(runPruneCli(fx.mainDir, ['--help']).stdout.includes('merge commit ahead of main is never removed'), 'Test 39 FAIL: prune usage');
+  console.log('Test 39 passed: one merge question only where it matters, an unreadable answer withholds, and the surfaces name the merge.');
   cleanup(fx.tmp);
 }
 

@@ -20,6 +20,8 @@
 //      already-bootstrapped project that was never installed with the flag
 //   6. disable path: manually removing the managed entry, then running
 //      `--update` without the flag, leaves it removed (not re-added)
+//   7. (T-1072) an entry written by the previous version (path in double
+//      quotes) is rewritten by `--update` to the single-quoted command
 //
 // Plain node, no npm deps.
 
@@ -177,6 +179,33 @@ try {
     'FAIL: --update without --transcript-archive re-added a manually-removed entry — disable path is broken'
   );
   console.log('Assertion 6 passed: manually removing the entry then running --update without the flag leaves it removed (disable path)');
+
+  // ============================================================
+  // Assertion 7 (T-1072): an entry the previous installer version wrote, with
+  // the project path in double quotes, is rewritten by --update to the current
+  // command, which carries the path as one single-quoted word, in one line.
+  // ============================================================
+  {
+    const { buildTranscriptArchiveHookCommand } = require('./mavp-install.js');
+    const dir = path.join(trackedScratch('mavp-ta-previous-'), "fixture it's here");
+    fs.mkdirSync(dir);
+    runInstall([dir, '--yes', '--transcript-archive']);
+    const quoted = "'" + dir.split("'").join("'\\''") + "'";
+    const current = buildTranscriptArchiveHookCommand(dir);
+    assert.ok(current.includes(` MAVROOT=${quoted}; `), `FAIL: the transcript-archive command must carry the path single-quoted\n${current}`);
+    const settingsFile = path.join(dir, '.claude', 'settings.local.json');
+    const seeded = readSettings(dir);
+    const hook = sessionStartTAEntries(seeded)[0].hooks.find(h => h.command.includes(TA_IDENTITY));
+    hook.command = current.replace(`MAVROOT=${quoted};`, `MAVROOT="${dir}";`);
+    assert.notStrictEqual(hook.command, current, 'sanity: the previous-version command differs from the current one');
+    fs.writeFileSync(settingsFile, JSON.stringify(seeded, null, 2) + '\n', 'utf8');
+    const out = runInstall(['--update', dir]);
+    const refreshed = sessionStartTAEntries(readSettings(dir));
+    assert.strictEqual(refreshed.length, 1, 'FAIL: exactly one transcript-archive entry after --update');
+    assert.strictEqual(refreshed[0].hooks.find(h => h.command.includes(TA_IDENTITY)).command, current, 'FAIL: --update did not rewrite the previous-version transcript-archive command');
+    assert.strictEqual(out.split('\n').filter(l => l.includes('hooks.SessionStart transcript-archive hook command refreshed')).length, 1, `FAIL: expected one updated line\n${out}`);
+  }
+  console.log('Assertion 7 passed: --update rewrites a previous-version transcript-archive entry to the single-quoted command, in one line');
 
   console.log('\nAll T-422 --transcript-archive installer assertions passed.');
 } finally {

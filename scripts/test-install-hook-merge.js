@@ -949,7 +949,463 @@ try {
   }
   console.log('T-1033 (7) passed: a top-level array settings.local.json stays byte-identical with no backfill line');
 
-  console.log('\nAll T-404/T-430/T-435/T-488/T-1033 hook-merge assertions passed.');
+  // ============================================================
+  // T-1058: the shared-checkout guard, one managed PreToolUse entry, on by default.
+  // ============================================================
+  {
+    const GUARD = ': mavp-shared-checkout-guard-hook;';
+    const GUARD_SCRIPT = 'mavp-shared-checkout-guard-hook.js';
+    const guardHooks = (settings) => ((settings.hooks && Array.isArray(settings.hooks.PreToolUse)) ? settings.hooks.PreToolUse : [])
+      .flatMap((e) => (e && Array.isArray(e.hooks) ? e.hooks.map((h) => ({ e, h })) : []))
+      .filter(({ h }) => h && typeof h.command === 'string' && h.command.startsWith(GUARD));
+    const install = (args) => {
+      const r = spawnSync('node', [INSTALL_SCRIPT, ...args, '--stale-source-ok'], { encoding: 'utf8' });
+      return { status: r.status, out: (r.stdout || '') + (r.stderr || '') };
+    };
+    const freshDir = (prefix) => { const d = makeScratchDir(prefix); cleanupDirs.push(d); return d; };
+    const expectOneGuard = (dir, where) => {
+      const found = guardHooks(readSettings(dir));
+      assert.strictEqual(found.length, 1, `FAIL: ${where}: expected exactly one managed PreToolUse guard, found ${found.length}`);
+      assert.strictEqual(found[0].e.matcher, 'Bash', `FAIL: ${where}: the guard entry must carry matcher Bash`);
+      assert.strictEqual(found[0].h.type, 'command', `FAIL: ${where}: type`);
+      assert.strictEqual(found[0].h.timeout, 10, `FAIL: ${where}: timeout 10`);
+      assert.ok(found[0].h.command.includes(GUARD_SCRIPT) && found[0].h.command.endsWith('[ $? -eq 2 ] && exit 3; exit 0 ); [ $? -eq 3 ] && exit 2; exit 0'), `FAIL: ${where}: command shape\n${found[0].h.command}`);
+      return found[0];
+    };
+    // Operator-authored PreToolUse entries: one names the script but has no sentinel.
+    const OPERATOR_PRE = [
+      { matcher: 'Bash', hooks: [{ type: 'command', command: `node /opt/custom/${GUARD_SCRIPT} --mine` }] },
+      { matcher: 'Edit|Write', hooks: [{ type: 'command', command: 'echo operator pre-edit', timeout: 3 }] },
+    ];
+
+    // (f1) fresh install adds exactly one; a second fresh install and an --update change nothing.
+    const fresh = freshDir('mavp-guard-fresh-');
+    const f1 = install([fresh]);
+    assert.strictEqual(f1.status, 0, f1.out);
+    const freshGuard = expectOneGuard(fresh, 'fresh install');
+    assert.strictEqual(readSettings(fresh).hooks.PreToolUse.length, 1, 'FAIL: fresh install: one PreToolUse entry');
+    const freshRaw = rawLocal(fresh);
+    assert.strictEqual(install([fresh]).status, 0);
+    assert.strictEqual(rawLocal(fresh), freshRaw, 'FAIL: a second fresh install changed settings.local.json');
+    assert.strictEqual(install(['--update', fresh]).status, 0);
+    assert.strictEqual(rawLocal(fresh), freshRaw, 'FAIL: --update after a fresh install changed settings.local.json');
+    console.log('T-1058 (f1) passed: fresh install adds exactly one managed PreToolUse guard (matcher Bash, timeout 10); a second run changes nothing');
+
+    // (f2) --update and --hooks-only: exactly one, operator entries byte-identical, second run no-op.
+    for (const mode of ['--update', '--hooks-only']) {
+      const { scratch: dir } = trackedScratch('mavp-guard-merge-');
+      const seeded = readSettings(dir);
+      seeded.hooks.PreToolUse = JSON.parse(JSON.stringify(OPERATOR_PRE));
+      fs.writeFileSync(path.join(dir, '.claude', 'settings.local.json'), JSON.stringify(seeded, null, 2) + '\n', 'utf8');
+      const r1 = install([mode, dir]);
+      assert.strictEqual(r1.status, 0, r1.out);
+      assert.strictEqual(linesAbout(r1.out, 'hooks.PreToolUse shared-checkout guard appended').length, 1, `FAIL: ${mode}: one line says the guard was appended\n${r1.out}`);
+      expectOneGuard(dir, mode);
+      const after = readSettings(dir);
+      assert.strictEqual(after.hooks.PreToolUse.length, OPERATOR_PRE.length + 1, `FAIL: ${mode}: operator entries plus one managed entry`);
+      for (let i = 0; i < OPERATOR_PRE.length; i++) {
+        assert.strictEqual(JSON.stringify(after.hooks.PreToolUse[i]), JSON.stringify(OPERATOR_PRE[i]), `FAIL: ${mode}: operator PreToolUse entry ${i} is not byte-identical`);
+      }
+      const raw = rawLocal(dir);
+      const r2 = install([mode, dir]);
+      assert.strictEqual(r2.status, 0, r2.out);
+      assert.strictEqual(rawLocal(dir), raw, `FAIL: a second ${mode} changed settings.local.json`);
+      assert.strictEqual(linesAbout(r2.out, 'shared-checkout guard').length, 0, `FAIL: a second ${mode} printed a guard line\n${r2.out}`);
+    }
+    console.log('T-1058 (f2) passed: --update and --hooks-only each leave exactly one managed guard, operator PreToolUse entries byte-identical, a second run changes nothing');
+
+    // (f3) --update --no-hooks adds nothing.
+    {
+      const { scratch: dir } = trackedScratch('mavp-guard-nohooks-');
+      const hooksBefore = readSettings(dir).hooks;
+      const r = install(['--update', dir, '--no-hooks']);
+      assert.strictEqual(r.status, 0, r.out);
+      assert.deepStrictEqual(readSettings(dir).hooks, hooksBefore, 'FAIL: --update --no-hooks changed the hooks block');
+      assert.strictEqual(linesAbout(r.out, 'shared-checkout guard').length, 0, `FAIL: --update --no-hooks printed a guard line\n${r.out}`);
+      assert.ok(!rawLocal(dir).includes(GUARD), 'FAIL: --update --no-hooks added the guard');
+    }
+    console.log('T-1058 (f3) passed: --update --no-hooks adds nothing');
+
+    // (f4) --check: would-add, writes nothing; then present-and-current; then would-refresh.
+    {
+      const { scratch: dir } = trackedScratch('mavp-guard-check-');
+      const raw = rawLocal(dir);
+      const c1 = install(['--check', dir]);
+      const wouldAdd = linesAbout(c1.out, 'would add');
+      assert.strictEqual(wouldAdd.filter((l) => l.includes('hooks.PreToolUse shared-checkout guard')).length, 1, `FAIL: --check must print one would-add line for the guard\n${c1.out}`);
+      assert.strictEqual(rawLocal(dir), raw, 'FAIL: --check wrote settings.local.json');
+      install(['--update', dir]);
+      const c2 = install(['--check', dir]);
+      assert.strictEqual(linesAbout(c2.out, 'shared-checkout guard: entry present and current').length, 1, `FAIL: --check after --update\n${c2.out}`);
+      const stale = readSettings(dir);
+      guardHooks(stale)[0].h.command = `${GUARD} echo stale`;
+      fs.writeFileSync(path.join(dir, '.claude', 'settings.local.json'), JSON.stringify(stale, null, 2) + '\n', 'utf8');
+      const staleRaw = rawLocal(dir);
+      const c3 = install(['--check', dir]);
+      assert.strictEqual(linesAbout(c3.out, 'would refresh').filter((l) => l.includes('shared-checkout guard command differs')).length, 1, `FAIL: --check on a stale guard\n${c3.out}`);
+      assert.strictEqual(rawLocal(dir), staleRaw, 'FAIL: --check wrote a stale settings file');
+      // and --update refreshes it in place
+      install(['--update', dir]);
+      assert.strictEqual(expectOneGuard(dir, 'refresh').h.command, freshGuard.h.command.split(fresh).join(dir), 'FAIL: --update did not refresh the stale guard command');
+    }
+    console.log('T-1058 (f4) passed: --check prints a would-add line and writes nothing; reports present-and-current and would-refresh; --update refreshes');
+
+    // (f5) duplicates and a guard under another matcher collapse into exactly one.
+    {
+      const { scratch: dir } = trackedScratch('mavp-guard-dup-');
+      const seeded = readSettings(dir);
+      seeded.hooks.PreToolUse = [
+        { matcher: 'Read', hooks: [{ type: 'command', command: `${GUARD} echo wrong matcher` }, { type: 'command', command: 'echo operator read hook' }] },
+        { matcher: 'Bash', hooks: [{ type: 'command', command: `${GUARD} echo first` }] },
+        { matcher: 'Bash', hooks: [{ type: 'command', command: `${GUARD} echo second` }] },
+      ];
+      fs.writeFileSync(path.join(dir, '.claude', 'settings.local.json'), JSON.stringify(seeded, null, 2) + '\n', 'utf8');
+      assert.strictEqual(install(['--update', dir]).status, 0);
+      expectOneGuard(dir, 'duplicates');
+      const after = readSettings(dir).hooks.PreToolUse;
+      assert.deepStrictEqual(after[0], { matcher: 'Read', hooks: [{ type: 'command', command: 'echo operator read hook' }] }, 'FAIL: the operator hook beside a misplaced guard must stay');
+      assert.strictEqual(after.length, 2, 'FAIL: the empty duplicate entry must be dropped');
+    }
+    console.log('T-1058 (f5) passed: duplicate and misplaced managed guards collapse into exactly one under matcher Bash');
+
+    // (f6) an unexpected shape: left as it is, one line naming the key, exit code unchanged.
+    for (const mode of ['--update', '--hooks-only', '--check']) {
+      // the exit code of the same mode on the usual shape is the one that must not change
+      const baseline = install([mode, shapeFixture('mavp-guard-shape-base-', { hooks: {} })]).status;
+      for (const [label, odd] of [['a string', 'oops'], ['an array', [{ keep: 'me' }]], ['null', null]]) {
+        const dir = shapeFixture('mavp-guard-shape-hooks-', { hooks: odd });
+        const before = rawLocal(dir);
+        const r = install([mode, dir]);
+        const where = `hooks as ${label} (${mode})`;
+        assert.strictEqual(r.status, baseline, `FAIL: ${where}: exit code changed from ${baseline}\n${r.out}`);
+        assert.strictEqual(rawLocal(dir), before, `FAIL: ${where}: settings.local.json is not byte-identical`);
+        assert.strictEqual(linesAbout(r.out, '(hooks is not a JSON object').length, 1, `FAIL: ${where}: expected exactly one line naming hooks\n${r.out}`);
+      }
+      for (const [label, odd] of [['a string', 'oops'], ['an object', { matcher: 'Bash', hooks: [] }], ['null', null], ['a number', 42]]) {
+        const dir = shapeFixture('mavp-guard-shape-pre-', { hooks: { PreToolUse: JSON.parse(JSON.stringify(odd)), Custom: [{ keep: 'me' }] } });
+        const before = rawLocal(dir);
+        const r = install([mode, dir]);
+        const where = `hooks.PreToolUse as ${label} (${mode})`;
+        assert.strictEqual(r.status, baseline, `FAIL: ${where}: exit code changed from ${baseline}\n${r.out}`);
+        const after = readSettings(dir);
+        assert.deepStrictEqual(after.hooks.PreToolUse, odd, `FAIL: ${where}: the value changed`);
+        assert.deepStrictEqual(after.hooks.Custom, [{ keep: 'me' }], `FAIL: ${where}: another key changed`);
+        const said = linesAbout(r.out, '(hooks.PreToolUse is not an array');
+        assert.strictEqual(said.length, 1, `FAIL: ${where}: expected exactly one line naming hooks.PreToolUse\n${r.out}`);
+        assert.ok(said[0].includes('shared-checkout guard'), `FAIL: ${where}: the line must name what was skipped\n${said[0]}`);
+        if (mode === '--check') assert.strictEqual(rawLocal(dir), before, `FAIL: ${where}: --check wrote the file`);
+        else assert.ok(hasManaged(after.hooks.PostToolUse), `FAIL: ${where}: the other managed hooks must still be merged`);
+      }
+    }
+    console.log('T-1058 (f6) passed: hooks or hooks.PreToolUse of an unexpected type is left as it is, named in one line, exit code unchanged (--update, --hooks-only, --check)');
+
+    // (f7) the installed command, run through bash: refuses for a sub-agent, passes the Main Agent, fails open without the script.
+    {
+      const dir = freshDir('mavp-guard-e2e-');
+      execFileSync('git', ['init', '-q', '-b', 'main', dir]);
+      assert.strictEqual(install([dir]).status, 0);
+      const command = expectOneGuard(dir, 'e2e').h.command;
+      const gitFree = Object.assign({}, process.env);
+      for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']) delete gitFree[key];
+      const send = (identity, home) => spawnSync('bash', ['-c', command], {
+        input: JSON.stringify(Object.assign({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git switch main' }, cwd: dir }, identity)),
+        encoding: 'utf8',
+        cwd: os.tmpdir(),
+        env: Object.assign({}, gitFree, { MAVERICKS_HOME: home }),
+        timeout: 20000,
+      });
+      const refused = send({ agent_type: 'qa', agent_id: 'a1' }, FRAMEWORK_ROOT);
+      assert.strictEqual(refused.status, 2, `FAIL: e2e sub-agent: exit ${refused.status}\n${refused.stderr}`);
+      assert.ok(refused.stderr.includes('shared-checkout guard') && refused.stdout === '', `FAIL: e2e sub-agent output\n${refused.stderr}`);
+      const mainAgent = send({}, FRAMEWORK_ROOT);
+      assert.strictEqual(mainAgent.status, 0, 'FAIL: e2e Main Agent must pass');
+      assert.strictEqual(mainAgent.stdout + mainAgent.stderr, '');
+      const noScript = send({ agent_type: 'qa', agent_id: 'a1' }, freshDir('mavp-guard-noframework-'));
+      assert.strictEqual(noScript.status, 0, 'FAIL: e2e without the framework script must fail open');
+      assert.strictEqual(noScript.stdout + noScript.stderr, '');
+    }
+    console.log('T-1058 (f7) passed: the installed command exits 2 for a sub-agent git switch in the primary checkout, 0 for the Main Agent, 0 when the script is missing');
+  }
+
+  // ============================================================
+  // T-1072: every managed hook command carries the project path as one
+  // single-quoted shell word, and installer-shaped session entries are refreshed.
+  // ============================================================
+  {
+    const {
+      buildTranscriptArchiveHookCommand, buildTurnNoticeHookCommand, buildSessionHookCommand,
+      isInstallerSessionHookCommand, isManagedTranscriptArchiveCommand, isManagedTurnNoticeCommand,
+      mergeSessionHookEntries,
+    } = require('./mavp-install.js');
+    // The contract's quoting rule, written here independently of the installer's helper:
+    // wrap in single quotes, write each embedded ' as '\''.
+    const q = (s) => "'" + String(s).split("'").join("'\\''") + "'";
+    const run = (args) => {
+      const r = spawnSync('node', [INSTALL_SCRIPT, ...args, '--stale-source-ok'], { encoding: 'utf8' });
+      return { status: r.status, out: (r.stdout || '') + (r.stderr || '') };
+    };
+    const freshScratch = (prefix) => { const d = fs.realpathSync(makeScratchDir(prefix)); cleanupDirs.push(d); return d; };
+    const SESSION_TAIL = {
+      SessionStart: ' && ./scripts/mavp-operator --agent',
+      PostCompact: " && echo '=== STATE RESTORED AFTER COMPACTION ===' && ./scripts/mavp-operator --agent",
+    };
+    // The commands the previous installer version wrote (path in double quotes, or after cd unquoted).
+    const previous = {
+      postToolUse: (dir) => composePostToolUseHookCommand(dir).replace(`MAVROOT=${q(dir)};`, `MAVROOT="${dir}";`),
+      transcript: (dir) => buildTranscriptArchiveHookCommand(dir).replace(`MAVROOT=${q(dir)};`, `MAVROOT="${dir}";`),
+      turnNotice: (dir) => buildTurnNoticeHookCommand(dir).replace(`MAVROOT=${q(dir)};`, `MAVROOT="${dir}";`),
+      session: (hookName, dir) => `cd ${dir}${SESSION_TAIL[hookName]}`,
+    };
+
+    // (a) the generated commands carry the path as exactly one single-quoted word.
+    const oddDir = "/srv/a b/it's \"x\" `y` $(z)";
+    assert.strictEqual(buildSessionHookCommand('SessionStart', oddDir), `cd ${q(oddDir)}${SESSION_TAIL.SessionStart}`, 'FAIL T-1072 (a): SessionStart command shape');
+    assert.strictEqual(buildSessionHookCommand('PostCompact', oddDir), `cd ${q(oddDir)}${SESSION_TAIL.PostCompact}`, 'FAIL T-1072 (a): PostCompact command shape');
+    assert.strictEqual(buildSessionHookCommand('SessionStart', "/a b/it's"), "cd '/a b/it'\\''s' && ./scripts/mavp-operator --agent", 'FAIL T-1072 (a): literal SessionStart form');
+    for (const [label, cmd] of [['PostToolUse', composePostToolUseHookCommand(oddDir)], ['transcript-archive', buildTranscriptArchiveHookCommand(oddDir)], ['turn-notice', buildTurnNoticeHookCommand(oddDir)]]) {
+      assert.ok(cmd.includes(` MAVROOT=${q(oddDir)}; `), `FAIL T-1072 (a): ${label} must assign MAVROOT one single-quoted word\n${cmd}`);
+      assert.strictEqual(cmd.split('/srv/a b').length, 2, `FAIL T-1072 (a): ${label} must name the path exactly once\n${cmd}`);
+    }
+    for (const [label, cmd] of [['previous PostToolUse', previous.postToolUse(oddDir)], ['previous transcript', previous.transcript(oddDir)], ['previous turn-notice', previous.turnNotice(oddDir)]]) {
+      assert.ok(cmd.includes(`MAVROOT="${oddDir}";`), `FAIL T-1072 (a): fixture for the ${label} command was not built`);
+    }
+    console.log('T-1072 (a) passed: the five managed commands carry the project path as one single-quoted word');
+
+    // (b) behaviour: each of the five installer-generated commands, run through bash,
+    // acts on a project whose directory name holds a space, both quotes, a backtick
+    // and a command substitution, and no marker file appears. The framework root is
+    // pinned to a stub framework (hermetic rule, .claude/rules/scripts.md).
+    const STUB_SCRIPTS = ['mavp-validator.js', 'mavp-operator-sync-status.js', 'mavp-transcript-archive.js', 'mavp-turn-notice-hook.js', 'mavp-operator-doc-sync-check.js'];
+    const projectNames = [
+      'fixture dir "dq" \'sq\' `touch bt-marker` $(touch cs-marker)',
+      'fixture $(touch cs-marker) sub',
+      "fixture it's alone",
+    ];
+    for (const name of projectNames) {
+      const sandbox = freshScratch('mavp-t1072-quote-');
+      const stubHome = path.join(sandbox, 'framework');
+      fs.mkdirSync(path.join(stubHome, 'scripts'), { recursive: true });
+      for (const script of STUB_SCRIPTS) {
+        fs.writeFileSync(path.join(stubHome, 'scripts', script),
+          `require('fs').appendFileSync(process.env.T1072_LOG, JSON.stringify({ script: ${JSON.stringify(script)}, cwd: process.cwd(), argv: process.argv.slice(2), root: process.env.MAVERICKS_PROJECT_ROOT || null }) + '\\n');\n`, 'utf8');
+      }
+      const project = path.join(sandbox, 'projects', name);
+      fs.mkdirSync(path.join(project, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(project, 'scripts', 'mavp-operator'), '#!/usr/bin/env bash\nprintf \'STUB-OPERATOR %s|%s\\n\' "$(pwd -P)" "$*"\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(project, 'BACKLOG.md'), '# BACKLOG\n', 'utf8');
+      const runDir = path.join(sandbox, 'run');
+      fs.mkdirSync(runDir);
+      const logPath = path.join(sandbox, 'calls.log');
+      const where = `T-1072 (b) [${name}]`;
+
+      const inst = run(['--hooks-only', project, '--transcript-archive', '--turn-notice']);
+      assert.strictEqual(inst.status, 0, `FAIL ${where}: --hooks-only exit ${inst.status}\n${inst.out}`);
+      const settings = readSettings(project);
+      const commandsOf = (eventName) => (settings.hooks[eventName] || []).flatMap((e) => (e && Array.isArray(e.hooks) ? e.hooks : [])).map((h) => h.command);
+      const pick = (eventName, test, label) => {
+        const found = commandsOf(eventName).filter(test);
+        assert.strictEqual(found.length, 1, `FAIL ${where}: expected one ${label} command, found ${found.length}`);
+        return found[0];
+      };
+      const commands = {
+        PostToolUse: pick('PostToolUse', isManagedPostToolUseCommand, 'PostToolUse validator'),
+        SessionStart: pick('SessionStart', (c) => c.includes('mavp-operator --agent'), 'SessionStart'),
+        PostCompact: pick('PostCompact', (c) => c.includes('mavp-operator --agent'), 'PostCompact'),
+        transcript: pick('SessionStart', isManagedTranscriptArchiveCommand, 'transcript-archive'),
+        turnNotice: pick('SubagentStart', isManagedTurnNoticeCommand, 'turn-notice'),
+      };
+      const sh = (command, input) => spawnSync('bash', ['-c', command], {
+        input: input || '{}',
+        encoding: 'utf8',
+        cwd: runDir,
+        env: Object.assign({}, process.env, { MAVERICKS_HOME: stubHome, T1072_LOG: logPath }),
+        timeout: 20000,
+      });
+      const calls = () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+      const realProject = fs.realpathSync(project);
+
+      for (const hookName of ['SessionStart', 'PostCompact']) {
+        const r = sh(commands[hookName]);
+        assert.strictEqual(r.status, 0, `FAIL ${where}: ${hookName} exit ${r.status}\n${r.stderr}`);
+        assert.ok(r.stdout.split('\n').includes(`STUB-OPERATOR ${realProject}|--agent`), `FAIL ${where}: ${hookName} did not run the project's own scripts/mavp-operator in the project\n${r.stdout}${r.stderr}`);
+        if (hookName === 'PostCompact') assert.ok(r.stdout.includes('=== STATE RESTORED AFTER COMPACTION ==='), `FAIL ${where}: PostCompact banner missing`);
+      }
+      const post = sh(commands.PostToolUse, JSON.stringify({ tool_input: { file_path: path.join(project, 'BACKLOG.md') } }));
+      assert.strictEqual(post.status, 0, `FAIL ${where}: PostToolUse exit ${post.status}\n${post.stderr}`);
+      const validatorCalls = calls().filter((c) => c.script === 'mavp-validator.js');
+      assert.strictEqual(validatorCalls.length, 1, `FAIL ${where}: PostToolUse did not run the validator once\n${JSON.stringify(calls())}`);
+      assert.strictEqual(validatorCalls[0].cwd, realProject, `FAIL ${where}: the validator ran in ${validatorCalls[0].cwd}`);
+      assert.strictEqual(validatorCalls[0].root, project, `FAIL ${where}: MAVERICKS_PROJECT_ROOT was ${validatorCalls[0].root}`);
+      assert.ok(calls().some((c) => c.script === 'mavp-operator-sync-status.js' && c.cwd === realProject), `FAIL ${where}: the BACKLOG.md sync step did not run in the project`);
+      const archive = sh(commands.transcript);
+      assert.strictEqual(archive.status, 0, `FAIL ${where}: transcript-archive exit ${archive.status}`);
+      assert.ok(calls().some((c) => c.script === 'mavp-transcript-archive.js' && c.cwd === realProject), `FAIL ${where}: transcript-archive did not run in the project\n${JSON.stringify(calls())}`);
+      const notice = sh(commands.turnNotice);
+      assert.strictEqual(notice.status, 0, `FAIL ${where}: turn-notice exit ${notice.status}`);
+      assert.ok(calls().some((c) => c.script === 'mavp-turn-notice-hook.js' && c.argv[0] === project), `FAIL ${where}: turn-notice was not given the project path\n${JSON.stringify(calls())}`);
+
+      const markers = [];
+      const walk = (dir) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.name === 'bt-marker' || entry.name === 'cs-marker') markers.push(path.join(dir, entry.name));
+          if (entry.isDirectory()) walk(path.join(dir, entry.name));
+        }
+      };
+      walk(sandbox);
+      assert.deepStrictEqual(markers, [], `FAIL ${where}: a command substitution from the path ran and created a marker file`);
+    }
+    console.log('T-1072 (b) passed: all five installed commands act on a project whose name holds a space, quotes, a backtick and a substitution, and no marker file appears');
+
+    // (c) identity: the session predicate recognises the installer's form, current or
+    // previous, for any path, and nothing else.
+    const here = '/srv/current project';
+    for (const hookName of ['SessionStart', 'PostCompact']) {
+      const yes = [
+        ['current form, this path', buildSessionHookCommand(hookName, here)],
+        ['current form, odd other path', `cd ${q(oddDir)}${SESSION_TAIL[hookName]}`],
+        ['previous form, this path', previous.session(hookName, here)],
+        ['previous form, a previous folder', previous.session(hookName, '/old/place/of the project')],
+      ];
+      const no = [
+        ['relative path', `cd .${SESSION_TAIL[hookName]}`],
+        ['operator chained step', `cd /x && npm test${SESSION_TAIL[hookName]}`],
+        ['semicolon pre-step', `cd /x; ./scripts/mavp-operator --agent`],
+        ['substitution in an unquoted path', `cd /x/$(touch m)${SESSION_TAIL[hookName]}`],
+        ['backtick in an unquoted path', 'cd /x/`touch m`' + SESSION_TAIL[hookName]],
+        ['double-quoted path', `cd "/x"${SESSION_TAIL[hookName]}`],
+        ['extra flag', `${buildSessionHookCommand(hookName, here)} --brief`],
+        ['broken single quoting', `cd '/x'y'${SESSION_TAIL[hookName]}`],
+        ['quoted word followed by more text', `cd '/x' && true${SESSION_TAIL[hookName]}`],
+        ['prefix before cd', `echo hi && ${buildSessionHookCommand(hookName, here)}`],
+        ['not a string', null],
+      ];
+      for (const [label, cmd] of yes) assert.strictEqual(isInstallerSessionHookCommand(hookName, cmd, here), true, `FAIL T-1072 (c): ${hookName} ${label} must be recognised\n${cmd}`);
+      for (const [label, cmd] of no) assert.strictEqual(isInstallerSessionHookCommand(hookName, cmd, here), false, `FAIL T-1072 (c): ${hookName} ${label} must not be recognised\n${cmd}`);
+      // The previous form for the current project is recognised whatever its path holds.
+      assert.strictEqual(isInstallerSessionHookCommand(hookName, previous.session(hookName, oddDir), oddDir), true, `FAIL T-1072 (c): ${hookName} previous form for this project's odd path must be recognised`);
+    }
+    assert.strictEqual(isInstallerSessionHookCommand('SessionStart', buildSessionHookCommand('PostCompact', here), here), false, 'FAIL T-1072 (c): a PostCompact command is not the SessionStart form');
+    // An event holding the token only in another shape: no change, nothing added.
+    const otherShape = [{ hooks: [{ type: 'command', command: `cd "${here}" && ./scripts/mavp-operator --agent` }] }];
+    const otherResult = mergeSessionHookEntries(otherShape, 'SessionStart', here, false);
+    assert.strictEqual(otherResult.changes, 0, 'FAIL T-1072 (c): an operator-shaped token entry must cause no change');
+    assert.deepStrictEqual(otherResult.list, otherShape, 'FAIL T-1072 (c): an operator-shaped token entry must stay as written');
+    console.log('T-1072 (c) passed: the session-hook identity matches the current and previous installer forms for any path, and no operator shape');
+
+    // (d) refresh: --update and --hooks-only rewrite every managed entry the previous
+    // version wrote, leave one managed entry per hook, keep operator entries as written,
+    // print one line per refresh; --check previews the same lines without writing.
+    const operatorSession = { hooks: [{ type: 'command', command: 'echo "operator session hook"' }] };
+    const tokenOtherShape = { hooks: [{ type: 'command', command: 'cd /x && npm test && ./scripts/mavp-operator --agent' }] };
+    const operatorCompact = { matcher: 'manual', hooks: [{ type: 'command', command: "cd '/x' && ./scripts/mavp-operator --agent --brief" }] };
+    const seedPrevious = (dir) => {
+      fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+      fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+      const settings = {
+        hooks: {
+          PostToolUse: [{ matcher: 'Edit|Write', hooks: [{ type: 'command', command: previous.postToolUse(dir) }] }, JSON.parse(JSON.stringify(CUSTOM_BASH_ENTRY))],
+          SessionStart: [
+            { hooks: [{ type: 'command', command: previous.session('SessionStart', '/previous/folder of the project') }] },
+            JSON.parse(JSON.stringify(operatorSession)),
+            JSON.parse(JSON.stringify(tokenOtherShape)),
+            { hooks: [{ type: 'command', command: previous.transcript(dir) }] },
+          ],
+          PostCompact: [
+            { hooks: [{ type: 'command', command: previous.session('PostCompact', dir) }] },
+            JSON.parse(JSON.stringify(operatorCompact)),
+            { hooks: [{ type: 'command', command: buildSessionHookCommand('PostCompact', '/previous/folder') }] },
+          ],
+          SubagentStart: [{ hooks: [{ type: 'command', command: previous.turnNotice(dir), timeout: 10 }] }],
+          PostToolBatch: [{ hooks: [{ type: 'command', command: previous.turnNotice(dir), timeout: 10 }] }],
+        },
+      };
+      fs.writeFileSync(path.join(dir, '.claude', 'settings.local.json'), JSON.stringify(settings, null, 2) + '\n', 'utf8');
+    };
+    const count = (out, needle) => out.split('\n').filter((l) => l.includes(needle)).length;
+    const EXPECTED_LINES = [
+      ['PostToolUse', 'hooks.PostToolUse managed validator hook command'],
+      ['SessionStart', 'hooks.SessionStart lifecycle hook command'],
+      ['PostCompact', 'hooks.PostCompact lifecycle hook command'],
+      ['transcript-archive', 'hooks.SessionStart transcript-archive hook command'],
+      ['SubagentStart turn-notice', 'hooks.SubagentStart turn-notice hook command'],
+      ['PostToolBatch turn-notice', 'hooks.PostToolBatch turn-notice hook command'],
+    ];
+    for (const mode of ['--update', '--hooks-only']) {
+      const dir = path.join(freshScratch('mavp-t1072-refresh-'), 'fixture old');
+      fs.mkdirSync(dir);
+      seedPrevious(dir);
+      const where = `T-1072 (d) ${mode}`;
+      const rawBefore = fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8');
+
+      const check = run(['--check', dir]);
+      // (--check exits 1 here only because the fixture has no wrapper yet: "not fully bootstrapped".)
+      for (const [label, needle] of EXPECTED_LINES) {
+        assert.strictEqual(check.out.split('\n').filter((l) => l.includes('would refresh') && l.includes(`${needle} differs`)).length, 1, `FAIL ${where}: --check must preview the ${label} refresh in one line\n${check.out}`);
+      }
+      assert.strictEqual(count(check.out, 'duplicate managed PostCompact hook collapsed'), 1, `FAIL ${where}: --check must preview the PostCompact collapse\n${check.out}`);
+      assert.strictEqual(fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8'), rawBefore, `FAIL ${where}: --check wrote settings.local.json`);
+
+      const r = run([mode, dir]);
+      assert.strictEqual(r.status, 0, `FAIL ${where}: exit ${r.status}\n${r.out}`);
+      for (const [label, needle] of EXPECTED_LINES) {
+        assert.strictEqual(r.out.split('\n').filter((l) => l.includes('updated') && l.includes(`${needle} refreshed`)).length, 1, `FAIL ${where}: expected exactly one updated line for ${label}\n${r.out}`);
+      }
+      assert.strictEqual(count(r.out, 'duplicate managed PostCompact hook collapsed'), 1, `FAIL ${where}: expected one collapse line for PostCompact\n${r.out}`);
+      const after = readSettings(dir);
+      const all = (eventName) => after.hooks[eventName].flatMap((e) => e.hooks);
+      const managedSession = (hookName) => all(hookName).filter((h) => isInstallerSessionHookCommand(hookName, h.command, dir));
+      assert.deepStrictEqual(all('PostToolUse').filter((h) => isManagedPostToolUseCommand(h.command)).map((h) => h.command), [composePostToolUseHookCommand(dir)], `FAIL ${where}: PostToolUse`);
+      assert.deepStrictEqual(managedSession('SessionStart').map((h) => h.command), [buildSessionHookCommand('SessionStart', dir)], `FAIL ${where}: SessionStart must hold exactly one managed hook naming the current folder`);
+      assert.deepStrictEqual(managedSession('PostCompact').map((h) => h.command), [buildSessionHookCommand('PostCompact', dir)], `FAIL ${where}: PostCompact must hold exactly one managed hook`);
+      assert.deepStrictEqual(all('SessionStart').filter((h) => isManagedTranscriptArchiveCommand(h.command)).map((h) => h.command), [buildTranscriptArchiveHookCommand(dir)], `FAIL ${where}: transcript-archive`);
+      for (const ev of ['SubagentStart', 'PostToolBatch']) {
+        assert.deepStrictEqual(all(ev).map((h) => h.command), [buildTurnNoticeHookCommand(dir)], `FAIL ${where}: ${ev} turn-notice`);
+      }
+      assert.deepStrictEqual(after.hooks.PostToolUse[1], CUSTOM_BASH_ENTRY, `FAIL ${where}: operator PostToolUse entry changed`);
+      assert.deepStrictEqual(after.hooks.SessionStart[1], operatorSession, `FAIL ${where}: operator SessionStart entry changed`);
+      assert.deepStrictEqual(after.hooks.SessionStart[2], tokenOtherShape, `FAIL ${where}: an entry holding the token in another shape changed`);
+      assert.deepStrictEqual(after.hooks.PostCompact[1], operatorCompact, `FAIL ${where}: operator PostCompact entry changed`);
+      assert.strictEqual(after.hooks.PostCompact.length, 2, `FAIL ${where}: the duplicate PostCompact entry must be dropped`);
+
+      const rawAfter = fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8');
+      const again = run([mode, dir]);
+      assert.strictEqual(again.status, 0);
+      assert.strictEqual(fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8'), rawAfter, `FAIL ${where}: a second run changed the file`);
+      assert.strictEqual(count(again.out, 'lifecycle hook command refreshed'), 0, `FAIL ${where}: a second run refreshed again\n${again.out}`);
+      const checkAgain = run(['--check', dir]);
+      assert.ok(checkAgain.out.includes('managed hooks: PostToolUse, SessionStart and PostCompact entries present and current'), `FAIL ${where}: --check after the refresh\n${checkAgain.out}`);
+    }
+    console.log('T-1072 (d) passed: --update and --hooks-only rewrite every managed entry the previous version wrote (a moved folder included), keep one per hook and operator entries as written, one line per refresh; --check previews them without writing');
+
+    // (e) the identity predicates recognise entries written by the previous and the
+    // new version, and --strip lists the settings folder holding either for removal.
+    const both = '/srv/both versions';
+    for (const [label, oldCmd, newCmd, predicate] of [
+      ['PostToolUse', previous.postToolUse(both), composePostToolUseHookCommand(both), isManagedPostToolUseCommand],
+      ['transcript-archive', previous.transcript(both), buildTranscriptArchiveHookCommand(both), isManagedTranscriptArchiveCommand],
+      ['turn-notice', previous.turnNotice(both), buildTurnNoticeHookCommand(both), isManagedTurnNoticeCommand],
+      ['SessionStart', previous.session('SessionStart', both), buildSessionHookCommand('SessionStart', both), (c) => isInstallerSessionHookCommand('SessionStart', c, both) && c.includes('mavp-operator --agent')],
+      ['PostCompact', previous.session('PostCompact', both), buildSessionHookCommand('PostCompact', both), (c) => isInstallerSessionHookCommand('PostCompact', c, both) && c.includes('mavp-operator --agent')],
+    ]) {
+      assert.notStrictEqual(oldCmd, newCmd, `FAIL T-1072 (e): ${label} fixture must differ between versions`);
+      assert.strictEqual(predicate(oldCmd), true, `FAIL T-1072 (e): ${label} written by the previous version not recognised`);
+      assert.strictEqual(predicate(newCmd), true, `FAIL T-1072 (e): ${label} written by the new version not recognised`);
+    }
+    for (const version of ['previous', 'new']) {
+      const dir = freshScratch(`mavp-t1072-strip-${version}-`);
+      assert.strictEqual(run([dir, '--yes']).status, 0, `FAIL T-1072 (e): fresh install for --strip (${version})`);
+      if (version === 'previous') seedPrevious(dir);
+      const raw = fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8');
+      const strip = spawnSync('node', [INSTALL_SCRIPT, '--strip', dir], { encoding: 'utf8', input: '' });
+      const out = (strip.stdout || '') + (strip.stderr || '');
+      assert.ok(/^\s+\.claude\s/m.test(out), `FAIL T-1072 (e): --strip (${version}) must list .claude for removal\n${out}`);
+      assert.ok(out.includes('Nothing has been deleted'), `FAIL T-1072 (e): --strip without a terminal deletes nothing\n${out}`);
+      assert.strictEqual(fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8'), raw, `FAIL T-1072 (e): --strip (${version}) changed the settings file`);
+    }
+    console.log('T-1072 (e) passed: the identity predicates recognise previous- and new-version entries; --strip lists the settings folder holding either');
+  }
+
+  console.log('\nAll T-404/T-430/T-435/T-488/T-1033/T-1058/T-1072 hook-merge assertions passed.');
 } finally {
   for (const dir of cleanupDirs) {
     fs.rmSync(dir, { recursive: true, force: true });

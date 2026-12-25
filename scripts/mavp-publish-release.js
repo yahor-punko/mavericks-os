@@ -527,13 +527,20 @@ function lsRemoteSha(cloneDir, ref) {
 // match what `git ls-remote` reports as the branch's ACTUAL current tip on
 // the remote — see lsRemoteSha()'s comment for why this can differ (a
 // narrowed `remote.origin.fetch` refspec), and for why a query FAILURE and
-// a genuinely ABSENT ref must be handled differently. Silently skips the
+// a genuinely ABSENT ref must be handled differently. Skips the
 // check only on a query failure (a transient `ls-remote` hiccup that
-// `fetchOrigin()` itself already tolerated); aborts on a ref that the
-// remote positively reports as absent, and on any SHA mismatch.
+// `fetchOrigin()` itself already tolerated), printing a line that says so
+// (T-1064); aborts on a ref that the remote positively reports as absent,
+// and on any SHA mismatch. Prints one line per branch when the comparison
+// matched.
 function assertRemoteTrackingRefIsCurrent(cloneDir, branchName, resolvedSha) {
   const { queryFailed, sha: trueSha } = lsRemoteSha(cloneDir, `refs/heads/${branchName}`);
-  if (queryFailed) return; // could not verify at all — degrade silently
+  if (queryFailed) {
+    // Could not verify at all — degrade, but say so (T-1064): a skipped
+    // comparison must be visible in the output, never silent.
+    log(`origin/${branchName}: comparison with the mirror's own tip SKIPPED — the mirror could not be asked ('git ls-remote' failed).`);
+    return;
+  }
   if (trueSha === null) {
     abort(
       `origin/${branchName} in ${cloneDir} is resolved locally to ${resolvedSha}, but 'git ls-remote origin ` +
@@ -550,6 +557,7 @@ function assertRemoteTrackingRefIsCurrent(cloneDir, branchName, resolvedSha) {
         'promote against a stale tip. Fix the refspec (or re-clone) and retry.'
     );
   }
+  log(`origin/${branchName} (${resolvedSha}) compared with the mirror's own tip ('git ls-remote') and matched.`);
 }
 
 // HARD GATE — see file header step 4. Read-only: uses `git merge-base

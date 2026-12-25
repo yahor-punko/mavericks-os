@@ -1505,3 +1505,187 @@ function assertMergeRefused(label, r, PRIMARY, headBefore, spec) {
   }
   console.log('Test 33 passed: the doc section, the script header and the usage text state the landed test, the automatic-merge test, the no-command refusal, the worktree check and the four limits');
 }
+
+// Part 34 (T-1097) — an empty commit (one parent, the parent's tree) is left out of the plan in the --branch and
+// range forms and when named alone; a range excluding it as the left endpoint is refused as before; a mode-only
+// commit, and a hold-subject commit that changes a file, are picked like any other commit.
+{
+  const HOLD = 'mavp-hold: T-5';
+  const holdFixture = (tag) => {
+    const PRIMARY = initPrimary();
+    const LINKED = addLinkedWorktree(PRIMARY, `t1097-${tag}`);
+    runGit(['commit', '-q', '--allow-empty', '-m', HOLD], LINKED);
+    const hold = runGit(['rev-parse', 'HEAD'], LINKED);
+    const work = commitFile(LINKED, 'work.txt', 'work\n', 'add the work file');
+    return { PRIMARY, LINKED, hold, work, holdShort: runGit(['rev-parse', '--short', hold], PRIMARY) };
+  };
+  const noPickInProgress = (dir) => tryGit(['rev-parse', '--verify', '--quiet', 'CHERRY_PICK_HEAD'], dir).status !== 0;
+  const holdSubjectsOnMain = (dir) => runGit(['log', '--format=%s', 'main'], dir).split('\n').filter((l) => l === HOLD).length;
+
+  for (const form of ['branch', 'range']) {
+    const fx = holdFixture(form);
+    const argv = form === 'branch' ? ['--branch', `t1097-${form}`] : [`${fx.hold}^..${fx.work}`];
+    const r = runIntegrate(argv, fx.PRIMARY, baseEnv(fx.PRIMARY));
+    console.log(`Part 34 (${form}) exit=${r.status}\n${r.stdout}`);
+    assert.strictEqual(r.status, 0, `Part 34 FAIL (${form}): exit. stderr:\n${r.stderr}`);
+    const omitted = r.stdout.split('\n').filter((l) => l.includes('is an empty commit'));
+    assert.strictEqual(omitted.length, 1, `Part 34 FAIL (${form}): one printed line for the empty commit`);
+    assert.ok(omitted[0].startsWith(`not picked: ${fx.holdShort} `), `Part 34 FAIL (${form}): the line names the short hash, got ${omitted[0]}`);
+    assert.strictEqual(extractIntegratedHashes(r.stdout).length, 1, `Part 34 FAIL (${form}): one commit lands`);
+    assert.ok(fs.existsSync(path.join(fx.PRIMARY, 'work.txt')), `Part 34 FAIL (${form}): the file commit landed`);
+    assert.ok(
+      runGit(['log', '-1', '--format=%B'], fx.PRIMARY).split('\n').includes(`(cherry picked from commit ${fx.work})`),
+      `Part 34 FAIL (${form}): the landed commit carries its origin record`
+    );
+    assert.ok(noPickInProgress(fx.PRIMARY), `Part 34 FAIL (${form}): no pick left in progress`);
+    assert.strictEqual(holdSubjectsOnMain(fx.PRIMARY), 0, `Part 34 FAIL (${form}): no hold-subject commit on the target`);
+    cleanupWorktree(fx.PRIMARY, fx.LINKED);
+  }
+
+  {
+    const fx = holdFixture('alone');
+    const before = runGit(['rev-parse', 'HEAD'], fx.PRIMARY);
+    const r = runIntegrate([fx.hold], fx.PRIMARY, baseEnv(fx.PRIMARY));
+    console.log(`Part 34 (alone) exit=${r.status}\n${r.stdout}`);
+    assert.strictEqual(r.status, 0, `Part 34 FAIL (alone): exit. stderr:\n${r.stderr}`);
+    assert.ok(/1 commit\(s\) are empty — nothing to integrate\./.test(r.stdout), 'Part 34 FAIL (alone): the nothing-to-integrate line');
+    assert.ok(noPickInProgress(fx.PRIMARY), 'Part 34 FAIL (alone): no pick in progress');
+    assert.strictEqual(runGit(['rev-parse', 'HEAD'], fx.PRIMARY), before, 'Part 34 FAIL (alone): HEAD does not move');
+
+    const left = runIntegrate([`${fx.hold}..${fx.work}`], fx.PRIMARY, baseEnv(fx.PRIMARY));
+    console.log(`Part 34 (left endpoint) exit=${left.status}\n${left.stderr}`);
+    assert.strictEqual(left.status, 1, 'Part 34 FAIL (left endpoint): refused');
+    assert.ok(
+      left.stderr.split('\n').includes(`REFUSED: range "${fx.hold}..${fx.work}" excludes its left endpoint, which is neither an ancestor of HEAD nor recorded as a pick origin in HEAD's history.`),
+      `Part 34 FAIL (left endpoint): the refusal is unchanged, got ${left.stderr}`
+    );
+    assert.strictEqual(runGit(['rev-parse', 'HEAD'], fx.PRIMARY), before, 'Part 34 FAIL (left endpoint): HEAD does not move');
+    cleanupWorktree(fx.PRIMARY, fx.LINKED);
+  }
+
+  {
+    const PRIMARY = initPrimary();
+    const LINKED = addLinkedWorktree(PRIMARY, 't1097-mode');
+    runGit(['config', 'core.fileMode', 'true'], PRIMARY);
+    fs.chmodSync(path.join(LINKED, 'seed.txt'), 0o755);
+    runGit(['commit', '-q', '-a', '-m', 'mode only'], LINKED);
+    writeUtf8(path.join(LINKED, 'held.txt'), 'held\n');
+    runGit(['add', 'held.txt'], LINKED);
+    runGit(['commit', '-q', '-m', HOLD], LINKED);
+    const r = runIntegrate(['--branch', 't1097-mode'], PRIMARY, baseEnv(PRIMARY));
+    console.log(`Part 34 (mode and hold subject) exit=${r.status}\n${r.stdout}`);
+    assert.strictEqual(r.status, 0, `Part 34 FAIL (mode): exit. stderr:\n${r.stderr}`);
+    assert.ok(!r.stdout.includes('is an empty commit'), 'Part 34 FAIL (mode): neither commit is empty');
+    assert.strictEqual(extractIntegratedHashes(r.stdout).length, 2, 'Part 34 FAIL (mode): both commits are picked');
+    assert.ok(runGit(['ls-files', '-s', 'seed.txt'], PRIMARY).startsWith('100755'), 'Part 34 FAIL (mode): the mode change landed');
+    assert.ok(fs.existsSync(path.join(PRIMARY, 'held.txt')), 'Part 34 FAIL (mode): the hold-subject file change landed');
+    cleanupWorktree(PRIMARY, LINKED);
+  }
+  console.log('Part 34 passed: an empty commit is left out with one line; mode-only and file-changing hold-subject commits are picked');
+}
+
+// Part 35 (T-1097) — the one emptiness definition: one parent and the parent's tree. A merge keeping its first
+// parent's tree, a root commit, a mode-only change and a submodule change are not empty.
+{
+  const { isEmptyCommit } = require('./mavp-operator-lib.js');
+  const PRIMARY = initPrimary();
+  const git = runnerFor(PRIMARY);
+  const head = () => runGit(['rev-parse', 'HEAD'], PRIMARY);
+  const root = head();
+
+  runGit(['commit', '-q', '--allow-empty', '-m', 'any subject'], PRIMARY);
+  assert.strictEqual(isEmptyCommit(head(), git), true, 'Part 35 FAIL: an empty commit with any subject is empty');
+  assert.strictEqual(isEmptyCommit(root, git), false, 'Part 35 FAIL: a root commit is not empty');
+  const emptyRoot = runGit(['commit-tree', '-m', 'mavp-hold: T-5', runGit(['hash-object', '-t', 'tree', '/dev/null'], PRIMARY)], PRIMARY);
+  assert.strictEqual(isEmptyCommit(emptyRoot, git), false, 'Part 35 FAIL: a root commit with an empty tree is not empty');
+
+  const merge = runGit(['commit-tree', '-m', 'mavp-hold: T-5', '-p', head(), '-p', root, `${head()}^{tree}`], PRIMARY);
+  assert.strictEqual(isEmptyCommit(merge, git), false, 'Part 35 FAIL: a merge is never empty');
+
+  runGit(['update-index', '--chmod=+x', 'seed.txt'], PRIMARY);
+  runGit(['commit', '-q', '-m', 'mavp-hold: T-5'], PRIMARY);
+  assert.strictEqual(isEmptyCommit(head(), git), false, 'Part 35 FAIL: a mode-only change is not empty');
+
+  runGit(['update-index', '--add', '--cacheinfo', `160000,${root},sub`], PRIMARY);
+  runGit(['commit', '-q', '-m', 'mavp-hold: T-5'], PRIMARY);
+  assert.strictEqual(isEmptyCommit(head(), git), false, 'Part 35 FAIL: a submodule change is not empty');
+  console.log('Part 35 passed: only one parent with the parent\'s tree is empty');
+  fs.rmSync(PRIMARY, { recursive: true, force: true });
+}
+
+// Part 36 (T-1111) — --branch reads the local branch only. A tag, a ref refs/<name> or a file <name> in the git
+// directory that points elsewhere is never picked in place of the branch.
+{
+  // `feature` holds one commit ahead of HEAD; `stray` is a commit on another line with a file of its own.
+  const strayFixture = () => {
+    const PRIMARY = initPrimary();
+    runGit(['checkout', '-q', '-b', 'feature'], PRIMARY);
+    const wanted = commitFile(PRIMARY, 'branch-file.txt', 'branch\n', 'add the branch file');
+    runGit(['checkout', '-q', '-b', 'elsewhere', 'main'], PRIMARY);
+    const stray = commitFile(PRIMARY, 'stray-file.txt', 'stray\n', 'add the stray file');
+    runGit(['checkout', '-q', 'main'], PRIMARY);
+    return { PRIMARY, wanted, stray };
+  };
+  const strayRefs = {
+    'a tag named like the branch': (fx) => runGit(['tag', 'feature', fx.stray], fx.PRIMARY),
+    'the ref refs/<name>': (fx) => runGit(['update-ref', 'refs/feature', fx.stray], fx.PRIMARY),
+    'a file <name> in the git directory': (fx) => {
+      if (tryGit(['update-ref', 'feature', fx.stray], fx.PRIMARY).status !== 0) {
+        writeUtf8(path.join(fx.PRIMARY, '.git', 'feature'), `${fx.stray}\n`);
+      }
+    },
+  };
+  const failures = [];
+  for (const [label, addStray] of Object.entries(strayRefs)) {
+    const fx = strayFixture();
+    addStray(fx);
+    const before = runGit(['log', '--format=%s', 'main'], fx.PRIMARY);
+    const r = runIntegrate(['--branch', 'feature'], fx.PRIMARY, baseEnv(fx.PRIMARY));
+    const after = runGit(['log', '--format=%s', 'main'], fx.PRIMARY);
+    console.log(`Part 36 (${label}) exit=${r.status}\n${r.stdout}main before: ${JSON.stringify(before)}\nmain after:  ${JSON.stringify(after)}`);
+    try {
+      assert.strictEqual(r.status, 0, `exit. stderr:\n${r.stderr}`);
+      assert.ok(fs.existsSync(path.join(fx.PRIMARY, 'branch-file.txt')), "the branch's commit landed");
+      assert.ok(!fs.existsSync(path.join(fx.PRIMARY, 'stray-file.txt')), "the stray commit's file is absent");
+      assert.ok(
+        runGit(['log', '-1', '--format=%B'], fx.PRIMARY).split('\n').includes(`(cherry picked from commit ${fx.wanted})`),
+        "the landed commit carries the origin record of the branch's commit"
+      );
+    } catch (err) {
+      failures.push(`${label}: ${err.message}`);
+    }
+    fs.rmSync(fx.PRIMARY, { recursive: true, force: true });
+  }
+  assert.deepStrictEqual(failures, [], `Part 36 FAIL:\n${failures.join('\n')}`);
+  console.log('Part 36 passed: --branch lands the branch\'s commit past a same-named tag, refs/<name> and git-directory file');
+}
+
+// Part 37 (T-1111) — --branch accepts a value only when it is exactly a local branch. NAME~1 and NAME^ resolve as
+// revisions but are no branch, and the dirty check of the source worktree would find no worktree for them.
+{
+  const PRIMARY = initPrimary();
+  const LINKED = addLinkedWorktree(PRIMARY, 'feature');
+  commitFile(LINKED, 'first.txt', 'first\n', 'add the first file');
+  commitFile(LINKED, 'second.txt', 'second\n', 'add the second file');
+  writeUtf8(path.join(LINKED, 'uncommitted.txt'), 'uncommitted\n');
+  const before = runGit(['rev-parse', 'HEAD'], PRIMARY);
+  const failures = [];
+  // The case variant resolves on a case-insensitive filesystem only; it is refused on every platform.
+  for (const value of ['feature~1', 'feature^', 'Feature']) {
+    const r = runIntegrate(['--branch', value], PRIMARY, baseEnv(PRIMARY));
+    const head = runGit(['rev-parse', 'HEAD'], PRIMARY);
+    console.log(`Part 37 (${value}) exit=${r.status} HEAD moved: ${head !== before}\n${r.stdout}${r.stderr}`);
+    try {
+      assert.strictEqual(r.status, 1, 'exit 1');
+      assert.ok(r.stderr.includes(`Error: "${value}" is not a local branch in `), `the not-a-local-branch line, got ${r.stderr}`);
+      assert.ok(!r.stdout.includes('Integrating '), 'no pick started');
+      assert.strictEqual(head, before, 'HEAD does not move');
+    } catch (err) {
+      failures.push(`${value}: ${err.message}`);
+    }
+    runGit(['reset', '-q', '--hard', before], PRIMARY);
+  }
+  assert.deepStrictEqual(failures, [], `Part 37 FAIL:\n${failures.join('\n')}`);
+  console.log('Part 37 passed: --branch refuses a revision expression with the not-a-local-branch line');
+  cleanupWorktree(PRIMARY, LINKED);
+}

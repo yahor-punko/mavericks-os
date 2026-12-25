@@ -28,6 +28,13 @@
 //   4. conflict-preserved-with-notice: a pre-existing conflicting value
 //      (not `true`) for the managed glob sub-key is left untouched, and a
 //      notice is printed rather than the value being silently overwritten.
+//   5. (T-1074) a failed read or write of .vscode/settings.json (a regular file where
+//      .vscode belongs, a directory where settings.json belongs) is reported through
+//      the installer's settings-write reporting: one "not written" line naming the
+//      file with the error code, the closing line counts it, the exit status is 1, and
+//      the later steps still run (fresh: pre-commit hook and core.hooksPath; --update:
+//      the permissions.deny entries). A malformed file keeps its warning, is not
+//      counted and leaves the exit status at 0.
 //
 // Plain node, no npm deps.
 
@@ -35,7 +42,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const {
   mergeVscodeWorktreeExclusions,
   VSCODE_WORKTREES_EXCLUDE_PATTERN,
@@ -213,6 +220,88 @@ try {
     'FAIL: --update did not (re-)seed files.exclude worktrees pattern'
   );
   console.log('Assertion 5 passed: --update merges the same VS Code exclusions into an already-bootstrapped project');
+
+  // ============================================================
+  // Assertion 6 (T-1074): a failed read or write of .vscode/settings.json is reported and
+  // the installer finishes its run. Expected values come from the acceptance criteria:
+  // one "not written" line naming .vscode/settings.json with the error code, the closing
+  // line states the count, exit status 1, no "install failed", and the steps after the
+  // merge still run.
+  // ============================================================
+  // eslint-disable-next-line no-control-regex
+  const stripAnsi = t => t.replace(/\u001b\[[0-9;]*m/g, '');
+  const runInstaller = (args) => {
+    const env = Object.assign({}, process.env, { MAVERICKS_HOME: path.join(__dirname, '..') });
+    delete env.MAVERICKS_PROJECT_ROOT;
+    const r = spawnSync('node', [INSTALL_SCRIPT, ...args, '--stale-source-ok'], { input: 'y\n', encoding: 'utf8', env });
+    if (r.error) throw r.error;
+    return { status: r.status, out: stripAnsi(r.stdout), err: stripAnsi(r.stderr) };
+  };
+  const gitRepo = (prefix) => {
+    const dir = trackedScratchDir(prefix);
+    const init = spawnSync('git', ['init', '-q', '-b', 'main', dir], { encoding: 'utf8' });
+    assert.strictEqual(init.status, 0, `git init failed: ${init.stderr}`);
+    return dir;
+  };
+  // kind 'file': .vscode is a regular file; kind 'dir': .vscode/settings.json is a directory.
+  const blockVscode = (dir, kind) => {
+    if (kind === 'file') {
+      fs.writeFileSync(path.join(dir, '.vscode'), 'not a directory\n', 'utf8');
+    } else {
+      fs.mkdirSync(path.join(dir, '.vscode', 'settings.json'), { recursive: true });
+    }
+  };
+  const assertReportedVscode = (label, r) => {
+    const named = r.out.split('\n').filter(l => l.includes('not written') && l.includes('.vscode/settings.json'));
+    assert.strictEqual(named.length, 1, `FAIL ${label}: expected exactly one not-written line naming .vscode/settings.json, got ${JSON.stringify(named)}\n${r.out}`);
+    assert.match(named[0], /\b(ENOTDIR|EISDIR)\b/, `FAIL ${label}: the line must carry the error code: ${named[0]}`);
+    const closing = r.out.split('\n').filter(l => /settings file write\(s\) failed/.test(l));
+    assert.strictEqual(closing.length, 1, `FAIL ${label}: expected exactly one closing line with the count, got ${JSON.stringify(closing)}\n${r.out}`);
+    assert.match(closing[0], /\b1 settings file write\(s\) failed/, `FAIL ${label}: the closing line must count 1 failure: ${closing[0]}`);
+    assert.doesNotMatch(r.err, /install failed/, `FAIL ${label}: the run must reach its closing line, not abort: ${r.err}`);
+    assert.strictEqual(r.status, 1, `FAIL ${label}: exit status must be 1, got ${r.status}`);
+  };
+
+  for (const kind of ['file', 'dir']) {
+    // fresh install: the later steps (hook files, core.hooksPath) must still run
+    const freshBlocked = gitRepo('mavp-vscode-blocked-fresh-');
+    blockVscode(freshBlocked, kind);
+    const rf = runInstaller([freshBlocked]);
+    assertReportedVscode(`fresh, ${kind}`, rf);
+    assert.ok(fs.existsSync(path.join(freshBlocked, '.claude', 'hooks', 'pre-commit')), `FAIL fresh, ${kind}: .claude/hooks/pre-commit was not installed after the failed VS Code write`);
+    const hp = spawnSync('git', ['config', 'core.hooksPath'], { cwd: freshBlocked, encoding: 'utf8' });
+    assert.strictEqual(hp.stdout.trim(), '.claude/hooks/', `FAIL fresh, ${kind}: core.hooksPath was not set`);
+
+    // --update: the steps after the merge (permissions backfill and deny rules) must still run
+    const updBlocked = gitRepo('mavp-vscode-blocked-update-');
+    const boot = runInstaller([updBlocked]);
+    assert.strictEqual(boot.status, 0, `bootstrap install exited ${boot.status}: ${boot.out}${boot.err}`);
+    fs.rmSync(path.join(updBlocked, '.vscode'), { recursive: true, force: true });
+    blockVscode(updBlocked, kind);
+    const sharedPath = path.join(updBlocked, '.claude', 'settings.json');
+    const shared = JSON.parse(fs.readFileSync(sharedPath, 'utf8'));
+    if (shared.permissions) delete shared.permissions.deny;
+    fs.writeFileSync(sharedPath, JSON.stringify(shared, null, 2) + '\n', 'utf8');
+    const ru = runInstaller(['--update', updBlocked]);
+    assertReportedVscode(`--update, ${kind}`, ru);
+    const sharedAfter = JSON.parse(fs.readFileSync(sharedPath, 'utf8'));
+    assert.ok(sharedAfter.permissions && Array.isArray(sharedAfter.permissions.deny) && sharedAfter.permissions.deny.length > 0,
+      `FAIL --update, ${kind}: permissions.deny entries are missing from .claude/settings.json after the failed VS Code write`);
+  }
+  console.log('Assertion 6 passed: a failed .vscode/settings.json read or write is reported, counted, exits 1, and the run finishes its remaining steps');
+
+  // Malformed and non-object files keep their warning: not counted, exit status unchanged.
+  for (const [label, body] of [['malformed JSON', '{ not json'], ['non-object JSON', '[1, 2]']]) {
+    const dir = gitRepo('mavp-vscode-malformed-');
+    fs.mkdirSync(path.join(dir, '.vscode'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.vscode', 'settings.json'), body, 'utf8');
+    const r = runInstaller([dir]);
+    assert.strictEqual(r.status, 0, `FAIL ${label}: exit status must stay 0, got ${r.status}\n${r.out}${r.err}`);
+    assert.ok(/WARNING:.*\.vscode\/settings\.json is (malformed JSON|not a JSON object)/.test(r.out), `FAIL ${label}: the existing warning is missing\n${r.out}`);
+    assert.doesNotMatch(r.out, /not written|settings file write\(s\) failed/, `FAIL ${label}: must not be counted as a failed write\n${r.out}`);
+    assert.strictEqual(fs.readFileSync(path.join(dir, '.vscode', 'settings.json'), 'utf8'), body, `FAIL ${label}: the file must be left as written`);
+  }
+  console.log('Assertion 6b passed: a malformed or non-object .vscode/settings.json keeps its warning, is not counted, exit 0');
 
   console.log('\nAll T-577 VS Code worktree-exclusion assertions passed.');
 } finally {

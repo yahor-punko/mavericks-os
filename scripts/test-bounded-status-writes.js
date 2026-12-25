@@ -27,6 +27,8 @@ const { spawnSync, spawn } = require('node:child_process');
 
 const SCRIPTS_DIR = __dirname;
 const UPDATE_STATUS_PATH = path.join(SCRIPTS_DIR, 'mavp-operator-update-status.js');
+const SET_STATUS_PATH = path.join(SCRIPTS_DIR, 'mavp-operator-set-status.js');
+const RESCOPE_TASK_PATH = path.join(SCRIPTS_DIR, 'mavp-operator-rescope-task.js');
 const MERGE_TASK_PATH = path.join(SCRIPTS_DIR, 'mavp-operator-merge-task.js');
 const NODE_BIN = process.execPath;
 
@@ -36,6 +38,12 @@ function writeUtf8(p, c) { fs.writeFileSync(p, c, 'utf8'); }
 function runUpdateStatus(args, cwd) {
   const env = { ...process.env, MAVERICKS_PROJECT_ROOT: cwd };
   const result = spawnSync(NODE_BIN, [UPDATE_STATUS_PATH, ...args], { cwd, env, encoding: 'utf8' });
+  return { status: result.status, output: `${result.stdout || ''}${result.stderr || ''}` };
+}
+
+function runScript(script, args, cwd) {
+  const env = { ...process.env, MAVERICKS_PROJECT_ROOT: cwd };
+  const result = spawnSync(NODE_BIN, [script, ...args], { cwd, env, encoding: 'utf8' });
   return { status: result.status, output: `${result.stdout || ''}${result.stderr || ''}` };
 }
 
@@ -327,7 +335,209 @@ ${archivedBlock}`);
 }
 }
 
+// ---------------------------------------------------------------------------
+// T-1111 — a move from a closed status to an open one is refused for a task that
+// sits outside the active sections: it would stay where nobody sees it.
+// ---------------------------------------------------------------------------
+function block(id, status, title) {
+  return `### ${id} — ${title || 'Fixture task'}
+- **Status:** ${status}
+- **Owner role:** developer
+- **Repo:** mavericks
+- **Verification type:** artifact
+- **Evidence:** artifact: fixture.md
+`;
+}
+
+/** A fixture from [heading, blocks] pairs, one list per artifact. */
+function sectionFixture(backlogSections, statusSections) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't1111-'));
+  const render = (title, sections) => `# ${title}\n\n` + sections.map(([heading, blocks]) => `${heading}\n\n${blocks.join('\n')}`).join('\n');
+  writeUtf8(path.join(dir, 'BACKLOG.md'), render('BACKLOG', backlogSections));
+  writeUtf8(path.join(dir, 'TASK_STATUS.md'), render('TASK_STATUS', statusSections));
+  return dir;
+}
+
+function readBoth(dir) {
+  return [readUtf8(path.join(dir, 'BACKLOG.md')), readUtf8(path.join(dir, 'TASK_STATUS.md'))];
+}
+
+/** A task deferred with the documented command, from the active sections. */
+function rescopeDeferredFixture() {
+  const dir = sectionFixture(
+    [['## Active Wave', [block('T-100', 'planned')]]],
+    [['## Active tasks', [block('T-100', 'planned')]]]
+  );
+  const r = runScript(RESCOPE_TASK_PATH, ['T-100', '--status', 'deferred'], dir);
+  assert.notStrictEqual(r.status, 1, `T-1111 setup FAIL: --rescope-task refused:\n${r.output}`);
+  return dir;
+}
+
+/** The same state built by hand: an archived wave heading and Deferred tasks. */
+function handArchivedFixture(status = 'deferred') {
+  return sectionFixture(
+    [['## Active Wave', []], ['## Wave 3 — Archived', [block('T-100', status)]]],
+    [['## Active tasks', []], ['## Deferred tasks', [block('T-100', status)]]]
+  );
+}
+
+function runStrandedGroups() {
+  const failures = [];
+  const commands = { '--set-status': SET_STATUS_PATH, '--update-status': UPDATE_STATUS_PATH };
+  const fixtures = { 'deferred with --rescope-task': rescopeDeferredFixture, 'archived by hand': handArchivedFixture };
+  for (const [command, script] of Object.entries(commands)) {
+    for (const [label, build] of Object.entries(fixtures)) {
+      const dir = build();
+      const before = readBoth(dir);
+      const r = runScript(script, ['T-100', 'planned'], dir);
+      const after = readBoth(dir);
+      const headingAbove = (md) => md.slice(0, md.indexOf('### T-100')).match(/^## .*$/gm).pop();
+      console.log(`T-1111 ${command} planned (${label}) exit=${r.status}; BACKLOG under "${headingAbove(after[0])}", TASK_STATUS under "${headingAbove(after[1])}"\n${r.output}`);
+      try {
+        assert.strictEqual(r.status, 1, 'exit 1');
+        assert.deepStrictEqual(after, before, 'both files byte-identical');
+        const [heading, file] = label === 'archived by hand' ? ['## Wave 3 — Archived', 'BACKLOG.md'] : ['## Deferred Tasks', 'BACKLOG.md'];
+        const line = `REFUSED: T-100 is deferred and sits under "${heading}" in ${file} and "## Deferred tasks" in TASK_STATUS.md, outside the active sections; nothing was written. Reopen it with: ./scripts/mavp-operator --rescope-task T-100 --status planned`;
+        assert.strictEqual(refusedLines(r.output).join('\n'), line, 'the refusal line');
+        assert.ok(!/Validator/.test(r.output), 'the validator is not run');
+      } catch (err) {
+        failures.push(`${command} (${label}): ${err.message.split('\n')[0]}`);
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  assert.deepStrictEqual(failures, [], `T-1111 FAIL:\n${failures.join('\n')}`);
+  console.log('Group F passed: --set-status and --update-status refuse to reopen a task outside the active sections');
+}
+
+function refusedLines(output) {
+  return output.replace(/\x1b\[\d+m/g, '').split('\n').filter((l) => l.startsWith('REFUSED:'));
+}
+
+function expectRefused(label, dir, script, args, expected) {
+  const before = readBoth(dir);
+  const r = runScript(script, args, dir);
+  console.log(`T-1111 refused (${label}) exit=${r.status}\n${refusedLines(r.output).join('\n')}`);
+  assert.strictEqual(r.status, 1, `T-1111 FAIL (${label}): exit 1, got ${r.status}:\n${r.output}`);
+  assert.deepStrictEqual(readBoth(dir), before, `T-1111 FAIL (${label}): both files byte-identical`);
+  assert.deepStrictEqual(refusedLines(r.output), expected, `T-1111 FAIL (${label}): the refusal lines`);
+  assert.ok(!/Validator/.test(r.output), `T-1111 FAIL (${label}): the validator is not run`);
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+function expectMoved(label, dir, script, args, exit = 0) {
+  const r = runScript(script, args, dir);
+  const [id, target] = args;
+  console.log(`T-1111 not refused (${label}) exit=${r.status}`);
+  assert.strictEqual(r.status, exit, `T-1111 FAIL (${label}): exit ${exit}, got ${r.status}:\n${r.output}`);
+  assert.deepStrictEqual(refusedLines(r.output), [], `T-1111 FAIL (${label}): no refusal line`);
+  const backlog = readUtf8(path.join(dir, 'BACKLOG.md'));
+  assert.ok(backlog.includes(block(id, target)), `T-1111 FAIL (${label}): ${id} is ${target} in BACKLOG.md:\n${backlog}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+function refusalLine(id, status, where, target) {
+  return `REFUSED: ${id} is ${status} and sits under ${where}, outside the active sections; nothing was written. Reopen it with: ./scripts/mavp-operator --rescope-task ${id} --status ${target}`;
+}
+
+/** A batch: T-100 and T-101 stranded in different ways, T-200 planned and active. */
+function batchFixture() {
+  return sectionFixture(
+    [
+      ['## Active Wave', [block('T-200', 'planned'), block('T-101', 'deprecated')]],
+      ['## Wave 3 — Archived \u202e', [block('T-100', 'merged')]],
+    ],
+    [
+      ['## Active tasks', [block('T-200', 'planned'), block('T-100', 'merged')]],
+      ['## Recently completed tasks', [block('T-101', 'deprecated')]],
+    ]
+  );
+}
+
+function runReopenInputs() {
+  const archived = '"## Wave 3 — Archived \\u202e" in BACKLOG.md';
+  const completed = '"## Recently completed tasks" in TASK_STATUS.md';
+
+  expectRefused('a batch with one stranded task and one planned task', batchFixture(), SET_STATUS_PATH,
+    ['T-100,T-200', 'in_progress'], [refusalLine('T-100', 'merged', archived, 'in_progress')]);
+  // Only the entry is outside for T-101; only the block is outside for T-100.
+  expectRefused('every stranded task of a batch is listed once', batchFixture(), SET_STATUS_PATH,
+    ['T-100,T-101,T-100,T-200', 'qa_passed'],
+    [refusalLine('T-100', 'merged', archived, 'qa_passed'), refusalLine('T-101', 'deprecated', completed, 'qa_passed')]);
+  expectRefused('--from that matches', batchFixture(), SET_STATUS_PATH,
+    ['T-101', 'planned', '--from', 'deprecated'], [refusalLine('T-101', 'deprecated', completed, 'planned')]);
+  // A task --from skips is not counted: the other one moves.
+  expectMoved('--from skips the stranded task', batchFixture(), SET_STATUS_PATH, ['T-200', 'in_progress', '--from', 'planned']);
+  {
+    const dir = batchFixture();
+    const r = runScript(SET_STATUS_PATH, ['T-200,T-100', 'in_progress', '--from', 'planned'], dir);
+    assert.strictEqual(r.status, 0, `T-1111 FAIL (--from in a batch): exit 0:\n${r.output}`);
+    assert.deepStrictEqual(refusedLines(r.output), []);
+    assert.ok(readUtf8(path.join(dir, 'BACKLOG.md')).includes(block('T-200', 'in_progress')));
+    assert.ok(readUtf8(path.join(dir, 'BACKLOG.md')).includes(block('T-100', 'merged')));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const commands = { '--set-status': SET_STATUS_PATH, '--update-status': UPDATE_STATUS_PATH };
+  // One block for T-100 under the two given headings; the active sections always exist.
+  const active = (backlogHeading, statusHeading, status) => sectionFixture(
+    [...(backlogHeading.startsWith('## Active Wave') ? [] : [['## Active Wave', []]]), [backlogHeading, [block('T-100', status)]]],
+    [...(statusHeading === '## Active tasks' ? [] : [['## Active tasks', []]]), [statusHeading, [block('T-100', status)]]]
+  );
+  const inActive = (status) => active('## Active Wave — Wave 4', '## Active tasks', status);
+  for (const [command, script] of Object.entries(commands)) {
+    expectMoved(`${command}: deferred, still in the active sections`, inActive('deferred'), script, ['T-100', 'planned']);
+    expectMoved(`${command}: merged under an archived wave, to deployed_dev`, active('## Wave 3 — Archived', '## Recently completed tasks', 'merged'), script, ['T-100', 'deployed_dev']);
+    expectMoved(`${command}: in_progress under parked headings`, active('## Wave 3 — Parked', '## Parked tasks (Wave 3)', 'in_progress'), script, ['T-100', 'planned']);
+    // A parked section counts as active even for a closed task.
+    expectMoved(`${command}: deferred under parked headings`, active('## Wave 3 — Parked', '## Parked tasks (Wave 3)', 'deferred'), script, ['T-100', 'planned']);
+    // An open status outside the active sections is not a reopen.
+    expectMoved(`${command}: in_progress under an archived wave`, active('## Wave 3 — Archived', '## Recently completed tasks', 'in_progress'), script, ['T-100', 'planned']);
+    expectMoved(`${command}: planned, in the Active Wave`, inActive('planned'), script, ['T-100', 'in_progress']);
+    // The validator reports the missing entry as repair required after the write.
+    expectMoved(`${command}: no TASK_STATUS.md entry`, sectionFixture([['## Active Wave', [block('T-100', 'deferred')]]], [['## Active tasks', []]]), script, ['T-100', 'planned'], command === '--set-status' ? 2 : 1);
+  }
+  // --set-status alone accepts deferred and deprecated.
+  expectMoved('deferred under Deferred Tasks, to deprecated', handArchivedFixture(), SET_STATUS_PATH, ['T-100', 'deprecated']);
+  console.log('Group G passed: the refusal counts each task once, honours --from and leaves the other moves as they were');
+}
+
+/**
+ * A closed status with a capital letter or trailing text is read by its leading
+ * word in lower case, so it is refused like the plain spelling.
+ */
+function runSpelledStatusInputs() {
+  const where = '"## Wave 3 — Archived" in BACKLOG.md and "## Deferred tasks" in TASK_STATUS.md';
+  const closed = [['deferred (until wave 3)', 'deferred'], ['Deferred', 'deferred'], ['merged \u2713', 'merged']];
+  const open = ['in_progress (was deferred)', 'Planned (deferred until wave 3)'];
+  const failures = [];
+  const commands = { '--set-status': SET_STATUS_PATH, '--update-status': UPDATE_STATUS_PATH };
+  for (const [command, script] of Object.entries(commands)) {
+    for (const [spelled, word] of closed) {
+      try {
+        expectRefused(`${command}: status written "${spelled}"`, handArchivedFixture(spelled), script,
+          ['T-100', 'planned'], [refusalLine('T-100', word, where, 'planned')]);
+      } catch (err) {
+        failures.push(`${command} "${spelled}": ${err.message.split('\n')[0]}`);
+      }
+    }
+    for (const spelled of open) {
+      try {
+        expectMoved(`${command}: open status written "${spelled}"`, handArchivedFixture(spelled), script, ['T-100', 'in_progress']);
+      } catch (err) {
+        failures.push(`${command} "${spelled}": ${err.message.split('\n')[0]}`);
+      }
+    }
+  }
+  assert.deepStrictEqual(failures, [], `T-1111 FAIL:\n${failures.join('\n')}`);
+  console.log('Group H passed: the refusal reads a closed status by its leading word in lower case');
+}
+
 runGroupsDE().then(() => {
+  runStrandedGroups();
+  runReopenInputs();
+  runSpelledStatusInputs();
+}).then(() => {
   console.log('\nAll T-609 assertions passed.');
 }).catch((err) => {
   console.error(err);

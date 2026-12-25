@@ -152,6 +152,7 @@ depends_on: —
 verification_type: runtime
 problem: Fixture problem.
 acceptance_criteria: Fixture criteria.
+repo: fixture-repo
 <!-- mavp-decomposition-end -->`;
 
   return fresh.applyDecompositionFromString(input).then(() => {

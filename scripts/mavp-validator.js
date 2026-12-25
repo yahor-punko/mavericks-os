@@ -63,7 +63,10 @@ const {
   parseModuleRegistryFromText,
   readFileAtRevision,
   handleHelpFlag,
-  MUST_READ_EXCLUDED_PATHS,
+  // T-1056: the verified_at containment test is defined once in the lib; this
+  // check and the --set-status keep rule both call it.
+  resolveRepoCommit,
+  isCommitCoveredByVerified,
 } = require('./mavp-operator-lib');
 
 /**
@@ -206,6 +209,33 @@ function getFieldMultiline(block, fieldLabel) {
     if (content) collected.push(content);
   }
   return collected.length ? collected.join('\n') : null;
+}
+
+// T-1065: the ux reader. getFieldMultiline() ends the Evidence text at the next
+// top-level bold-label bullet, so ux evidence written as its own list item
+// (`- **ux:** <content>`) right under the Evidence line is cut off and was never
+// seen by the ux checks. This returns the Evidence text followed by one
+// `ux: <content>` line per such item of THIS block (a task's rawBlock ends at its
+// own heading, so another task's item is never read). An item with nothing after
+// the label adds nothing; `- **linux:**` and every other label never match. Only the ux checks
+// (ux_evidence_missing, verified_at_missing, the verified_at read of
+// evidence_not_on_final_commit) call it; getFieldMultiline() and the Evidence
+// text every other check reads are unchanged. Returns null when there is neither.
+const UX_LIST_ITEM_RE = /^- \*\*ux:\*\*[ \t]*(.*)$/i;
+
+function getUxEvidenceText(block) {
+  const evidence = getFieldMultiline(block, 'Evidence');
+  const items = [];
+  for (const line of block.split(/\r?\n/)) {
+    const match = line.match(UX_LIST_ITEM_RE);
+    if (!match) continue;
+    const content = match[1].trim();
+    if (content) items.push(`ux: ${content}`);
+  }
+  const parts = [];
+  if (evidence) parts.push(evidence);
+  parts.push(...items);
+  return parts.length ? parts.join('\n') : null;
 }
 
 function parseTaskBlock({ block, source, sourceSection }) {
@@ -1335,15 +1365,15 @@ function checkUxGate(backlogRecords, taskStatusRecords) {
     if (requiresUx && UX_EVIDENCE_REQUIRED_STATUSES.has(record.status)) {
       const tsRecord = (taskStatusIndex.get(record.taskId) || [])[0] || null;
       if (!tsRecord) continue;
-      const evidence = getFieldMultiline(tsRecord.rawBlock, 'Evidence');
+      const evidence = getUxEvidenceText(tsRecord.rawBlock);
       if (!evidence || !UX_EVIDENCE_TOKEN.test(evidence)) {
         findings.push(
           createFinding({
             checkName: 'ux_evidence_missing',
             taskId: record.taskId,
-            message: `${record.taskId} has Requires ux: true and status ${record.status} but evidence has no ux: line (accepted label forms: "ux: <content>" or bold "**ux:** <content>")`,
+            message: `${record.taskId} has Requires ux: true and status ${record.status} but evidence has no ux: line (accepted label forms: "ux: <content>" or bold "**ux:** <content>" inside the Evidence text, or a top-level list item "- **ux:** <content>" directly under the Evidence line)`,
             repairTarget: 'TASK_STATUS.md',
-            suggestedAction: 'Add "ux: <pass|needs_fix> frames: <id> viewed: <n img>/<m txt>/<k unopened>" (the label may also be written bold as "**ux:**") to the evidence field recording the UX review outcome. The label must be followed by content.',
+            suggestedAction: 'Add "ux: <pass|needs_fix> frames: <id> viewed: <n img>/<m txt>/<k unopened>" (the label may also be written bold as "**ux:**", and the line may stand as a list item of its own, "- **ux:** <content>", directly under the Evidence line) to the evidence field recording the UX review outcome. The label must be followed by content.',
           })
         );
       }
@@ -1375,7 +1405,7 @@ function checkVerifiedAtMissing(backlogRecords, taskStatusRecords) {
 
     const tsRecord = (taskStatusIndex.get(record.taskId) || [])[0] || null;
     if (!tsRecord) continue;
-    const evidence = getFieldMultiline(tsRecord.rawBlock, 'Evidence');
+    const evidence = getUxEvidenceText(tsRecord.rawBlock);
     if (extractVerifiedAtHashes(evidence).length === 0) {
       findings.push(
         createFinding({
@@ -2466,7 +2496,8 @@ function checkEvidenceNotOnFinalCommit({ activeRecords, root, repoMap, backlogAn
     }
 
     const evidence = getFieldMultiline(record.rawBlock, 'Evidence');
-    const verifiedHashes = [...new Set(extractVerifiedAtHashes(evidence))];
+    // T-1065: a verified_at token written inside a `- **ux:**` list item counts like the inline form.
+    const verifiedHashes = [...new Set(extractVerifiedAtHashes(getUxEvidenceText(record.rawBlock)))];
     if (verifiedHashes.length === 0) continue;
 
     const commitHashes = [];
@@ -2490,18 +2521,7 @@ function checkEvidenceNotOnFinalCommit({ activeRecords, root, repoMap, backlogAn
   // containment cannot be judged soundly; stand down with no finding.
   if (isShallowRepository(root)) return [];
 
-  const resolveCommit = (hash) => {
-    const result = runGit(root, ['rev-parse', '--verify', '--quiet', `${hash}^{commit}`]);
-    return result.status === 0 && result.stdout.trim() ? result.stdout.trim() : null;
-  };
-
-  const stateOnlyPaths = new Set(MUST_READ_EXCLUDED_PATHS);
-  const differsOnlyInStateFiles = (a, b) => {
-    const diff = runGit(root, ['diff', '--name-only', '-z', a, b]);
-    if (diff.status !== 0) return false;
-    const names = diff.stdout.split('\0').filter(Boolean);
-    return names.every((name) => stateOnlyPaths.has(name));
-  };
+  const resolveCommit = (hash) => resolveRepoCommit(root, hash);
 
   const findings = [];
   for (const { record, verifiedHashes, commitHashes } of candidates) {
@@ -2529,12 +2549,7 @@ function checkEvidenceNotOnFinalCommit({ activeRecords, root, repoMap, backlogAn
       const fullCommit = resolveCommit(commit);
       if (!fullCommit) continue; // an unresolvable commit entry is commit_unreachable's business
 
-      const contained = resolvedVerified.some(({ full }) => {
-        const ancestry = runGit(root, ['merge-base', '--is-ancestor', fullCommit, full]);
-        if (ancestry.status === 0) return true; // C equals V or is an ancestor of V
-        if (ancestry.status !== 1) return true; // git error — stand down rather than guess
-        return differsOnlyInStateFiles(full, fullCommit);
-      });
+      const contained = resolvedVerified.some(({ full }) => isCommitCoveredByVerified(root, fullCommit, full));
       if (contained) continue;
 
       const verifiedList = resolvedVerified.map(({ token }) => token).join(', ');
@@ -3968,6 +3983,7 @@ module.exports = {
   getExitCode,
   getField,
   getFieldMultiline,
+  getUxEvidenceText,
   getOperatorTakeaway,
   getOverallResultLabel,
   getSectionContent,

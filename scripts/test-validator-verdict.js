@@ -281,7 +281,7 @@ const NOT_RUN_LINE = /Validator did not run \(ended with exit status 1 but did n
 const FORBIDDEN_AFTER_NOT_RUN = /Validator: healthy|Validator: drifting|Validator passed|Validator exit \d|Validator: repair required|✓ Validator passed — artifacts in sync|Validator issues/;
 const decomposition =
   '<!-- mavp-decomposition-start -->\ntitle: One more task\nowner_role: developer\nverification_type: unit\n' +
-  'problem: P.\nacceptance_criteria: C.\n<!-- mavp-decomposition-end -->\n';
+  'problem: P.\nacceptance_criteria: C.\nrepo: fixture\n<!-- mavp-decomposition-end -->\n';
 
 (async () => {
   // close-session: nothing written, nothing committed, no drifting or healthy line.

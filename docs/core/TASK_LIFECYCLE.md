@@ -47,6 +47,14 @@ These statuses are optional. Projects without explicit deploy contours stay on `
 - The optional evidence key `deploy_verified_at: <hash>` records the commit this run covered (see "Evidence format").
 - No mechanical check enforces this rule. No ledger field names the deployed commit, so the validator cannot compare the commit a deploy applied with the commit a pass ran on. The rule rests on the deploy pipeline and on the Main Agent's routing.
 
+**Rollout steps are project code.** The steps that roll a task out to production belong to the project's own pipeline, and they are kept in the project repository, not in a session scratch folder:
+
+- They live as tracked scripts in the project repository, written by a developer task through the architect gate and the normal lifecycle, like any other code.
+- A rollout script takes the task, or the result that task expects, as its input and never holds one task's values as constants; a script that compares against another task's expected result is wrong for every task but that one.
+- What one task's rollout expects is declared in that task's acceptance criteria, not in the script.
+- A scratch helper that is needed a second time is registered as a task before the session closes, because the session scratch folder can be cleared at any time and takes the helper with it.
+- The framework ships no rollout command, because the steps belong to each project's pipeline; the framework owns no deploy pipeline.
+
 A task whose deliverable reaches users outside any deploy contour (for example an adopter's catalog-distributed plugin) can declare the BACKLOG-only field `- **Deploy:** none`; it is then excluded from every deploy-pending surface (`deploy_queue`, the pending-deploy lists in `--snapshot`, the dashboard and the new-task warnings, and the close-session deploy label reads `— без деплоя`) at any `deploy_contours` value. The field is reporting-only: it never gates a transition, and `Hold:` (time-bounded) and `Prod prerequisites:` (what a deploy needs) remain distinct.
 
 ## Flow with UX review (requires_ux: true)
@@ -295,7 +303,7 @@ Each task in BACKLOG.md must declare a `verification_type`:
 All evidence fields use the format `key: value` (lowercase key, colon-space separator).
 
 Required when `merged`:
-- `commit: <git-hash>` — the commit hash that delivers this task
+- `commit: <git-hash>` — the commit hash that delivers this task: the task's own commit, never the commit a deploy applied (a deploy commit is recorded as `deploy_verified_at`, below). `--set-status --commit` keeps that commit when a `verified_at` hash covers it and the new hash does not, unless `--replace-commit` is given (see `### --set-status` in `docs/core/OPERATOR_COMMANDS.md`).
 
 Optional fields:
 - `branch: <branch-name>` — branch merged (e.g. `main`, `develop`)

@@ -11,7 +11,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert');
 const os = require('node:os');
-const { spawnSync } = require('node:child_process');
+const { spawnSync, execFileSync } = require('node:child_process');
+
+const { getFieldMultiline, extractCommitEntriesFromEvidence } = require('./mavp-validator.js');
 
 const VALIDATOR_PATH = path.join(__dirname, 'mavp-validator.js');
 
@@ -24,7 +26,8 @@ function backlogBlock({ id, status, verification, requiresLine, extra = '' }) {
 ${requiresLine ? `${requiresLine}\n` : ''}${extra}`;
 }
 
-function taskStatusBlock({ id, status, evidence }) {
+// after: raw lines appended right under the Evidence line (T-1065 list-item forms).
+function taskStatusBlock({ id, status, evidence, after = '' }) {
   return `### ${id} — Fixture task ${id}
 - **Status:** ${status}
 - **Owner:** developer
@@ -32,7 +35,7 @@ function taskStatusBlock({ id, status, evidence }) {
 - **Repo:** fixture-repo
 - **Last verified by:** —
 - **Evidence:** ${evidence}
-- **Notes:** —
+${after ? `${after}\n` : ''}- **Notes:** —
 `;
 }
 
@@ -228,6 +231,143 @@ for (const [label, evidence] of [['requires_ux', 'requires_ux: true'], ['flux', 
     ],
   });
   assert.strictEqual(count(out, 'visual_without_ux'), 0, `case 7b: deferred/superseded fired:\n${out}`);
+}
+
+// ---------------------------------------------------------------------------
+// T-1065 - ux evidence written as its own top-level list item under Evidence.
+// Expected values come from the acceptance criteria, not from observed output.
+// ---------------------------------------------------------------------------
+const UX_ITEM = '- **ux:** pass frames: f1 viewed: 2 img/0 txt/0 unopened';
+const qaPassedUx = () => [uxTask('qa_passed')];
+
+// Criterion 1: Evidence holds a commit, the next line is the bold-ux list item -> no finding.
+{
+  const { out } = runFixture({
+    activeBlocks: qaPassedUx(),
+    taskStatusBlocks: [taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence: 'commit: abc1234', after: UX_ITEM })],
+  });
+  assert.strictEqual(count(out, 'ux_evidence_missing'), 0, `T-1065 (1): list-item ux evidence must not fire:\n${out}`);
+}
+
+// Criterion 2: the finding stays for each negative shape.
+for (const [label, after, other] of [
+  ['empty list item', '- **ux:**', null],
+  ['empty list item with trailing spaces', '- **ux:**   ', null],
+  ['bold linux label', '- **linux:** pass frames: f1', null],
+  ['plain Requires ux field', '- **Requires ux:** true', null],
+  ['item standing in another task block', '', '- **ux:** pass frames: f1'],
+]) {
+  const blocks = [taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence: 'commit: abc1234', after })];
+  if (other) blocks.push(taskStatusBlock({ id: 'T-902', status: 'qa_passed', evidence: 'commit: abc1234', after: other }));
+  const { out } = runFixture({ activeBlocks: qaPassedUx(), taskStatusBlocks: blocks });
+  assert.strictEqual(count(out, 'ux_evidence_missing'), 1, `T-1065 (2) ${label}: expected one ux_evidence_missing:\n${out}`);
+}
+// The same item placed in the block of the task that is NOT requires-ux does not reach the requires-ux task.
+{
+  const { out } = runFixture({
+    activeBlocks: [uxTask('qa_passed'), backlogBlock({ id: 'T-902', status: 'qa_passed', verification: 'runtime' })],
+    taskStatusBlocks: [
+      taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence: 'commit: abc1234' }),
+      taskStatusBlock({ id: 'T-902', status: 'qa_passed', evidence: 'commit: abc1234', after: UX_ITEM }),
+    ],
+  });
+  assert.strictEqual(count(out, 'ux_evidence_missing'), 1, `T-1065 (2) neighbour block: expected exactly one ux_evidence_missing (T-901):\n${out}`);
+}
+
+// Criterion 3: the three forms accepted today still pass, including an indented sub-bullet.
+for (const [label, evidence, after] of [
+  ['plain inline', 'commit: abc1234 ux: pass frames: f1', ''],
+  ['bold inline', 'commit: abc1234 **ux:** pass frames: f1', ''],
+  ['indented sub-bullet', 'commit: abc1234', '  - **ux:** pass frames: f1'],
+  ['indented plain sub-bullet', 'commit: abc1234', '  - ux: pass frames: f1'],
+]) {
+  const { out } = runFixture({
+    activeBlocks: qaPassedUx(),
+    taskStatusBlocks: [taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence, after })],
+  });
+  assert.strictEqual(count(out, 'ux_evidence_missing'), 0, `T-1065 (3) ${label}: must not fire:\n${out}`);
+}
+
+// Criterion 4: every other check that reads the ux line gives the same verdict for both forms.
+// The validator's ux-line readers (grep of getUxEvidenceText): ux_evidence_missing (above),
+// verified_at_missing, and the verified_at read of evidence_not_on_final_commit.
+function verdictsFor(evidence, after) {
+  const { out } = runFixture({
+    activeBlocks: qaPassedUx(),
+    taskStatusBlocks: [taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence, after })],
+  });
+  return { ux: count(out, 'ux_evidence_missing'), vam: count(out, 'verified_at_missing') };
+}
+{
+  // verified_at_missing: token inside the ux item vs inside the inline ux text.
+  const inline = verdictsFor('commit: abc1234 ux: pass frames: f1 verified_at: abc1234', '');
+  const item = verdictsFor('commit: abc1234', '- **ux:** pass frames: f1 verified_at: abc1234');
+  assert.deepStrictEqual(inline, { ux: 0, vam: 0 }, 'T-1065 (4) verified_at_missing inline form must pass');
+  assert.deepStrictEqual(item, inline, 'T-1065 (4) verified_at_missing: list-item form must give the inline verdict');
+  // Negative twin: no token anywhere -> the finding stays for both forms.
+  const inlineNo = verdictsFor('commit: abc1234 ux: pass frames: f1', '');
+  const itemNo = verdictsFor('commit: abc1234', UX_ITEM);
+  assert.deepStrictEqual(inlineNo, { ux: 0, vam: 1 }, 'T-1065 (4) verified_at_missing inline without token must fire');
+  assert.deepStrictEqual(itemNo, inlineNo, 'T-1065 (4) verified_at_missing: list-item form without token must fire like inline');
+  // A deploy_verified_at token in the item does not satisfy it, same as inline.
+  const itemDeploy = verdictsFor('commit: abc1234', '- **ux:** pass deploy_verified_at: abc1234');
+  assert.deepStrictEqual(itemDeploy, { ux: 0, vam: 1 }, 'T-1065 (4) deploy_verified_at in the item must not satisfy verified_at_missing');
+}
+
+// evidence_not_on_final_commit: real git repo; V precedes a later content commit C.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't1065-final-'));
+  const cfg = path.join(tmp, 'empty-gitconfig');
+  fs.writeFileSync(cfg, '', 'utf8');
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (args) => execFileSync('git', args, { cwd: tmp, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git(['init', '-q', '-b', 'main']);
+  git(['config', 'user.email', 'fixture@example.invalid']);
+  git(['config', 'user.name', 'Test Fixture']);
+  const commit = (text) => {
+    fs.writeFileSync(path.join(tmp, 'src.txt'), text, 'utf8');
+    git(['add', '-A']);
+    git(['commit', '-q', '--no-verify', '-m', text.trim()]);
+    return git(['rev-parse', 'HEAD']);
+  };
+  const v = commit('verified\n');
+  const c = commit('changed after the final pass\n');
+  const runFinal = (evidence, after) => {
+    fs.writeFileSync(path.join(tmp, 'BACKLOG.md'), `# BACKLOG\n\n## Active Wave\n\n${uxTask('qa_passed')}`, 'utf8');
+    fs.writeFileSync(path.join(tmp, 'TASK_STATUS.md'), `# TASK_STATUS\n\n## Active tasks\n\n${taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence, after })}\n## Recently completed tasks\n`, 'utf8');
+    const r = spawnSync(process.execPath, [VALIDATOR_PATH, tmp, '--json'], { cwd: tmp, encoding: 'utf8', env });
+    const findings = JSON.parse(r.stdout).comparison.findings;
+    return findings.filter((f) => f.checkName === 'evidence_not_on_final_commit').length;
+  };
+  const inline = runFinal(`commit: ${c} ux: pass frames: f1 verified_at: ${v}`, '');
+  const item = runFinal(`commit: ${c}`, `- **ux:** pass frames: f1 verified_at: ${v}`);
+  assert.strictEqual(inline, 1, 'T-1065 (4) evidence_not_on_final_commit inline form: expected the one finding (commit after V)');
+  assert.strictEqual(item, inline, 'T-1065 (4) evidence_not_on_final_commit: list-item form must give the inline verdict');
+  // Clean twin: commit == V -> no finding for both forms.
+  assert.strictEqual(runFinal(`commit: ${v} ux: pass frames: f1 verified_at: ${v}`, ''), 0, 'T-1065 (4) inline clean twin');
+  assert.strictEqual(runFinal(`commit: ${v}`, `- **ux:** pass frames: f1 verified_at: ${v}`), 0, 'T-1065 (4) list-item clean twin');
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// Criterion 5: message and suggested action name the list-item form.
+{
+  const { out } = runFixture({
+    activeBlocks: qaPassedUx(),
+    taskStatusBlocks: [taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence: 'commit: abc1234' })],
+  });
+  assert.ok(count(out, 'ux_evidence_missing') === 1 && out.includes('- **ux:** <content>') && /list item/.test(out),
+    `T-1065 (5): the finding must name the list-item form:\n${out}`);
+  const sa = out.split('\n').filter((l) => /list item/.test(l));
+  assert.ok(sa.length >= 1, 'T-1065 (5): at least one output line names the list item');
+}
+
+// Criterion 6: the Evidence text read by non-ux checks is unchanged for a block holding such an item.
+{
+  const block = taskStatusBlock({ id: 'T-901', status: 'qa_passed', evidence: 'commit: abc1234 docs: docs/FOO.md', after: '- **ux:** pass commit: deadbee1 frames: f1' });
+  const evidence = getFieldMultiline(block, 'Evidence');
+  assert.strictEqual(evidence, 'commit: abc1234 docs: docs/FOO.md', `T-1065 (6): Evidence text must stop before the ux item, got ${JSON.stringify(evidence)}`);
+  assert.deepStrictEqual(extractCommitEntriesFromEvidence(evidence).map((e) => e.hash), ['abc1234'], 'T-1065 (6): commit extraction must not see the ux item');
+  assert.ok(!evidence.includes('ux:'), 'T-1065 (6): the item must not leak into the Evidence text');
 }
 
 console.log('All T-860 ux_gate assertions passed.');

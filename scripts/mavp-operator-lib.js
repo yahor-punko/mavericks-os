@@ -69,6 +69,8 @@ function handleHelpFlag(usage, options = {}) {
  * resolved repo. Read-only reporting surfaces never pass this option and keep
  * stdout-only output, unchanged.
  *
+ * T-1112: the path, the wave and the initiative pass through safeText().
+ *
  * @param {string} root - Absolute path to the project root being operated on.
  * @param {{mutating?: boolean}} [options] - Set mutating:true from mutating
  *   ritual scripts only.
@@ -98,13 +100,13 @@ function printRepoIdentityHeader(root, options = {}) {
     if (state && (state.wave !== undefined || state.initiative !== undefined)) {
       const wave = state.wave !== undefined ? state.wave : 'unknown';
       const initiative = state.initiative !== undefined ? state.initiative : 'unknown';
-      emit(`repo: ${root} | wave: ${wave} | initiative: ${initiative}`);
+      emit(`repo: ${safeText(root)} | wave: ${safeText(wave)} | initiative: ${safeText(initiative)}`);
     } else {
-      emit(`repo: ${root}`);
+      emit(`repo: ${safeText(root)}`);
     }
   } catch {
     try {
-      emit(`repo: ${root}`);
+      emit(`repo: ${safeText(root)}`);
     } catch {
       // swallow - never throw from a diagnostic header
     }
@@ -187,8 +189,9 @@ const NEVER_PROJECT_ROOT_OVERRIDE_ENV = 'MAVERICKS_ALLOW_NEVER_PROJECT_ROOT';
  *       case: the Main Agent inspects a worktree, its shell cwd persists, and
  *       the next mutating command targets the primary by absolute path — (d)
  *       fires on a correctly-targeted write, and recovery is one `cd` or the
- *       documented override. That acceptance stands for the 17 gated commands
- *       that are state-artifact rituals: those are Main-Agent-only by rule, a
+ *       documented override. (`--prune-worktrees`, gated since T-1109, is not a
+ *       state-artifact ritual; see guardMutatingRoot().) That acceptance stands
+ *       for the 17 gated commands that are state-artifact rituals: those are Main-Agent-only by rule, a
  *       worktree sub-agent's cwd is inside a linked worktree 100% of the time
  *       by construction, so ANY worktree-cwd invocation of them targeting the
  *       primary is unauthorized per se — a structural population, not a drift
@@ -209,6 +212,10 @@ const NEVER_PROJECT_ROOT_OVERRIDE_ENV = 'MAVERICKS_ALLOW_NEVER_PROJECT_ROOT';
  *       The exemption disables ONLY (d): a resolved ROOT that IS a linked
  *       worktree still refuses via (c), even for an exempt command.
  *
+ * Every "realpath" above is canonicalPath() (T-1109): on a file system that
+ * ignores case, a root or a cwd given in another letter case is the same
+ * directory, and a comparison that kept the case would not refuse it.
+ *
  * The home directory, the resolved root, and the caller's cwd are all
  * injectable via `options` so tests never need a real ~/.mavericks, a real
  * never-installed tree, or a real process-wide chdir outside a temp fixture.
@@ -224,12 +231,12 @@ const NEVER_PROJECT_ROOT_OVERRIDE_ENV = 'MAVERICKS_ALLOW_NEVER_PROJECT_ROOT';
 function checkNeverAProjectRoot(root, options = {}) {
   const homeDir = options && options.homeDir !== undefined ? options.homeDir : os.homedir();
   const callerCwd = options && options.cwd !== undefined ? options.cwd : process.cwd();
-  const resolvedRoot = safeRealpath(root);
+  const resolvedRoot = canonicalPath(root);
 
   // Discriminator (b): root resolves to $HOME/.mavericks (or injected homeDir).
   try {
     const dotMavericksPath = path.join(homeDir, '.mavericks');
-    const resolvedDotMavericks = safeRealpath(dotMavericksPath);
+    const resolvedDotMavericks = canonicalPath(dotMavericksPath);
     if (resolvedRoot === resolvedDotMavericks) {
       return { blocked: true, discriminator: 'dot_mavericks', resolvedRoot };
     }
@@ -262,7 +269,7 @@ function checkNeverAProjectRoot(root, options = {}) {
       if (!primary.bare) {
         const isLinkedMatch = worktrees
           .slice(1)
-          .some((wt) => safeRealpath(wt.path) === resolvedRoot);
+          .some((wt) => canonicalPath(wt.path) === resolvedRoot);
         if (isLinkedMatch) {
           return {
             blocked: true,
@@ -300,11 +307,11 @@ function checkNeverAProjectRoot(root, options = {}) {
       if (callerWorktrees.length > 1) {
         const primary = callerWorktrees[0];
         if (!primary.bare) {
-          const resolvedCallerToplevel = safeRealpath(callerToplevel);
+          const resolvedCallerToplevel = canonicalPath(callerToplevel);
           const callerIsLinked = callerWorktrees
             .slice(1)
-            .some((wt) => safeRealpath(wt.path) === resolvedCallerToplevel);
-          if (callerIsLinked && safeRealpath(primary.path) === resolvedRoot) {
+            .some((wt) => canonicalPath(wt.path) === resolvedCallerToplevel);
+          if (callerIsLinked && canonicalPath(primary.path) === resolvedRoot) {
             return {
               blocked: true,
               discriminator: 'caller_in_linked_worktree',
@@ -422,6 +429,12 @@ function guardReportingWrite(root, surfaceName, options = {}) {
  * checkout path; for (d) also the caller's worktree path), a one-line remedy
  * as the SECOND line, and the override env var as the LAST line (T-1026).
  *
+ * T-1109: --prune-worktrees is gated too, in the dry run and with --yes, though
+ * it is not a state-artifact ritual: it writes no artifact, it deletes worktrees
+ * and branches. It reads the task holds from BACKLOG.md in its root, and a
+ * linked worktree's own copy is stale or absent, so a run there could remove a
+ * held worktree. --worktree-report removes nothing and is not gated.
+ *
  * The override check stays FIRST, before any discriminator runs — T-743 added
  * discriminator (d) behind it without touching that ordering.
  *
@@ -446,7 +459,20 @@ function guardMutatingRoot(root, commandName, options = {}) {
     return { blocked: false };
   }
 
-  const discriminatorText = describeNeverProjectDiscriminator(check);
+  // T-1069: the refusal prints the resolved path and the primary checkout path
+  // (and, for discriminator (d), the caller's worktree path), and a directory
+  // name is author-controlled text: a line break would add a line to the
+  // refusal and an escape sequence could rewrite one. Each path goes through
+  // safeText() (control characters become visible escapes); a path with none is
+  // unchanged, so the refusal for an ordinary path is byte-identical. The
+  // refusal decision and the returned object keep the raw values.
+  const safePath = (value) => (value === undefined || value === null ? value : safeText(value));
+  const printable = {
+    ...check,
+    primaryWorktreePath: safePath(check.primaryWorktreePath),
+    callerWorktreePath: safePath(check.callerWorktreePath),
+  };
+  const discriminatorText = describeNeverProjectDiscriminator(printable);
 
   // T-1026: line order is the contract - the REFUSED line, then the remedy
   // (what to do), then the evidence lines, and the override line LAST so a
@@ -456,15 +482,19 @@ function guardMutatingRoot(root, commandName, options = {}) {
   // sub-agent inside a worktree must not run it at all (running it in the
   // primary checkout is the escape discriminator (d) exists to stop) and
   // reports the needed change instead.
+  // T-1084: the remedy also tells a coordinator whose shell stands in a worktree
+  // how to get there without moving that shell (a subshell). Fixed text only -
+  // nothing further is interpolated.
+  // T-1091: and what to do when the harness refuses that subshell too. Fixed text.
   const isWorktreeDiscriminator =
     check.discriminator === 'linked_worktree' || check.discriminator === 'caller_in_linked_worktree';
   const remedy = isWorktreeDiscriminator
-    ? `  remedy: a coordinator runs ${commandName} from the primary checkout at ${check.primaryWorktreePath}; a sub-agent working in a worktree does not run it and reports the change it needs to the coordinator.`
+    ? `  remedy: a coordinator runs ${commandName} from the primary checkout at ${printable.primaryWorktreePath}; a sub-agent working in a worktree does not run it and reports the change it needs to the coordinator. A coordinator whose shell stands in a worktree runs it from the primary checkout inside a parenthesised subshell, which leaves the shell where it is, and reads a worktree with git -C, an absolute path or a subshell instead of cd. If the harness refuses that subshell too, the coordinator stops retrying, tells the operator once that its shell stands in a worktree and that the return needs the operator's approval, and does not set the override.`
     : `  remedy: run ${commandName} from the project's own checkout, not from this tree.`;
   const messageLines = [
     `REFUSED: ${commandName} refuses to run against a never-a-project repo root.`,
     remedy,
-    `  resolved path: ${check.resolvedRoot}`,
+    `  resolved path: ${safePath(check.resolvedRoot)}`,
     `  matched discriminator: ${discriminatorText}`,
     `  override (not the fix for a wrong directory): ${NEVER_PROJECT_ROOT_OVERRIDE_ENV}=1 exists only for deliberately operating on such a tree by hand.`,
   ];
@@ -4912,6 +4942,27 @@ function isBlockFieldBoundary(line) {
 }
 
 /**
+ * The line range of a bold-paragraph field inside a block already split on
+ * newlines: `at` is the first line beginning with `prefix`, `last` the last
+ * line of the field (the boundary rule is stated at setBlockParagraphField()).
+ * Returns null when no line begins with `prefix`. Shared by the writer and by
+ * readBlockParagraphField() so the two cannot disagree on where a field ends.
+ *
+ * @param {string[]} lines
+ * @param {string} prefix - e.g. "**Problem:**"
+ * @returns {{at: number, last: number}|null}
+ */
+function paragraphFieldLineRange(lines, prefix) {
+  const at = lines.findIndex((line) => line.startsWith(prefix));
+  if (at === -1) return null;
+  let end = at + 1;
+  while (end < lines.length && !isBlockFieldBoundary(lines[end])) end++;
+  let last = end - 1;
+  while (last > at && lines[last].trim() === '') last--;
+  return { at, last };
+}
+
+/**
  * Replace (or append) a bold-paragraph field — a `**Label:** text` paragraph
  * that may span several paragraphs — inside a raw task block (T-912).
  *
@@ -4937,8 +4988,8 @@ function setBlockParagraphField(block, label, value) {
   const prefix = `**${label}:**`;
   const rendered = `${prefix} ${value}`.split('\n');
   const lines = block.split('\n');
-  const at = lines.findIndex((line) => line.startsWith(prefix));
-  if (at === -1) {
+  const range = paragraphFieldLineRange(lines, prefix);
+  if (!range) {
     if (lines.some((line) => line.startsWith(`- ${prefix}`))) {
       return setBlockField(block, label, value);
     }
@@ -4947,12 +4998,197 @@ function setBlockParagraphField(block, label, value) {
     lines.splice(last + 1, 0, '', ...rendered);
     return lines.join('\n');
   }
-  let end = at + 1;
-  while (end < lines.length && !isBlockFieldBoundary(lines[end])) end++;
-  let last = end - 1;
-  while (last > at && lines[last].trim() === '') last--;
-  lines.splice(at, last - at + 1, ...rendered);
+  lines.splice(range.at, range.last - range.at + 1, ...rendered);
   return lines.join('\n');
+}
+
+/**
+ * Read a bold-paragraph field of a raw task block as a character span, so a
+ * caller can splice inside it and leave every other character alone. Same
+ * forms and precedence as setBlockParagraphField(): the `**Label:**` paragraph
+ * first, else the `- **Label:** ...` bullet together with its indented
+ * continuation lines.
+ *
+ * @param {string} block - Raw task block starting with the task heading
+ * @param {string} label - e.g. "Acceptance criteria"
+ * @returns {{form: ('paragraph'|'bullet'), start: number, end: number, value: string}|null}
+ *   `value` is block.slice(start, end): everything after the label up to the
+ *   end of the field's last line. Null when the block has no such field.
+ */
+function readBlockParagraphField(block, label) {
+  const paragraphPrefix = `**${label}:**`;
+  const lines = block.split('\n');
+  let form = 'paragraph';
+  let prefix = paragraphPrefix;
+  let range = paragraphFieldLineRange(lines, prefix);
+  if (!range) {
+    form = 'bullet';
+    prefix = `- ${paragraphPrefix}`;
+    const at = lines.findIndex((line) => line.startsWith(prefix));
+    if (at === -1) return null;
+    let last = at;
+    while (last + 1 < lines.length && /^\s+\S/.test(lines[last + 1])) last++;
+    range = { at, last };
+  }
+  const lineOffset = (n) => lines.slice(0, n).reduce((sum, line) => sum + line.length + 1, 0);
+  const start = lineOffset(range.at) + prefix.length;
+  const end = lineOffset(range.last) + lines[range.last].length;
+  return { form, start, end, value: block.slice(start, end) };
+}
+
+// ---------------------------------------------------------------------------
+// T-1102: numbered acceptance criteria inside one field value.
+//
+// A marker is "(", digits, ")" at the start of the field or after whitespace,
+// followed by whitespace or the end of the field. A field parses only when its
+// markers start at 0 or 1, rise by one and occur once each. A criterion runs
+// from its marker to the next marker, or to the end of the field.
+// ---------------------------------------------------------------------------
+
+/** Every marker-shaped token of a text, in order: {number, token, index}. */
+function findCriterionMarkers(text) {
+  return [...String(text).matchAll(/(?<=^|\s)\((\d+)\)(?=\s|$)/g)]
+    .map((m) => ({ number: Number(m[1]), token: m[0], index: m.index }));
+}
+
+/**
+ * Parse a field value into its numbered criteria.
+ *
+ * @param {string} field
+ * @returns {{ok: true, criteria: Array<{number: number, token: string, index: number,
+ *   bodyStart: number, end: number, body: string}>} |
+ *   {ok: false, kind: ('none'|'duplicate'|'start'|'order'), markers: Array, offending: number[]}}
+ *   `end` is the offset after a criterion's last non-whitespace character and
+ *   `body` the text between the marker and `end`, without the surrounding
+ *   whitespace.
+ */
+function parseNumberedCriteria(field) {
+  const markers = findCriterionMarkers(field);
+  const fail = (kind, offending) => ({ ok: false, kind, markers, offending });
+  if (markers.length === 0) return fail('none', []);
+
+  const numbers = markers.map((m) => m.number);
+  const repeated = [...new Set(numbers.filter((n, i) => numbers.indexOf(n) !== i))];
+  if (repeated.length > 0) return fail('duplicate', repeated);
+  if (numbers[0] !== 0 && numbers[0] !== 1) return fail('start', [numbers[0]]);
+  const broken = numbers.findIndex((n, i) => i > 0 && n !== numbers[i - 1] + 1);
+  if (broken !== -1) return fail('order', [numbers[broken - 1], numbers[broken]]);
+
+  const criteria = markers.map((marker, i) => {
+    const limit = i + 1 < markers.length ? markers[i + 1].index : field.length;
+    const afterMarker = marker.index + marker.token.length;
+    const segment = field.slice(afterMarker, limit);
+    const end = afterMarker + segment.trimEnd().length;
+    const bodyStart = Math.min(afterMarker + (segment.length - segment.trimStart().length), end);
+    return { ...marker, bodyStart, end, body: field.slice(bodyStart, end) };
+  });
+  return { ok: true, criteria };
+}
+
+// The field labels the block writers produce (--apply-decomposition, --new-task,
+// --quick-task, --quick-merge). The four text fields occur as a paragraph or a
+// bullet, the rest only as a bullet.
+const BLOCK_TEXT_LABELS = ['Problem', 'Proposed solution', 'Acceptance criteria', 'Evidence expected'];
+const BLOCK_BULLET_LABELS = [
+  'Status', 'Priority', 'Owner role', 'Repo', 'Repos', 'Verification type', 'Origin', 'Depends on',
+  'Requires ux', 'Requires security review', 'Touches', 'Type', 'Output doc', 'Deploy', 'Next if passed',
+];
+const BLOCK_FIELD_OPENINGS = [
+  ...BLOCK_TEXT_LABELS.map((label) => `**${label}:**`),
+  ...[...BLOCK_TEXT_LABELS, ...BLOCK_BULLET_LABELS].map((label) => `- **${label}:**`),
+];
+
+/**
+ * Criteria that a field's end cut off. The field reader ends a field at any bold
+ * label, bold bullet or heading, so the text from `fieldEnd` to the next line
+ * that opens a field in BLOCK_FIELD_OPENINGS (or to the end of the block) may
+ * still hold criteria.
+ *
+ * @param {string} block - Raw task block
+ * @param {number} fieldEnd - `end` of a readBlockParagraphField() result
+ * @returns {string|null} The first non-blank line after the field (the one that
+ *   ended it) when that text holds a marker-shaped token; null otherwise
+ */
+function findCriteriaPastField(block, fieldEnd) {
+  const after = block.slice(fieldEnd).split('\n').slice(1);
+  const next = after.findIndex((line) => BLOCK_FIELD_OPENINGS.some((opening) => line.startsWith(opening)));
+  const cutOff = next === -1 ? after : after.slice(0, next);
+  if (findCriterionMarkers(cutOff.join('\n')).length === 0) return null;
+  return cutOff.find((line) => line.trim() !== '');
+}
+
+/** A criterion text as one line: split on every line terminator, trim, join with a space. */
+function joinCriterionLines(text) {
+  return String(text)
+    .split(/[\r\n\u2028\u2029]+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+/**
+ * Shared checks of the two criterion writers: the field parses and the new
+ * text is non-empty and holds nothing marker-shaped.
+ */
+function prepareCriterionWrite(field, text) {
+  const parsed = parseNumberedCriteria(field);
+  if (!parsed.ok) return { ok: false, reason: 'unparsed', parsed };
+  const body = joinCriterionLines(text);
+  if (!body) return { ok: false, reason: 'empty_text' };
+  const inText = findCriterionMarkers(body);
+  if (inText.length > 0) return { ok: false, reason: 'marker_in_text', token: inText[0].token };
+  return { ok: true, criteria: parsed.criteria, body };
+}
+
+/**
+ * Replace the text of one numbered criterion. The marker, the whitespace after
+ * it and every character outside the criterion stay as they were.
+ *
+ * @param {string} field
+ * @param {number} number - the criterion's own number
+ * @param {string} text - replacement text, without its marker
+ * @returns {{ok: true, field: string, before: string, after: string} |
+ *   {ok: false, reason: ('unparsed'|'empty_text'|'marker_in_text'|'no_such_number'),
+ *    parsed?: object, token?: string, numbers?: number[]}}
+ */
+function replaceNumberedCriterion(field, number, text) {
+  const ready = prepareCriterionWrite(field, text);
+  if (!ready.ok) return ready;
+  const target = ready.criteria.find((c) => c.number === number);
+  if (!target) return { ok: false, reason: 'no_such_number', numbers: ready.criteria.map((c) => c.number) };
+  // An empty criterion has no whitespace between marker and body to keep.
+  const gap = target.bodyStart === target.index + target.token.length ? ' ' : '';
+  return {
+    ok: true,
+    field: field.slice(0, target.bodyStart) + gap + ready.body + field.slice(target.end),
+    before: field.slice(target.index, target.end),
+    after: `${target.token} ${ready.body}`,
+  };
+}
+
+/**
+ * Append a criterion, numbered one above the last, at the end of the field. It
+ * is separated as the last marker is from what precedes it: the same line
+ * breaks when that marker starts a line, one space otherwise.
+ *
+ * @param {string} field
+ * @param {string} text - the new criterion's text, without its marker
+ * @returns {{ok: true, field: string, before: null, after: string} |
+ *   {ok: false, reason: ('unparsed'|'empty_text'|'marker_in_text'), parsed?: object, token?: string}}
+ */
+function appendNumberedCriterion(field, text) {
+  const ready = prepareCriterionWrite(field, text);
+  if (!ready.ok) return ready;
+  const last = ready.criteria[ready.criteria.length - 1];
+  const gapBeforeLast = field.slice(0, last.index).match(/\s*$/)[0];
+  const separator = gapBeforeLast.includes('\n') ? gapBeforeLast : ' ';
+  const added = `(${last.number + 1}) ${ready.body}`;
+  return {
+    ok: true,
+    field: field.slice(0, last.end) + separator + added + field.slice(last.end),
+    before: null,
+    after: added,
+  };
 }
 
 /**
@@ -5823,33 +6059,83 @@ function removedToolEntries(dstContent, srcContent, declared) {
 const MUST_READ_DEFAULT_MAX_CHARS = 40000;
 
 /**
- * T-781 — split a must-read path list into files to read whole and oversized
- * files whose UTF-8-decoded string length exceeds `maxChars`. Paths that
- * cannot be read (absent on disk, directories, errors) pass through to
- * `mustRead` unchanged; relative order of `mustRead` is preserved. Never throws.
+ * T-1066 — how many leading bytes of a must-read candidate are sniffed for a
+ * NUL byte (the "not text" test), and the multiple of the character budget,
+ * counted in BYTES, above which a file is listed as oversized without being
+ * opened at all.
+ */
+const MUST_READ_SNIFF_BYTES = 8192;
+const MUST_READ_UNREAD_BYTE_FACTOR = 4;
+
+/**
+ * T-781 / T-1066 — split a must-read path list into files to read whole,
+ * oversized files, and files that are not text.
+ *
+ * Each path is sized by file status first (`fs.statSync`, no open):
+ * - larger than 4 x `maxChars` BYTES: listed in `oversized` as
+ *   `{path, size, size_unit: 'bytes'}` (size is the byte size) and never
+ *   opened, whatever it contains. A UTF-8 character is at most four bytes, so
+ *   such a file is over the character budget by construction.
+ * - otherwise the first 8192 bytes are read; a NUL byte there lists the path in
+ *   `notText` (never read whole, in none of the other lists).
+ * - otherwise the file is read whole as UTF-8 and, when its decoded string
+ *   length exceeds `maxChars`, listed in `oversized` as `{path, chars}`,
+ *   else kept in `mustRead`.
+ * Paths that cannot be statted or read (absent on disk, directories, errors)
+ * pass through to `mustRead` unchanged; the relative order of `mustRead` is
+ * preserved. Never throws.
  *
  * @param {string} root - Absolute path to the project root.
  * @param {string[]} paths - Root-relative paths (output of computeMustRead).
  * @param {number} [maxChars] - Budget; non-positive/non-finite falls back to the default.
- * @returns {{mustRead: string[], oversized: Array<{path: string, chars: number}>}}
+ * @returns {{mustRead: string[], oversized: Array<{path: string, chars?: number, size?: number, size_unit?: string}>, notText: string[]}}
  */
 function splitMustReadOversized(root, paths, maxChars) {
   const budget = (typeof maxChars === 'number' && Number.isFinite(maxChars) && maxChars > 0)
     ? maxChars
     : MUST_READ_DEFAULT_MAX_CHARS;
+  const unreadBytes = budget * MUST_READ_UNREAD_BYTE_FACTOR;
   const mustRead = [];
   const oversized = [];
+  const notText = [];
   for (const p of paths || []) {
-    let chars = null;
+    const abs = path.join(root, p);
+    let size = null;
     try {
-      chars = fs.readFileSync(path.join(root, p), 'utf8').length;
+      const st = fs.statSync(abs);
+      if (st.isFile()) size = st.size;
     } catch (_err) {
-      chars = null; // absent/unreadable — pass through unchanged
+      size = null; // absent/unreadable — pass through unchanged
     }
-    if (chars !== null && chars > budget) oversized.push({ path: p, chars });
+    if (size === null) {
+      mustRead.push(p);
+      continue;
+    }
+    if (size > unreadBytes) {
+      oversized.push({ path: p, size, size_unit: 'bytes' });
+      continue;
+    }
+    let chars = null;
+    let isText = true;
+    try {
+      const fd = fs.openSync(abs, 'r');
+      try {
+        const head = Buffer.alloc(MUST_READ_SNIFF_BYTES);
+        const n = fs.readSync(fd, head, 0, MUST_READ_SNIFF_BYTES, 0);
+        isText = head.subarray(0, n).indexOf(0) === -1;
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (isText) chars = fs.readFileSync(abs, 'utf8').length;
+    } catch (_err) {
+      chars = null; // unreadable — pass through unchanged
+      isText = true;
+    }
+    if (!isText) notText.push(p);
+    else if (chars !== null && chars > budget) oversized.push({ path: p, chars });
     else mustRead.push(p);
   }
-  return { mustRead, oversized };
+  return { mustRead, oversized, notText };
 }
 
 /**
@@ -6074,6 +6360,107 @@ function isShallowRepository(root) {
 }
 
 /**
+ * (T-1056) Run one git command in `root` without a shell. Returns
+ * { status, stdout }: status is the exit code (0 on success), or null when git
+ * could not be spawned at all. Never throws.
+ */
+function runGitQuiet(root, args) {
+  try {
+    const stdout = cp.execFileSync('git', args, {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return { status: 0, stdout };
+  } catch (error) {
+    return { status: typeof error.status === 'number' ? error.status : null, stdout: '' };
+  }
+}
+
+/**
+ * (T-1056) Resolve a hash to its full commit id in `root`, or null when git
+ * cannot resolve it (unknown object, git unavailable). Pure read.
+ */
+function resolveRepoCommit(root, hash) {
+  const result = runGitQuiet(root, ['rev-parse', '--verify', '--quiet', `${hash}^{commit}`]);
+  return result.status === 0 && result.stdout.trim() ? result.stdout.trim() : null;
+}
+
+/**
+ * (T-1056) THE containment test of the verified_at contract, defined once: is
+ * the full commit id `fullCommit` covered by the verified full commit id
+ * `fullVerified`? Covered means `fullCommit` equals `fullVerified`, is its
+ * ancestor, or the trees at the two differ only in the live-state files of
+ * MUST_READ_EXCLUDED_PATHS (a state-only booking commit never voids a pass).
+ * A git error other than "not an ancestor" stands down as covered rather than
+ * guessing. Both the validator's evidence_not_on_final_commit check and the
+ * --set-status keep rule call this function; neither re-implements it.
+ *
+ * @param {string} root - Absolute path to the git working tree.
+ * @param {string} fullCommit - Full commit id of the commit being judged.
+ * @param {string} fullVerified - Full commit id of one verified_at hash.
+ * @returns {boolean}
+ */
+function isCommitCoveredByVerified(root, fullCommit, fullVerified) {
+  const ancestry = runGitQuiet(root, ['merge-base', '--is-ancestor', fullCommit, fullVerified]);
+  if (ancestry.status === 0) return true; // equal to, or an ancestor of, V
+  if (ancestry.status !== 1) return true; // git error — stand down rather than guess
+  const diff = runGitQuiet(root, ['diff', '--name-only', '-z', fullVerified, fullCommit]);
+  if (diff.status !== 0) return false;
+  const stateOnlyPaths = new Set(MUST_READ_EXCLUDED_PATHS);
+  return diff.stdout.split('\0').filter(Boolean).every((name) => stateOnlyPaths.has(name));
+}
+
+/**
+ * (T-1056) The --set-status keep rule's decision, pure of any write. Given a
+ * task's current Evidence text and the hash N a run wants to write with
+ * --commit, return { keptHash, verifiedToken } when the run must keep the
+ * existing commit C instead of replacing it by N, else null. Keep applies only
+ * when ALL hold: Evidence holds a hash-shaped commit declaration (the FIRST one,
+ * the one a replacement would rewrite) C; at least one verified_at hash; git is
+ * available, the root is a work tree and not shallow; C, N and every counted
+ * verified hash resolve; C is covered by a verified hash V; N is not covered by
+ * any resolved verified hash (so N given as C, in a longer or shorter form,
+ * is never a replacement: it is covered whenever C is). Any other case returns null, which means "behave as before". `extractVerifiedAtHashes`
+ * is passed in by the caller because it lives in the validator.
+ *
+ * @param {object} options
+ * @param {string} options.root
+ * @param {string} options.evidence - current Evidence field text
+ * @param {string} options.newHash - N as passed to --commit (resolved form)
+ * @param {string[]} options.verifiedTokens - verified_at hashes read from evidence
+ * @returns {{keptHash: string, verifiedToken: string}|null}
+ */
+function findVerifiedEvidenceCommitToKeep({ root, evidence, newHash, verifiedTokens }) {
+  if (!evidence || !newHash || !Array.isArray(verifiedTokens) || verifiedTokens.length === 0) return null;
+  const first = buildCommitEntryPattern('i').exec(evidence);
+  if (!first) return null;
+  const keptHash = first[1];
+
+  const inside = runGitQuiet(root, ['rev-parse', '--is-inside-work-tree']);
+  if (inside.status !== 0 || inside.stdout.trim() !== 'true') return null;
+  if (isShallowRepository(root)) return null;
+
+  const fullKept = resolveRepoCommit(root, keptHash);
+  const fullNew = resolveRepoCommit(root, newHash);
+  if (!fullKept || !fullNew) return null;
+
+  const resolvedVerified = [];
+  for (const token of [...new Set(verifiedTokens)]) {
+    const full = resolveRepoCommit(root, token);
+    if (full) resolvedVerified.push({ token, full });
+  }
+  if (resolvedVerified.length === 0) return null;
+
+  const coveringKept = resolvedVerified.find(({ full }) => isCommitCoveredByVerified(root, fullKept, full));
+  if (!coveringKept) return null;
+  const newCovered = resolvedVerified.some(({ full }) => isCommitCoveredByVerified(root, fullNew, full));
+  if (newCovered) return null;
+  return { keptHash, verifiedToken: coveringKept.token };
+}
+
+/**
  * Return the full list of commit hashes reachable from an arbitrary `revspec`
  * (e.g. `HEAD`, `origin/main`, `@{upstream}`) in `root`, via a single batched
  * `git rev-list <revspec>` call. Generalized from the HEAD-only helper below
@@ -6278,51 +6665,96 @@ function isSelfHostedRoot(projectRoot, mavericksScriptsDir) {
 }
 
 /**
- * Parse `git worktree list --porcelain` into structured entries. Each block
- * is separated by a blank line; fields are `worktree <path>`, `HEAD <hash>`,
- * `branch refs/heads/<name>` (or the bare tokens `detached`/`bare`/`locked`/
- * `prunable`). Degrades to `[]` (never throws) when `root` is not a git
- * repository or git is unavailable.
+ * T-1112: drop the variables that point git at another repository, work tree or
+ * index, for this process and every git call it starts. With one set (a git hook
+ * sets them), git answers about that repository whatever directory it is run in.
+ * Call it before the first git call; each call then finds its repository from its
+ * own directory, also in a run from a hook of the same repository.
+ */
+function dropGitLocationEnv() {
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete process.env[name];
+}
+
+/** T-1112: true for the all-zero HEAD of a worktree record whose branch has no commit, or whose branch ref is lost. */
+function isNoCommitHead(head) {
+  return /^0+$/.test(head || '');
+}
+
+/**
+ * Parse `git worktree list --porcelain` into structured entries. Fields are
+ * `worktree <path>`, `HEAD <hash>`, `branch refs/heads/<name>` (or the bare
+ * tokens `detached`/`bare`/`locked`/`prunable`). Degrades to `[]` (never throws)
+ * when `root` is not a git repository or git is unavailable.
+ *
+ * T-1109: read NUL-separated (`-z`) and a path is never trimmed: a directory name
+ * can hold a line break, and read by lines its second line could pass for the
+ * record of another worktree. A git that has no `-z` here (before 2.36) is read by
+ * lines, because an empty list would silently switch off the root guard.
  *
  * @param {string} root - Absolute path to any worktree of the repo (worktree
  *   list is shared across all linked worktrees of the same repo).
  * @returns {Array<{path:string, head:string|null, branch:string|null, detached:boolean, bare:boolean, locked:boolean, prunable:boolean}>}
  */
 function listGitWorktrees(root) {
-  try {
-    const output = cp.execFileSync('git', ['worktree', 'list', '--porcelain'], {
+  const read = (extra) =>
+    cp.execFileSync('git', ['worktree', 'list', '--porcelain', ...extra], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const blocks = output.split(/\n\n+/).map((b) => b.trim()).filter(Boolean);
-    return blocks
-      .map((block) => {
-        const lines = block.split('\n');
-        const entry = {
-          path: null,
-          head: null,
-          branch: null,
-          detached: false,
-          bare: false,
-          locked: false,
-          prunable: false,
-        };
-        for (const line of lines) {
-          if (line.startsWith('worktree ')) entry.path = line.slice('worktree '.length).trim();
-          else if (line.startsWith('HEAD ')) entry.head = line.slice('HEAD '.length).trim();
-          else if (line.startsWith('branch ')) {
-            entry.branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
-          } else if (line === 'detached') entry.detached = true;
-          else if (line === 'bare') entry.bare = true;
-          else if (line.startsWith('locked')) entry.locked = true;
-          else if (line.startsWith('prunable')) entry.prunable = true;
-        }
-        return entry;
-      })
-      .filter((e) => e.path);
+  let sep = '\0';
+  let output;
+  try {
+    output = read(['-z']);
   } catch {
-    return [];
+    sep = '\n';
+    try {
+      output = read([]);
+    } catch {
+      return [];
+    }
+  }
+  return output
+    .split(sep + sep)
+    .map((block) => {
+      const entry = {
+        path: null,
+        head: null,
+        branch: null,
+        detached: false,
+        bare: false,
+        locked: false,
+        prunable: false,
+      };
+      for (const line of block.split(sep)) {
+        if (line.startsWith('worktree ')) entry.path = line.slice('worktree '.length);
+        else if (line.startsWith('HEAD ')) entry.head = line.slice('HEAD '.length);
+        else if (line.startsWith('branch ')) {
+          entry.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '');
+        } else if (line === 'detached') entry.detached = true;
+        else if (line === 'bare') entry.bare = true;
+        else if (line.startsWith('locked')) entry.locked = true;
+        else if (line.startsWith('prunable')) entry.prunable = true;
+      }
+      return entry;
+    })
+    .filter((e) => e.path);
+}
+
+/**
+ * T-1112: true when the worktree at `worktreePath`, whose own git directory is
+ * `gitDir`, holds the state ref `name` (MERGE_AUTOSTASH, CHERRY_PICK_HEAD,
+ * REVERT_HEAD). A repository with the reftable format keeps no file for these, so
+ * git is asked by name. A file of that name that git does not read as a ref (an
+ * empty one) counts too, so a caller withholds. Throws when git gives no answer.
+ */
+function hasStateRef(worktreePath, gitDir, name) {
+  try {
+    cp.execFileSync('git', ['rev-parse', '--verify', '--quiet', name], { cwd: worktreePath, stdio: 'ignore' });
+    return true;
+  } catch (err) {
+    if (err.status !== 1) throw err; // 1 is "no such ref", anything else no answer
+    return fs.existsSync(path.join(gitDir, name));
   }
 }
 
@@ -6330,18 +6762,69 @@ function listGitWorktrees(root) {
  * True when `worktreePath` has uncommitted changes (working tree or index),
  * false when clean, null when the check cannot be performed (missing
  * directory, broken worktree, git failure) — callers must treat null
- * conservatively (never as "clean").
+ * conservatively (never as "clean"). Untracked files count whatever
+ * `status.showUntrackedFiles` says (T-1109).
+ *
+ * T-1109: a worktree with a paused rebase, or with an autostash, is dirty too. Its
+ * tree can look clean while the uncommitted edits sit in a stash commit that only
+ * a file or a ref in the worktree's own git directory names, and a removal
+ * deletes that directory.
  */
 function isWorktreeDirty(worktreePath) {
   try {
-    const output = cp.execFileSync('git', ['status', '--porcelain'], {
+    const output = cp.execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], {
       cwd: worktreePath,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return output.trim().length > 0;
+    if (output.trim().length > 0) return true;
+    const gitDir = cp.execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
+      cwd: worktreePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).replace(/\n$/, '');
+    return (
+      ['rebase-merge', 'rebase-apply'].some((name) => fs.existsSync(path.join(gitDir, name))) ||
+      hasStateRef(worktreePath, gitDir, 'MERGE_AUTOSTASH')
+    );
   } catch {
     return null;
+  }
+}
+
+/**
+ * T-1112: the unfinished git operation of the worktree at `worktreePath`, read
+ * from its own git directory, else null: 'rebase' (rebase-merge/ or
+ * rebase-apply/), 'am' (rebase-apply/applying), 'merge' (MERGE_HEAD or
+ * MERGE_AUTOSTASH), 'cherry-pick' (CHERRY_PICK_HEAD), 'revert' (REVERT_HEAD),
+ * either of those two between the picks of a series (sequencer/todo) and
+ * 'bisect' (BISECT_LOG). The first found wins. `git status` can be clean in
+ * every one of them, and a removal deletes the directory that holds the state.
+ * MERGE_AUTOSTASH, CHERRY_PICK_HEAD and REVERT_HEAD are read by hasStateRef();
+ * git keeps the others as files with the reftable format too (observed on 2.54.0).
+ * 'unreadable' when git cannot name that directory, fails on a name or the list
+ * cannot be read, so a caller withholds. Never throws.
+ */
+function readGitOperation(worktreePath) {
+  try {
+    const gitDir = cp.execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
+      cwd: worktreePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).replace(/\n$/, '');
+    const has = (name) => fs.existsSync(path.join(gitDir, name));
+    const hasRef = (name) => hasStateRef(worktreePath, gitDir, name);
+    if (has('rebase-merge')) return 'rebase';
+    if (has('rebase-apply')) return has('rebase-apply/applying') ? 'am' : 'rebase';
+    if (has('MERGE_HEAD') || hasRef('MERGE_AUTOSTASH')) return 'merge';
+    if (hasRef('CHERRY_PICK_HEAD')) return 'cherry-pick';
+    if (hasRef('REVERT_HEAD')) return 'revert';
+    if (has('sequencer/todo')) {
+      return /^revert /.test(fs.readFileSync(path.join(gitDir, 'sequencer', 'todo'), 'utf8')) ? 'revert' : 'cherry-pick';
+    }
+    return has('BISECT_LOG') ? 'bisect' : null;
+  } catch {
+    return 'unreadable';
   }
 }
 
@@ -6488,6 +6971,152 @@ function commitsNotLanded(root, mainRef, hashes) {
 }
 
 /**
+ * T-1097: is `commit` an empty commit? True only when it has exactly one parent
+ * and its tree is that parent's tree. A merge and a root commit are never empty,
+ * and a mode-only or submodule change alters the tree. The message is never
+ * read: it is author-controlled text. This is the one definition of emptiness:
+ * --integrate and classifyWorktrees() both call it. `git(args)` returns stdout
+ * and throws on failure; a failure propagates, so no caller guesses.
+ *
+ * The external behaviour that makes this matter is an equivalence under today's
+ * git, not a guarantee: `git cherry-pick` stops on an empty commit instead of
+ * picking it, so --integrate has to leave one out of its plan.
+ */
+function isEmptyCommit(commit, git) {
+  const parents = git(['rev-list', '--parents', '-n1', commit]).trim().split(/\s+/).slice(1);
+  if (parents.length !== 1) return false;
+  const [tree, parentTree] = git(['rev-parse', `${commit}^{tree}`, `${parents[0]}^{tree}`]).trim().split('\n');
+  return tree === parentTree;
+}
+
+/** findMergeAhead() result when git could not answer; it withholds like a merge. */
+const UNREADABLE_MERGE_AHEAD = 'unreadable';
+
+/** The one output findMergeAhead() reads as a merge: a single full hash. */
+const MERGE_AHEAD_RECORD = /^([0-9a-f]{40}|[0-9a-f]{64})\n?$/;
+
+/**
+ * T-1108: is a merge commit ahead of `mainRef` on `ref`? Returns null when git
+ * prints nothing, the merge's full hash when it prints exactly one hash, and
+ * UNREADABLE_MERGE_AHEAD when the call fails or prints anything else, so that no
+ * caller takes a failed answer for "no merge". Never throws.
+ *
+ * @param {(args:string[]) => string} git - runner pinned to the repository.
+ * @param {string} mainRef
+ * @param {string} ref
+ * @returns {string|null}
+ */
+function findMergeAhead(git, mainRef, ref) {
+  try {
+    const out = git(['rev-list', '--min-parents=2', '--max-count=1', `${mainRef}..${ref}`, '--']);
+    if (out === '') return null;
+    const match = MERGE_AHEAD_RECORD.exec(out);
+    return match ? match[1] : UNREADABLE_MERGE_AHEAD;
+  } catch {
+    return UNREADABLE_MERGE_AHEAD;
+  }
+}
+
+/**
+ * The subject of a hold commit (T-1097), matched whole. A developer that stops
+ * at a blocker with nothing committed makes one empty commit with this subject.
+ * External behaviour, an equivalence under today's harness and not a guarantee:
+ * the harness keeps a worktree whose branch has a commit of its own, measured in
+ * one run on harness 2.1.358 and recorded in
+ * docs/audits/2026-12-worktree-lifetime-probe.md.
+ */
+const HOLD_SUBJECT_PATTERN = /^mavp-hold: (T-\d+)$/;
+
+/** heldFor.status when the hold could not be determined; heldFor.taskId is then null. */
+const UNREADABLE_HOLD_STATUS = 'hold could not be read';
+
+/**
+ * T-1112: the values of heldFor.reason, why a hold is there when it does not rest
+ * on a Status value read from the task's block (reason null). The first three name
+ * a block that could not be read (taskId set), the last two a hold that could not
+ * be determined (taskId null).
+ */
+const HOLD_REASONS = Object.freeze({
+  DUPLICATE_HEADING: 'duplicate-heading',
+  NO_STATUS: 'no-status',
+  HEADING_NOT_RECOGNISED: 'heading-not-recognised',
+  GIT: 'git',
+  BACKLOG: 'backlog',
+});
+
+/** One record of the hold lookup: full hash, newline, subject. Anything else does not parse. */
+const HOLD_LOG_RECORD = /^([0-9a-f]{40}|[0-9a-f]{64})\n([^\n]*)$/;
+
+/**
+ * T-1097: does task `taskId` hold a worktree? A task absent from `backlog`, or
+ * in a status of ARCHIVABLE_TERMINAL_STATUSES or TERMINAL_SKIP_STATUSES, does
+ * not. An ambiguous task does: a heading that occurs more than once, a block
+ * with no Status value, or (T-1109) a heading that names the task but that
+ * locateTaskBlock() does not read, e.g. one written with a hyphen for the em
+ * dash, also beside one it does read. Its block, and so its status, is not read:
+ * the way out is to correct the heading.
+ *
+ * @returns {{taskId:string, status:string, reason:(string|null)}|null} reason:
+ *   a HOLD_REASONS value for an ambiguous task (T-1112), else null.
+ */
+function taskHold(backlog, taskId) {
+  const block = locateTaskBlock(backlog, taskId);
+  const named = backlog.split('\n').filter((line) => headingLeadingTaskId(line) === taskId).length;
+  if (named > block.count) return { taskId, status: 'heading not recognised', reason: HOLD_REASONS.HEADING_NOT_RECOGNISED };
+  if (block.count === 0) return null;
+  if (block.count > 1) return { taskId, status: 'duplicate heading', reason: HOLD_REASONS.DUPLICATE_HEADING };
+  const status = extractBlockField(block.rawBlock, 'Status');
+  if (status === null) return { taskId, status: 'no status', reason: HOLD_REASONS.NO_STATUS };
+  if (ARCHIVABLE_TERMINAL_STATUSES.has(status) || TERMINAL_SKIP_STATUSES.has(status)) return null;
+  return { taskId, status, reason: null };
+}
+
+/**
+ * T-1097: what holds a worktree, or null. A worktree is held when a commit ahead
+ * of mainRef is empty (isEmptyCommit()), has a subject matching
+ * HOLD_SUBJECT_PATTERN, and names a task that holds (taskHold()). The subject
+ * is author-controlled, so it may only withhold pruning: nothing here makes a
+ * worktree integrated or prunable.
+ *
+ * A hold that cannot be determined also withholds, as {taskId: null, status:
+ * UNREADABLE_HOLD_STATUS, reason}: the lookup failed or a record did not parse
+ * (reason 'git'), or BACKLOG.md exists and cannot be read while a hold commit is
+ * there (reason 'backlog').
+ * `--no-show-signature` keeps `log.showSignature` from putting signature text
+ * in front of a record.
+ *
+ * @param {(args:string[]) => string} git - runner pinned to the repository.
+ * @param {string} mainRef
+ * @param {string} ref
+ * @param {string|null} backlog - BACKLOG.md text of the project root; '' when
+ *   the file is absent, null when it exists and cannot be read.
+ * @returns {{taskId:string|null, status:string, reason:(string|null)}|null} the newest holding commit's task.
+ */
+function findWorktreeHold(git, mainRef, ref, backlog) {
+  if (backlog === '') return null;
+  const unreadable = (reason) => ({ taskId: null, status: UNREADABLE_HOLD_STATUS, reason });
+  let unread = false;
+  try {
+    const out = git(['log', '-z', '--no-show-signature', '--format=%H%n%s', `${mainRef}..${ref}`, '--']);
+    for (const record of out.split('\0')) {
+      if (record === '') continue;
+      const parsed = HOLD_LOG_RECORD.exec(record);
+      if (!parsed) {
+        unread = true;
+        continue;
+      }
+      const match = HOLD_SUBJECT_PATTERN.exec(parsed[2]);
+      if (!match) continue;
+      const hold = backlog === null ? unreadable(HOLD_REASONS.BACKLOG) : taskHold(backlog, match[1]);
+      if (hold && isEmptyCommit(parsed[1], git)) return hold;
+    }
+  } catch {
+    return unreadable(HOLD_REASONS.GIT);
+  }
+  return unread ? unreadable(HOLD_REASONS.GIT) : null;
+}
+
+/**
  * fs.statSync(path).mtimeMs, degrading to null (never throws) when the
  * directory can't be stat'd (e.g. already removed).
  */
@@ -6500,20 +7129,22 @@ function getWorktreeDirectoryMtimeMs(worktreePath) {
 }
 
 /**
- * Typed signal for "mainRef does not resolve to a commit in this repo" (T-633)
- * — a caller-level precondition failure, distinct from the per-worktree
+ * Typed signal for "mainRef is not a local branch of this repo" (T-633, T-1109)
+ * - a caller-level precondition failure, distinct from the per-worktree
  * `getPatchEquivalenceStatus` → 'unknown' fallback (a single broken worktree,
- * preserved as-is). Thrown by classifyWorktrees() BEFORE any per-worktree
- * work happens, so a caller can never mistake "I could not check at all" for
- * a normal (even if empty) classified result — see the doc comment on
- * classifyWorktrees() for the full rationale. Callers distinguish it from
- * any other thrown error via `instanceof UnresolvableMainRefError` (or the
+ * preserved as-is). Thrown by resolveMainBranch(), so by classifyWorktrees()
+ * BEFORE any per-worktree work happens: a caller can never mistake "I could not
+ * check at all" for a normal (even if empty) classified result. Callers
+ * distinguish it from any other thrown error via
+ * `instanceof UnresolvableMainRefError` (or the
  * `code === 'UNRESOLVABLE_MAIN_REF'` property, for callers that can't import
- * the class directly); `.mainRef` carries the offending ref string.
+ * the class directly); `.mainRef` carries the value as given. The message
+ * passes it through safeText, so a command can print it.
  */
 class UnresolvableMainRefError extends Error {
   constructor(mainRef) {
-    super(`mainRef '${mainRef}' does not resolve to a commit in this repo`);
+    const shown = safeText(mainRef);
+    super(`mainRef '${shown}' is not a local branch: refs/heads/${shown} is missing or points outside refs/heads`);
     this.name = 'UnresolvableMainRefError';
     this.code = 'UNRESOLVABLE_MAIN_REF';
     this.mainRef = mainRef;
@@ -6521,26 +7152,148 @@ class UnresolvableMainRefError extends Error {
 }
 
 /**
- * True when `ref` resolves to a commit in `root`'s repo (via `git rev-parse
- * --verify --quiet <ref>^{commit}`), false otherwise. Never throws — a
- * resolution failure (bad ref, not a git repo) is exactly what `false`
- * means.
+ * T-1109: the full ref of the local branch `name`, or null when there is none. The
+ * lookup resolveMainBranch() documents. Throws when git fails, so that a caller can
+ * tell "no such branch" from "no answer".
  */
-function refResolvesToCommit(root, ref) {
+function findLocalBranch(root, name) {
+  const ref = `refs/heads/${name}`;
+  const out = cp.execFileSync('git', ['for-each-ref', '--format=%(refname) %(objecttype) %(symref)', ref], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  for (const line of out.split('\n')) {
+    const [refname, type, target] = line.split(' ');
+    if (refname === ref && type === 'commit' && (!target || target.startsWith('refs/heads/'))) return target || ref;
+  }
+  return null;
+}
+
+/**
+ * T-1109: the main branch as a full ref. `name` is accepted only when
+ * refs/heads/<name> exists as exactly that ref and points at a commit; a tag, a
+ * remote-tracking name, HEAD, a hash, a pattern or any other expression is not a
+ * branch name and throws. Every git call that names the main side takes the
+ * returned full ref: git resolves a short name to a file in the git directory,
+ * then refs/<name>, then a tag, before it looks at a branch, and such a stray ref
+ * at an agent's tip would hide unlanded work.
+ *
+ * The check lists the refs and compares the printed name, so git's short-name
+ * lookup never takes part, and on a file system that ignores case `Main` is not
+ * accepted for the branch main (`git show-ref --verify` accepts it there). When
+ * refs/heads/<name> is a symbolic ref, the branch it leads to is returned: that is
+ * the name `git worktree list` prints for a worktree on it. Both print the end of
+ * a chain of symbolic refs (observed on git 2.54.0, not a guarantee). One that
+ * leads outside refs/heads is refused.
+ *
+ * @param {string} root - any worktree of the repo.
+ * @param {string} name - local branch name, without refs/heads/.
+ * @returns {string} the full ref.
+ * @throws {UnresolvableMainRefError} when `name` is not a local branch.
+ */
+function resolveMainBranch(root, name) {
+  let ref = null;
   try {
-    cp.execFileSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], {
-      cwd: root,
-      stdio: ['ignore', 'ignore', 'ignore'],
-    });
-    return true;
+    ref = findLocalBranch(root, name);
+  } catch { /* no answer: refused below */ }
+  if (ref !== null) return ref;
+  throw new UnresolvableMainRefError(name);
+}
+
+/**
+ * The real path of `p` as the file system spells it. Unlike safeRealpath() it also
+ * settles the letter case on a file system that ignores case, so one directory
+ * never compares as two.
+ */
+function canonicalPath(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return safeRealpath(p);
+  }
+}
+
+/**
+ * T-1109: the path of `root` or of another worktree in `records` that lies inside
+ * the directory of `record`, or is that directory; null when there is none.
+ * Removing `record` would delete it: .claude/worktrees is ignored, so git's own
+ * removal does not see a worktree nested there, dirty or locked. Called by
+ * classifyWorktrees() and, on a fresh list, by removeWorktree().
+ *
+ * @param {{path:string}} record - an element of `records`.
+ * @param {string} root - the project root.
+ * @param {Array<{path:string}>} records - the listGitWorktrees() result.
+ * @returns {string|null}
+ */
+function findNestedWorktree(record, root, records) {
+  const own = canonicalPath(record.path);
+  const others = [root, ...records.filter((r) => r !== record).map((r) => r.path)];
+  const nested = others.find((p) => {
+    const real = canonicalPath(p);
+    return real === own || real.startsWith(own + path.sep);
+  });
+  return nested === undefined ? null : nested;
+}
+
+/**
+ * T-1109: may --worktree-report list, and --prune-worktrees remove, this
+ * worktree? The one rule, called by classifyWorktrees() and by the function that
+ * deletes (removeWorktree() in mavp-operator-prune-worktrees.js): the record's
+ * real path lies inside .claude/worktrees of `root`, it is neither `root` itself
+ * nor a bare record (both can lie there when that directory is a symlink), and its
+ * branch is not the main branch. When `mainBranch` is another one, `main` is still
+ * protected, and so is the branch a symbolic `main` leads to; when git cannot say
+ * where it leads, nothing on a branch is accepted. The primary checkout and a
+ * person's own worktree elsewhere fail it by their path. That a harness creates
+ * sub-agent worktrees in that directory is an equivalence under today's harness,
+ * not a guarantee.
+ *
+ * Branch names are compared without letter case: on a file system that ignores
+ * case, a worktree on `Main` is on the ref refs/heads/main.
+ *
+ * @param {{path:string, branch:string|null, bare:boolean}} record - one listGitWorktrees() record.
+ * @param {string} root - the project root.
+ * @param {string} mainBranch - full ref, from resolveMainBranch(); a value that is
+ *   not a full ref accepts nothing.
+ * @returns {boolean}
+ */
+function isAgentWorktree(record, root, mainBranch) {
+  if (typeof mainBranch !== 'string' || !mainBranch.startsWith('refs/')) return false;
+  if (record.bare) return false;
+  const rootReal = canonicalPath(root);
+  const real = canonicalPath(record.path);
+  if (real === rootReal) return false;
+  if (!real.startsWith(canonicalPath(path.join(rootReal, '.claude', 'worktrees')) + path.sep)) return false;
+  if (!record.branch) return true;
+  const ref = `refs/heads/${record.branch}`.toLowerCase();
+  if (ref === mainBranch.toLowerCase() || ref === 'refs/heads/main') return false;
+  try {
+    const main = findLocalBranch(root, 'main');
+    return main === null || ref !== main.toLowerCase();
   } catch {
     return false;
   }
 }
 
 /**
- * Classify every linked (non-primary) worktree of `root`'s repo into exactly
- * one of three classes (T-559):
+ * T-1109: the line --worktree-report and --prune-worktrees print after the
+ * hygiene line when `git worktree list` holds records isAgentWorktree() rejects,
+ * other than a bare one and root's own; null when there is none.
+ */
+function formatUnlistedWorktrees(root, mainBranch) {
+  const rootReal = canonicalPath(root);
+  const count = listGitWorktrees(root).filter(
+    (wt) => !wt.bare && canonicalPath(wt.path) !== rootReal && !isAgentWorktree(wt, root, mainBranch)
+  ).length;
+  if (count === 0) return null;
+  return `${count} other worktree(s) not listed: outside .claude/worktrees of this root, or on the main branch; never removed by this command.`;
+}
+
+/**
+ * Classify every sub-agent worktree of `root`'s repo (T-1109: a linked worktree
+ * whose real path lies inside .claude/worktrees of `root` and whose branch is not
+ * the main branch, isAgentWorktree()) into exactly one of three classes (T-559):
  *   - 'dirty' — uncommitted changes present (working tree or index).
  *   - 'unintegrated' — clean, but at least one commit ahead of mainRef has no
  *     patch-equivalent commit reachable from mainRef (see
@@ -6549,7 +7302,9 @@ function refResolvesToCommit(root, ref) {
  *     fallback when a single worktree's own dirty/patch status can't be
  *     determined (broken worktree, missing object) — that per-entry fallback
  *     is intentionally preserved and must never be confused with the
- *     caller-level precondition failure below.
+ *     caller-level precondition failure below. Also (T-1108) a clean worktree
+ *     that would otherwise be 'clean-and-integrated' but has a merge commit
+ *     ahead of mainRef, or one git could not answer about (findMergeAhead()).
  *   - 'clean-and-integrated' — clean, and either (a) every commit ahead of
  *     mainRef (if any) is patch-equivalent to a commit already in mainRef, or
  *     (b) (T-899) every commit ahead that has NO patch equivalent is landed on
@@ -6567,64 +7322,129 @@ function refResolvesToCommit(root, ref) {
  *     abort-and-reapply by hand, an empty resolution, and picks made before
  *     `--integrate` recorded the origin.
  *
+ * T-1097: an empty commit (isEmptyCommit()) is not work. It is left out of both
+ * bases above and of `patchStatus`, so a branch holding only empty commits
+ * ahead of mainRef is 'clean-and-integrated' like a branch with none.
+ *
+ * T-1108: each entry also carries the additive `mergeAhead` field, null or
+ * {commit}: the full hash of a merge ahead of mainRef, or {commit: null} when
+ * git could not answer. Asked only for a worktree that would otherwise read
+ * 'clean-and-integrated' (null for every other one). With `mergeAhead` set the
+ * worktree is 'unintegrated', `integratedVia` is null and it is not prunable;
+ * `patchStatus` still reports what `git cherry` said.
+ *
  * Each entry also carries the additive `integratedVia` field: 'patch-equivalence'
  * (basis (a), including the no-commits-ahead case), 'recorded-pick' (basis
  * (b)), or null (dirty and unintegrated). `patchStatus` keeps its meaning.
+ *
+ * T-1097: each entry also carries the additive `heldFor` field, {taskId,
+ * status, reason} when findWorktreeHold() finds the worktree held for an
+ * unfinished task, {taskId: null, status, reason} when it could not read the
+ * hold, else null. A held worktree is never prunable, whatever
+ * `mtimeThresholdMs` says. The task status is read from BACKLOG.md in `root`.
+ * T-1112: `reason` is a HOLD_REASONS value or null, and a record whose HEAD is
+ * all zeros (a branch with no commit, or a lost branch ref) is not asked for a
+ * hold. Such a record is never 'clean-and-integrated', so never prunable, whatever
+ * the comparison says: with the ref gone, git can resolve its name to a tag.
+ *
+ * T-1112: each entry also carries the additive `gitOperation` field
+ * (readGitOperation()), null or the unfinished git operation of the worktree.
+ * With it set the entry is never prunable; `classification` is not changed by it.
  *
  * `prunable` is additionally gated on the mtime safety condition: a
  * clean-and-integrated worktree whose directory mtime is within
  * `mtimeThresholdMs` of `now` is never prunable, protecting a just-spawned
  * live agent's still-clean worktree (see WORKTREE_PRUNE_MTIME_THRESHOLD_MS).
  *
- * The primary/main worktree (the one at `root` itself, or any `bare` entry)
- * is always excluded from the result.
+ * T-1109: each entry also carries the additive `nestedWorktree` field: the path of
+ * the project root or of another worktree inside this one's directory
+ * (findNestedWorktree()), else null. With it set the entry is never prunable.
  *
- * T-633: `mainRef` is verified ONCE up front, before any per-worktree work,
- * via `refResolvesToCommit()`. An unresolvable `mainRef` (e.g. the default
- * `'main'` on a repo whose default branch is actually `master`) throws
- * `UnresolvableMainRefError` rather than silently falling every worktree
- * through to 'unintegrated' — a caller-level precondition failure poisons
- * every entry identically and must never be confused with the honest,
- * per-worktree 'unknown' fallback preserved above.
+ * T-1109: every other worktree is left out of the result in every layout: the
+ * primary checkout, a bare record, `root` itself, the worktree of the main
+ * branch, and a linked worktree anywhere else.
  *
- * @param {string} root - Absolute path to the repo (any worktree of it).
+ * T-633, T-1109: `mainRef` is a local branch name, resolved ONCE up front by
+ * resolveMainBranch(), and every comparison below hands git the full ref it
+ * returns ("mainRef" in this comment means that ref). A `mainRef` that is not a
+ * local branch (e.g. the default `'main'` on a repo whose default branch is
+ * actually `master`) throws `UnresolvableMainRefError` rather than silently
+ * falling every worktree through to 'unintegrated' — a caller-level
+ * precondition failure poisons every entry identically and must never be
+ * confused with the honest, per-worktree 'unknown' fallback preserved above.
+ *
+ * @param {string} root - Absolute path to the project root: its .claude/worktrees
+ *   holds the worktrees to classify, its BACKLOG.md the task statuses.
  * @param {object} [options]
- * @param {string} [options.mainRef='main'] - Ref to compare patch equivalence against.
+ * @param {string} [options.mainRef='main'] - Local branch name to compare against.
  * @param {number} [options.now=Date.now()] - Reference "now" timestamp (ms), for deterministic tests.
  * @param {number} [options.mtimeThresholdMs=WORKTREE_PRUNE_MTIME_THRESHOLD_MS] - mtime safety threshold (ms).
- * @returns {Array<{path:string, branch:string|null, head:string|null, classification:string, integratedVia:('patch-equivalence'|'recorded-pick'|null), dirty:boolean|null, patchStatus:string, mtimeMs:number|null, ageMs:number|null, recentMtime:boolean, prunable:boolean}>}
- * @throws {UnresolvableMainRefError} when `mainRef` does not resolve to a commit.
+ * @returns {Array<{path:string, branch:string|null, head:string|null, classification:string, integratedVia:('patch-equivalence'|'recorded-pick'|null), dirty:boolean|null, patchStatus:string, mtimeMs:number|null, ageMs:number|null, recentMtime:boolean, heldFor:({taskId:string|null, status:string, reason:(string|null)}|null), mergeAhead:({commit:string|null}|null), nestedWorktree:(string|null), gitOperation:(string|null), prunable:boolean}>}
+ * @throws {UnresolvableMainRefError} when `mainRef` is not a local branch.
  */
 function classifyWorktrees(root, options = {}) {
-  const mainRef = options.mainRef || 'main';
+  const mainBranch = resolveMainBranch(root, options.mainRef == null ? 'main' : options.mainRef);
+  const records = listGitWorktrees(root);
+  const agentWorktrees = records.filter((wt) => isAgentWorktree(wt, root, mainBranch));
+  return classifyRecords(root, agentWorktrees, records, mainBranch, options);
+}
+
+/**
+ * The body of classifyWorktrees() for any `selected` subset of `records`. Not
+ * exported: `prunable` says nothing about whether a worktree may be removed until
+ * isAgentWorktree() accepted its record, and only classifyWorktrees() asks that.
+ * listRecentWorktreeWork() uses it for the wider set and does not read `prunable`.
+ *
+ * @param {string} mainBranch - full ref, from resolveMainBranch().
+ */
+function classifyRecords(root, selected, records, mainBranch, options) {
   const now = options.now != null ? options.now : Date.now();
   const mtimeThresholdMs =
     options.mtimeThresholdMs != null ? options.mtimeThresholdMs : WORKTREE_PRUNE_MTIME_THRESHOLD_MS;
 
-  if (!refResolvesToCommit(root, mainRef)) {
-    throw new UnresolvableMainRefError(mainRef);
+  const git = (args) =>
+    cp.execFileSync('git', args, {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 256 * 1024 * 1024,
+    });
+  // T-1097: a commit git cannot read is not proven empty, so it counts as work.
+  const countsAsWork = (hash) => {
+    try {
+      return !isEmptyCommit(hash, git);
+    } catch {
+      return true;
+    }
+  };
+  // '' when there is no BACKLOG.md (no task can hold a worktree), null when it
+  // exists and cannot be read (a hold commit then withholds).
+  let backlog = '';
+  try {
+    backlog = fs.readFileSync(path.join(root, 'BACKLOG.md'), 'utf8');
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') backlog = null;
   }
 
-  const worktrees = listGitWorktrees(root);
-  if (worktrees.length === 0) return [];
-
-  const rootReal = safeRealpath(root);
-  const linked = worktrees.filter((wt) => !wt.bare && safeRealpath(wt.path) !== rootReal);
-
-  return linked.map((wt) => {
+  return selected.map((wt) => {
     // The full ref, never the bare short name: git resolves a tag of the same
-    // name before a branch, and a tag sitting at mainRef would hide every
-    // unlanded commit of the branch (T-1047).
+    // name before a branch, and a tag sitting at main would hide every
+    // unlanded commit of the branch (T-1047). mainBranch is a full ref too.
     const ref = wt.branch ? `refs/heads/${wt.branch}` : wt.head;
+    const noCommit = isNoCommitHead(wt.head);
     const dirty = isWorktreeDirty(wt.path);
-    const cherryLines = ref ? readCherryLines(root, mainRef, ref) : null;
-    const patchStatus = patchStatusFromCherryLines(cherryLines);
+    const cherryLines = ref ? readCherryLines(root, mainBranch, ref) : null;
+    let patchStatus = patchStatusFromCherryLines(cherryLines);
+    const unmatched =
+      patchStatus === 'unintegrated' ? cherryLines.filter((l) => l.startsWith('+')).map((l) => l.slice(1).trim()) : [];
+    // T-1097: empty commits are not work. some() stops at the first commit that is.
+    if (patchStatus === 'unintegrated' && !unmatched.some(countsAsWork)) patchStatus = 'integrated';
 
     let classification;
     let integratedVia = null;
     if (dirty === true) {
       classification = 'dirty';
-    } else if (dirty === null || patchStatus === 'unknown') {
+    } else if (dirty === null || patchStatus === 'unknown' || noCommit) {
       classification = 'unintegrated';
     } else if (patchStatus === 'integrated') {
       classification = 'clean-and-integrated';
@@ -6633,14 +7453,32 @@ function classifyWorktrees(root, options = {}) {
       // patchStatus === 'unintegrated': integrated only when EVERY commit with
       // no patch equivalent is landed on mainRef's history by the landed test
       // (T-1047: a whole-line record on a carrier with the same author time and
-      // subject, landedStatuses()), run once per such worktree.
-      const unmatched = cherryLines.filter((l) => l.startsWith('+')).map((l) => l.slice(1).trim());
-      const notLanded = unmatched.length > 0 ? commitsNotLanded(root, mainRef, unmatched) : null;
-      if (notLanded !== null && notLanded.length === 0) {
+      // subject, landedStatuses()), run once per such worktree. An empty commit
+      // among them needs no record (T-1097).
+      const notLanded = unmatched.length > 0 ? commitsNotLanded(root, mainBranch, unmatched) : null;
+      if (notLanded !== null && !notLanded.some(countsAsWork)) {
         classification = 'clean-and-integrated';
         integratedVia = 'recorded-pick';
       } else {
         classification = 'unintegrated';
+      }
+    }
+
+    // T-1108: `git cherry` never lists a merge commit, so nothing above sees what
+    // a merge carries of its own. That is an equivalence under today's git
+    // (observed on git 2.54.0), not a guarantee. So any merge ahead of mainRef
+    // withholds, an automatic merge of mainRef too: telling one apart takes a
+    // trial merge (`git merge-tree --write-tree`), which writes git objects, and
+    // this classification is read-only; and the developer role allows a worktree
+    // no plain merge. Asked once, and only for a worktree that would otherwise
+    // read clean-and-integrated; an unreadable answer withholds like a merge.
+    let mergeAhead = null;
+    if (classification === 'clean-and-integrated') {
+      const found = findMergeAhead(git, mainBranch, ref);
+      if (found !== null) {
+        mergeAhead = { commit: found === UNREADABLE_MERGE_AHEAD ? null : found };
+        classification = 'unintegrated';
+        integratedVia = null;
       }
     }
 
@@ -6650,7 +7488,14 @@ function classifyWorktrees(root, options = {}) {
     // default is to withhold pruning, not to assume it's safely stale.
     const recentMtime = ageMs != null ? ageMs < mtimeThresholdMs : true;
 
-    const prunable = classification === 'clean-and-integrated' && !recentMtime;
+    // T-1112: with no commit there is no hold commit.
+    const heldFor = ref && !noCommit ? findWorktreeHold(git, mainBranch, ref, backlog) : null;
+    const nestedWorktree = findNestedWorktree(wt, root, records);
+    // A worktree git cannot answer about (dirty === null) is withheld already.
+    const gitOperation = dirty === null ? null : readGitOperation(wt.path);
+    const prunable =
+      classification === 'clean-and-integrated' && !recentMtime && heldFor === null && nestedWorktree === null &&
+      gitOperation === null;
 
     return {
       path: wt.path,
@@ -6663,6 +7508,10 @@ function classifyWorktrees(root, options = {}) {
       mtimeMs,
       ageMs,
       recentMtime,
+      heldFor,
+      mergeAhead,
+      nestedWorktree,
+      gitOperation,
       prunable,
     };
   });
@@ -6679,6 +7528,25 @@ function summarizeWorktreeClassification(entries) {
     if (Object.prototype.hasOwnProperty.call(counts, e.classification)) counts[e.classification] += 1;
   }
   return { total: entries.length, counts };
+}
+
+/**
+ * T-1112: the held entries, counted by what each hold rests on: `forTask` a
+ * Status value, `onBlock` a task block that could not be read, `unread` a hold
+ * that could not be determined, of which `onGit` and `onBacklog` failed there.
+ * The one split of the prune lines and of the suggestion.
+ */
+function summarizeWorktreeHolds(entries) {
+  const held = entries.filter((e) => e.heldFor);
+  const forTasks = held.filter((e) => e.heldFor.taskId);
+  const unread = held.filter((e) => !e.heldFor.taskId);
+  return {
+    forTask: forTasks.filter((e) => !e.heldFor.reason).length,
+    onBlock: forTasks.filter((e) => e.heldFor.reason).length,
+    unread: unread.length,
+    onGit: unread.filter((e) => e.heldFor.reason === HOLD_REASONS.GIT).length,
+    onBacklog: unread.filter((e) => e.heldFor.reason === HOLD_REASONS.BACKLOG).length,
+  };
 }
 
 /**
@@ -6715,10 +7583,12 @@ function formatWorktreeHygieneAdvisory(entries) {
  * themselves, by hand, once they've confirmed zero live sub-agents.
  *
  * When `clean-and-integrated` outnumbers `prunable`, an extra clause
- * attributes the gap to the mtime safety window so the discrepancy reads
- * as intentional rather than a bug.
+ * attributes the gap to what holds each worktree back, so the discrepancy reads
+ * as intentional rather than a bug: a task hold (`heldFor`, T-1097) is named
+ * as such and is never counted against the mtime safety window, and so is a
+ * worktree with another one inside it (`nestedWorktree`, T-1109).
  *
- * @param {Array<{classification:string, prunable:boolean}>} entries - classifyWorktrees() output.
+ * @param {Array<{classification:string, prunable:boolean, heldFor?:object|null}>} entries - classifyWorktrees() output.
  * @returns {string|null}
  */
 function formatWorktreePruneSuggestion(entries) {
@@ -6727,11 +7597,23 @@ function formatWorktreePruneSuggestion(entries) {
   if (prunableCount === 0) return null;
 
   const cleanCount = counts['clean-and-integrated'];
-  const heldBack = cleanCount - prunableCount;
-  const heldBackClause =
-    heldBack > 0
-      ? ` (${heldBack} more clean-and-integrated held back by the mtime safety window)`
-      : '';
+  const clean = entries.filter((e) => e.classification === 'clean-and-integrated');
+  const holds = summarizeWorktreeHolds(clean);
+  const heldCount = holds.forTask + holds.onBlock + holds.unread;
+  const nesting = clean.filter((e) => !e.heldFor && e.nestedWorktree).length;
+  const operating = clean.filter((e) => !e.heldFor && !e.nestedWorktree && e.gitOperation).length;
+  const heldByWindow = cleanCount - prunableCount - heldCount - nesting - operating;
+  const failedOn = holds.onGit + holds.onBacklog > 0 ? `, failed on git: ${holds.onGit}, on BACKLOG.md: ${holds.onBacklog}` : '';
+  const reasons = [];
+  if (heldByWindow > 0) reasons.push(`${heldByWindow} more clean-and-integrated held back by the mtime safety window`);
+  if (holds.forTask > 0) reasons.push(`${holds.forTask} more clean-and-integrated held for an unfinished task`);
+  if (holds.onBlock > 0) {
+    reasons.push(`${holds.onBlock} more clean-and-integrated held because the task's block in BACKLOG.md could not be read`);
+  }
+  if (holds.unread > 0) reasons.push(`${holds.unread} more clean-and-integrated held because the hold could not be read${failedOn}`);
+  if (nesting > 0) reasons.push(`${nesting} more clean-and-integrated with another worktree inside`);
+  if (operating > 0) reasons.push(`${operating} more clean-and-integrated with a git operation in progress`);
+  const heldBackClause = reasons.length > 0 ? ` (${reasons.join('; ')})` : '';
 
   return (
     `Suggested: run './scripts/mavp-operator --prune-worktrees' (dry-run) to preview ` +
@@ -6751,7 +7633,9 @@ function formatWorktreePruneSuggestion(entries) {
 // "Session close with sub-agents in flight").
 //
 // What it is NOT: a live-agent detector. Nothing on disk records a running
-// agent. In particular the `locked` flag that listGitWorktrees() parses is
+// agent. One exception to "recent" (T-1097): a held worktree is listed whatever
+// its age, labelled as held, so a developer waiting for an answer is named.
+// In particular the `locked` flag that listGitWorktrees() parses is
 // deliberately NOT used here: whether a harness locks a worktree for a live
 // agent, and whether a lock is released when the agent ends, is unverified, so
 // a lock (or its absence) would read as liveness evidence it is not. The block
@@ -6890,7 +7774,10 @@ function findTaskIdNamingBranch(taskStatusText, branch) {
 
 /**
  * List the linked worktrees of `root`'s repo that changed within the window
- * and hold work that is not on main (T-995). One entry per linked worktree
+ * and hold work that is not on main (T-995). Every linked worktree counts,
+ * wherever it lies and whatever its branch: the rule that bounds a removal
+ * (isAgentWorktree(), T-1109) does not bound this list, which deletes nothing.
+ * One entry per linked worktree
  * that is (a) dirty, (b) unintegrated, or (c) clean-and-integrated with its
  * directory created inside the window (a just-spawned worktree no one has
  * edited yet) — and whose LAST CHANGE is inside the window. Last change is the
@@ -6898,17 +7785,21 @@ function findTaskIdNamingBranch(taskStatusText, branch) {
  * (see readWorktreeStatusPaths — an untracked directory is expanded to its
  * files), and the worktree directory's own mtime.
  *
- * Classification comes from classifyWorktrees(), so this block, the hygiene
- * counts line and --worktree-report cannot disagree. The primary checkout is
- * never listed. Never throws: a root that is not a repository, or a mainRef
- * that does not resolve, gives an empty list.
+ * T-1097: an entry with `heldFor` set is listed whatever its age and class. A
+ * worktree whose directory is gone is still skipped.
+ *
+ * Classification comes from classifyRecords(), the body of classifyWorktrees(),
+ * so this block, the hygiene counts line and --worktree-report cannot disagree
+ * about a worktree they all show. The primary checkout, `root` itself and a bare
+ * record are never listed. Never throws: a root that is not a repository, or a mainRef
+ * that is not a local branch, gives an empty list.
  *
  * @param {string} root
  * @param {object} [options]
  * @param {string} [options.mainRef='main']
  * @param {number} [options.now=Date.now()]
  * @param {number} [options.windowMs=RECENT_WORKTREE_WORK_WINDOW_MS]
- * @returns {Array<{path:string, branch:string|null, classification:string, ageMinutes:number, taskId:string|null, lastChangeMs:number, tipCommitMs:number|null, statusPathsMtimeMs:number|null, directoryMtimeMs:number|null, createdMs:number|null}>}
+ * @returns {Array<{path:string, branch:string|null, classification:string, ageMinutes:number, taskId:string|null, lastChangeMs:number, tipCommitMs:number|null, statusPathsMtimeMs:number|null, directoryMtimeMs:number|null, createdMs:number|null, heldFor:(object|null), noCommit:boolean}>}
  *   newest change first.
  */
 function listRecentWorktreeWork(root, options = {}) {
@@ -6919,14 +7810,9 @@ function listRecentWorktreeWork(root, options = {}) {
 
     const all = listGitWorktrees(root);
     if (all.length === 0) return [];
-    const primaryReal = safeRealpath(all[0].path);
-
-    let classified;
-    try {
-      classified = classifyWorktrees(root, { mainRef, now });
-    } catch {
-      return [];
-    }
+    const skipped = [canonicalPath(all[0].path), canonicalPath(root)];
+    const linked = all.filter((wt) => !wt.bare && !skipped.includes(canonicalPath(wt.path)));
+    const classified = classifyRecords(root, linked, all, resolveMainBranch(root, mainRef), { now });
 
     let taskStatusText = null;
     try {
@@ -6935,10 +7821,9 @@ function listRecentWorktreeWork(root, options = {}) {
 
     const result = [];
     for (const wt of classified) {
-      if (safeRealpath(wt.path) === primaryReal) continue;
       const directoryMtimeMs = wt.mtimeMs;
       if (directoryMtimeMs == null) continue; // directory gone: no work to see
-      const tipCommitMs = readTipCommitTimeMs(root, wt.branch || wt.head);
+      const tipCommitMs = readTipCommitTimeMs(root, wt.branch ? `refs/heads/${wt.branch}` : wt.head);
       const statusPathsMtimeMs =
         wt.classification === 'dirty' ? newestPathMtimeMs(wt.path, readWorktreeStatusPaths(wt.path)) : null;
       const createdMs = getWorktreeDirectoryCreatedMs(wt.path);
@@ -6948,8 +7833,9 @@ function listRecentWorktreeWork(root, options = {}) {
         statusPathsMtimeMs != null ? statusPathsMtimeMs : -Infinity,
         directoryMtimeMs
       );
-      if (!(now - lastChangeMs < windowMs)) continue;
+      if (!wt.heldFor && !(now - lastChangeMs < windowMs)) continue;
       if (
+        !wt.heldFor &&
         wt.classification === 'clean-and-integrated' &&
         !(createdMs != null && now - createdMs < windowMs)
       ) {
@@ -6967,6 +7853,8 @@ function listRecentWorktreeWork(root, options = {}) {
         statusPathsMtimeMs,
         directoryMtimeMs,
         createdMs,
+        heldFor: wt.heldFor,
+        noCommit: isNoCommitHead(wt.head),
       });
     }
     result.sort((a, b) => b.lastChangeMs - a.lastChangeMs || (a.path < b.path ? -1 : 1));
@@ -7001,18 +7889,35 @@ function formatRecentWorktreeWork(entries, root) {
     const rel = path.relative(rootReal, safeRealpath(p));
     return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : p;
   };
+  // T-1097: a held entry says so. A clean one holds no work, so the hold
+  // replaces its class label; the others keep theirs and add it.
+  // T-1112: a hold that could not be read names where the read failed.
+  const causes = { [HOLD_REASONS.GIT]: ' (git)', [HOLD_REASONS.BACKLOG]: ' (BACKLOG.md)' };
+  const label = (e) => {
+    // T-1112: with no commit there are no "commits not on main" to name.
+    if (e.noCommit) return `${e.classification === 'dirty' ? `${RECENT_WORKTREE_CLASS_LABELS.dirty}, ` : ''}branch has no commit`;
+    const base = RECENT_WORKTREE_CLASS_LABELS[e.classification] || e.classification;
+    if (!e.heldFor) return base;
+    const hold = e.heldFor.taskId
+      ? `held for ${safeText(e.heldFor.taskId)} (${safeText(e.heldFor.status)})`
+      : `held: ${safeText(e.heldFor.status)}${causes[e.heldFor.reason] || ''}`;
+    return e.classification === 'clean-and-integrated' ? hold : `${base}, ${hold}`;
+  };
   const entryLines = entries.map(
     (e) =>
-      `${e.branch || '(detached)'} — ${RECENT_WORKTREE_CLASS_LABELS[e.classification] || e.classification}` +
-      ` — last change ${e.ageMinutes} min ago — task ${e.taskId || 'none'} — ${display(e.path)}`
+      `${safeText(e.branch || '(detached)')} — ${label(e)}` +
+      ` — last change ${e.ageMinutes} min ago — task ${e.taskId || 'none'} — ${safeText(display(e.path))}`
   );
+  const anyHeld = entries.some((e) => e.heldFor);
   return {
-    headline:
-      `Linked worktrees with recent work not on main — changed within the last ` +
-      `${RECENT_WORKTREE_WORK_WINDOW_MINUTES} minutes (${entries.length}):`,
+    headline: anyHeld
+      ? `Linked worktrees with recent work not on main (changed within the last ` +
+        `${RECENT_WORKTREE_WORK_WINDOW_MINUTES} minutes), or held for a task (${entries.length}):`
+      : `Linked worktrees with recent work not on main — changed within the last ` +
+        `${RECENT_WORKTREE_WORK_WINDOW_MINUTES} minutes (${entries.length}):`,
     entryLines,
     noteLines: [
-      'This lists recent work only; it cannot tell whether a sub-agent is still running in any of these.',
+      `This lists ${anyHeld ? 'recent work and held worktrees' : 'recent work only'}; it cannot tell whether a sub-agent is still running in any of these.`,
       'When a sub-agent that has not reported owns one of them, the chat must not be ended: wait for its report first ' +
         '(docs/core/ORCHESTRATION_RULES.md, section "Session close with sub-agents in flight").',
     ],
@@ -7069,7 +7974,9 @@ function countWorktreeChangedPaths(worktreePath) {
  * path, `{branch, path, changed_paths}` — `branch` is null for a detached HEAD,
  * `path` is relative to `root`, sorted by path. The primary checkout and `root`
  * itself are never listed, nor is a worktree whose status cannot be read.
- * Clean worktrees, with or without commits not on main, are not listed.
+ * Clean worktrees, with or without commits not on main, are not listed. Paths
+ * are compared through canonicalPath() (T-1112), so `root` given in another
+ * letter case, on a file system that ignores case, is still `root`.
  *
  * Never throws: a root that is not a repository, or without git, gives `[]`.
  *
@@ -7080,12 +7987,12 @@ function listUncommittedWorktrees(root) {
   try {
     const all = listGitWorktrees(root);
     if (all.length === 0) return [];
-    const primaryReal = safeRealpath(all[0].path);
-    const rootReal = safeRealpath(root);
+    const primaryReal = canonicalPath(all[0].path);
+    const rootReal = canonicalPath(root);
     const result = [];
     for (const wt of all) {
       if (wt.bare) continue;
-      const real = safeRealpath(wt.path);
+      const real = canonicalPath(wt.path);
       if (real === primaryReal || real === rootReal) continue;
       const count = countWorktreeChangedPaths(wt.path);
       if (!(count > 0)) continue;
@@ -8579,7 +9486,12 @@ function renderSessionBrief(agentJson, opts) {
   }
   if (nonEmptyArray(a.must_read_oversized)) {
     out.push('Oversized (search, do not read whole):');
-    for (const o of a.must_read_oversized) out.push(`- ${o.path} (${o.chars} chars)`);
+    // T-1066: a file too large to open carries a byte size (size_unit 'bytes'), not a character count.
+    for (const o of a.must_read_oversized) out.push(o.size_unit === 'bytes' ? `- ${o.path} (${o.size} bytes)` : `- ${o.path} (${o.chars} chars)`);
+  }
+  if (nonEmptyArray(a.must_read_not_text)) {
+    out.push('Not text (changed, but not read; open only if you need it):');
+    for (const p of a.must_read_not_text) out.push(`- ${p}`);
   }
   if (nonEmptyArray(a.must_read_framework)) {
     out.push('Framework-managed (changed by the last update, not yours to review):');
@@ -8621,6 +9533,9 @@ function renderSessionBrief(agentJson, opts) {
   return `${out.join('\n')}\n`;
 }
 
+/** The characters safeText() and toSafeJson() replace; the list is in safeText()'s comment. */
+const UNSAFE_TEXT_PATTERN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\ufe00-\ufe0f\u{e0000}-\u{e007f}]/gu;
+
 /**
  * Replace each control, direction-changing or invisible character with a
  * visible escape: U+0000 to U+001F, U+007F, U+0080 to U+009F (as `\x0d`), and
@@ -8635,12 +9550,35 @@ function renderSessionBrief(agentJson, opts) {
  * T-1028 so --integrate, --close-session and --agent share one copy.
  */
 function safeText(text) {
-  return String(text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\ufe00-\ufe0f\u{e0000}-\u{e007f}]/gu, (c) => {
+  return String(text).replace(UNSAFE_TEXT_PATTERN, (c) => {
     const code = c.codePointAt(0);
     if (code <= 0xff) return `\\x${code.toString(16).padStart(2, '0')}`;
     if (code <= 0xffff) return `\\u${code.toString(16).padStart(4, '0')}`;
     return `\\u{${code.toString(16)}}`;
   });
+}
+
+/** One string of a JSON document, quotes included. */
+const JSON_STRING_TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"/g;
+/** The two-character escapes JSON.stringify() writes for characters of UNSAFE_TEXT_PATTERN. */
+const JSON_SHORT_ESCAPES = { b: 8, t: 9, n: 10, f: 12, r: 13 };
+
+/**
+ * T-1112: `value` as JSON.stringify(value, null, 2) writes it, except that every
+ * character safeText() replaces is written in every string as a `\uXXXX` escape
+ * (two for a character above U+FFFF), so the text holds none of them raw and a
+ * parser reads the same values. The line breaks of the layout are not in a
+ * string and stay.
+ */
+function toSafeJson(value) {
+  const escape = (code) => `\\u${code.toString(16).padStart(4, '0')}`;
+  const inString = new RegExp(`\\\\(.)|${UNSAFE_TEXT_PATTERN.source}`, 'gu');
+  return JSON.stringify(value, null, 2).replace(JSON_STRING_TOKEN, (token) =>
+    token.replace(inString, (match, short) => {
+      if (short !== undefined) return Object.hasOwn(JSON_SHORT_ESCAPES, short) ? escape(JSON_SHORT_ESCAPES[short]) : match;
+      return match.split('').map((unit) => escape(unit.charCodeAt(0))).join('');
+    })
+  );
 }
 
 // T-1028: how many unpushed commits are listed individually, how many task ids
@@ -8969,6 +9907,7 @@ module.exports = {
   handleHelpFlag,
   exitCodeAfterWrite,
   safeText,
+  toSafeJson,
   readUnpushedState,
   getUnpushedCommits,
   renderSessionBrief,
@@ -9098,6 +10037,11 @@ module.exports = {
   formatIsoTime,
   formatWorktreeHygieneAdvisory,
   formatWorktreePruneSuggestion,
+  summarizeWorktreeHolds,
+  findWorktreeHold,
+  readGitOperation,
+  dropGitLocationEnv,
+  HOLD_REASONS,
   formatRecentWorktreeWork,
   generateProcessStateMd,
   getCommitHashesReachable,
@@ -9113,6 +10057,8 @@ module.exports = {
   insertIntoActiveTasks,
   insertIntoActiveWave,
   isBlockedByEmpty,
+  isEmptyCommit,
+  findMergeAhead,
   isHashReachable,
   isHoldEmpty,
   isInsideGitRepo,
@@ -9130,6 +10076,10 @@ module.exports = {
   lookupTaskTitle,
   mergeCommitEvidence,
   mergeCommitEvidenceDetailed,
+  runGitQuiet,
+  resolveRepoCommit,
+  isCommitCoveredByVerified,
+  findVerifiedEvidenceCommitToKeep,
   COMMIT_HASH_SOURCE,
   buildCommitEntryPattern,
   MODULE_META_HEADINGS,
@@ -9179,6 +10129,13 @@ module.exports = {
   setBlockField,
   removeBlockField,
   setBlockParagraphField,
+  readBlockParagraphField,
+  findCriterionMarkers,
+  findCriteriaPastField,
+  parseNumberedCriteria,
+  joinCriterionLines,
+  replaceNumberedCriterion,
+  appendNumberedCriterion,
   readEvidenceNeedsFixRoundsValues,
   readNotesNeedsFixRoundsValues,
   replaceEvidenceNeedsFixRounds,
@@ -9195,6 +10152,10 @@ module.exports = {
   recheckRef,
   truncateTaskBlockAtLevel2Heading,
   UnresolvableMainRefError,
+  resolveMainBranch,
+  isAgentWorktree,
+  findNestedWorktree,
+  formatUnlistedWorktrees,
   updateLastTaskId,
   updateTaskField,
   validateUntil,

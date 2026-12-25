@@ -176,12 +176,23 @@ const HERMETIC_GIT_ENV = {
   GIT_CONFIG_VALUE_0: 'true',
 };
 
+// Variables git hands to the hooks it runs. They take precedence over the cwd, so
+// with one of them set every fixture's git call in a test would act on that
+// repository instead of the fixture (T-1109). A test that needs one sets it itself.
+const GIT_LOCATION_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'];
+
+function childEnv() {
+  const env = { ...process.env, ...HERMETIC_GIT_ENV };
+  for (const name of GIT_LOCATION_ENV) delete env[name];
+  return env;
+}
+
 function runOne(filePath) {
   const result = spawnSync(process.execPath, [filePath], {
     cwd: SCRIPTS_DIR,
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
-    env: { ...process.env, ...HERMETIC_GIT_ENV },
+    env: childEnv(),
   });
   const passed = result.status === 0 && !result.error;
   return {

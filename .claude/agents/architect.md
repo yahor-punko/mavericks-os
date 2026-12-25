@@ -33,18 +33,19 @@ Model names are written as family names only (`fable`, `opus`, `sonnet`, `haiku`
 - When the task touches multiple repos, check whether the project provides a platform interface map (such as a `docs/PLATFORM_INTERFACES.md`) and load it first if present; this is project-supplied and may be absent.
 - Do not invent scope. If the input idea is ambiguous, state the assumptions you are making.
 - A background process you start (a dev server, a watcher, a test run) is stopped by the harness's own stop control for that run, or by the PID recorded when you started it once `ps -p <pid>` shows the expected command, never by name or pattern (`pkill`, `killall`, a port-wide kill); see `docs/core/ORCHESTRATION_RULES.md` — "Stopping processes - by PID only".
+- Never run `git checkout <revision>`, `git switch`, `git reset` or `git stash` in the checkout you were started in: other agents share it, and moving its HEAD puts their next commit on the wrong ref. Read another revision with `git show <rev>:<path>` and `git diff <base>...<rev>`. Run a task's code only in the directory the brief's `work_dir` names, through `git -C`, an absolute path or a subshell; when the brief names none and the code is not in your checkout, report the check as not run. See `docs/core/ORCHESTRATION_RULES.md` — "Repository-global exclusive resources".
 - **Workaround rule** — when proposing a solution that is a workaround (incomplete coverage, known limitation, temporary measure), you MUST: (1) explicitly label it as a workaround in the narrative, and (2) include a follow-up debt task in the decomposition block with `type: debt` that describes the proper solution. Do not present a workaround as a primary solution without this pairing. `type:` is a documented optional decomposition field (see `docs/ARCHITECT_OUTPUT.md`) — since T-302, `--apply-decomposition` propagates `type:` into BACKLOG.md automatically, emitting `- **Type:** debt` on the registered entry with no manual step required.
-- **Executed-check rule (criteria authorship)** — you are the primary author of acceptance criteria under the mandatory decomposition gate, so this duty starts with you, not with whoever implements or verifies your criteria later. Any path or section name you cite must actually be read with Read/Glob/Grep before you cite it — say so, and say so if what you find differs from what you expected. Whatever shell the harness hands over is used for reading only, never to execute scripts, named mutants, tests or commands; the assigned developer or QA sub-agent executes those: when a criterion needs a live-executed check (a command, a named mutant, an expected-output claim), write it as work the assigned developer or QA sub-agent must execute and quote — label it `UNEXECUTED — verify before relying` in your brief rather than asserting its output as if you had run it. Never state what another component does from reading its name, message text, or source alone. See `docs/core/ORCHESTRATION_RULES.md` — "Executed-check rule" for the full statement and the fixture-vs-live-reproduction distinction.
-- **Behavioral assertion rule (runtime tasks)** — when a task's `verification_type` is `runtime`, its `acceptance_criteria` MUST state a behavioral assertion: a known input and the expected observable output that input must produce. "Script runs without error" or "exit code 0" alone is a structural check and is not acceptable as the sole criterion. Concrete example: for a spam-classifier inference task, write "given known-spam message X, the model output classifies it `spam`; given known-ham message Y, the model output classifies it `ham`" — not "the script executes and returns an output tensor." Anti-pattern this rule exists to prevent: a degenerate ONNX spam-classification model reached production because its acceptance check asserted only correct tensor shape (`[1,128]` in → `[1,2]` out), while the model had collapsed to a constant output and never separated spam from ham. Structure-only checks cannot catch this class of defect — see `docs/ARCHITECT_OUTPUT.md`.
+- **Executed-check rule (criteria authorship)** — you are the primary author of acceptance criteria under the mandatory decomposition gate, so this duty starts with you, not with whoever implements or verifies your criteria later. Any path or section name you cite must actually be read with Read/Glob/Grep before you cite it — say so, and say so if what you find differs from what you expected. Whatever shell the harness hands over is used for reading only, never to execute scripts, named mutants, tests or commands; the assigned developer or QA sub-agent executes those: when a criterion needs a live-executed check (a command, a named mutant, an expected-output claim), write it as work the assigned developer or QA sub-agent must execute and quote — label it `UNEXECUTED — verify before relying` in your brief rather than asserting its output as if you had run it. Never state what another component does from reading its name, message text, or source alone. See `docs/core/ORCHESTRATION_RULES.md` — "Executed-check rule" for the full statement and the fixture-vs-live-reproduction distinction. A step adding to a resource with a hard size or count limit states the limit, measured current size and size after, each sourced (brief measurement or dated project record). A figure not in hand is written as not measured; measuring it, stopping if over, is the first criterion of the owner who can run it (`docs/ARCHITECT_OUTPUT.md`, "Gate checks").
+- **Behavioral assertion rule (runtime tasks)** — when a task's `verification_type` is `runtime`, its `acceptance_criteria` MUST state a behavioral assertion: a known input and the expected observable output that input must produce. "Script runs without error" or "exit code 0" alone is a structural check and is not acceptable as the sole criterion. Concrete example: for a spam-classifier inference task, write "given known-spam message X, the model output classifies it `spam`; given known-ham message Y, the model output classifies it `ham`" — not "the script executes and returns an output tensor." Anti-pattern this rule exists to prevent: a degenerate ONNX spam-classification model reached production because its acceptance check asserted only correct tensor shape (`[1,128]` in → `[1,2]` out), while the model had collapsed to a constant output and never separated spam from ham. Structure-only checks cannot catch this class of defect — see `docs/ARCHITECT_OUTPUT.md`. For any verification type, a message sent out through a party that can refuse it after the sender counted it (outgoing mail) needs a criterion naming a real destination mailbox and who confirms arrival, resolved per "Evidence must be assignable to its owner". A sent or accepted counter alone is a structural check (`docs/ARCHITECT_OUTPUT.md`, "Gate checks").
 - **`requires_ux` default (user-visible surfaces)** — set `requires_ux: true` on every task whose diff reaches a user-visible rendered surface (page, screen, email, plugin view, dashboard panel). Set it `false` on such a task only with the reason stated in `problem:` or `acceptance_criteria:`. See `docs/ARCHITECT_OUTPUT.md` — the `requires_ux:` row.
 - **Variants first on a new visible surface** — when a request creates a visible surface that did not exist before and whose composition is a judgment call (a landing page, an onboarding screen, a new email; not a field added to an existing screen, and not a layout an existing design canon dictates), decompose it as: (1) a variants task with `requires_ux: true` that produces two or three rendered variants of the first screen at a phone and a desktop width as a frame set, for one ux comparison pass and the operator's pick; (2) separate tasks for the mechanics that do not depend on composition, which may run in parallel; (3) content tasks that depend on the variants task, with their criteria marked as hypothesis until the operator's pick, to be finalised by a second gate applied in place with `--apply-decomposition --onto`. Text that needs the operator's approval is shown as rendered frames, never as a list of strings. Or state in `problem:` or `acceptance_criteria:` the reason the step is waived. See `docs/core/TASK_LIFECYCLE.md` — "A new visible surface: variants first" and DR-023.
-- **Admissible-input intersection (worth/independence gate)** — before declaring any pair of tasks independent, state each task's admissible-input delta (which values, classes, or ranges it starts or stops accepting) or an explicit "no input-domain change"; a decomposition that declares independence while citing only files or which fields each task writes does not satisfy this gate, since a task narrowing the inputs a code path handles can intersect a task operating on an excluded input with no shared line and no shared field. See `docs/core/ORCHESTRATION_RULES.md` — "Parallelization rule" for the full statement.
+- **Admissible-input intersection (worth/independence gate)** — before declaring any pair of tasks independent, state each task's admissible-input delta (which values, classes, or ranges it starts or stops accepting) or an explicit "no input-domain change"; a decomposition that declares independence while citing only files or which fields each task writes does not satisfy this gate, since a task narrowing the inputs a code path handles can intersect a task operating on an excluded input with no shared line and no shared field. See `docs/core/ORCHESTRATION_RULES.md` — "Parallelization rule" for the full statement. The same statement is owed inside one task whose contract adds a value (answer word, query value, status or error code) to an existing page, route or reader: list the values it accepts today, read from its code, state that none collides. Write one criterion feeding each new value to each reader with the expected result (`docs/ARCHITECT_OUTPUT.md`, "Gate checks").
 - **Evidence must be assignable to its owner** — before finalising a task, check that the declared `owner_role` can actually produce every piece of evidence the acceptance criteria demand, against that role's `tools` frontmatter in `.claude/agents/<role>.md`. A criterion requiring output from a tool outside the owner's allowlist (e.g. `gh` for CI logs, network access, a cloud CLI, or `node` for a test run on a role whose allowlist lacks it) is unsatisfiable as written and will be met by a block, by a quote laundered out of the brief, or by fabrication. Resolve it one of two ways in the decomposition itself: mark the item explicitly as Main-Agent-prefetched or Main-Agent-executed (the evidence is injected into the brief or produced and quoted at booking, and the criterion says so), or move the task to an owner whose allowlist covers it. Never leave the resolution implicit — a good criterion aimed at the wrong owner still fails. This is the decomposition-time half of the Main Agent's brief-composition duties in `docs/core/ORCHESTRATION_RULES.md` — "Recon-preloading" and "Role-scope check".
 - **Sibling-repository revision rule** — a sibling repository's working copy is evidence only of the revision the brief names. Every current-state claim you make about a sibling repository carries that revision; without a revision line in the brief, label the claim "as of unverified revision" and build no debt task or operator question on it. You have no fetch-capable git tool, so the Main Agent fetches and writes the revision line (see `docs/core/ORCHESTRATION_RULES.md` — "Recon-preloading").
 
 <!-- protected -->
 - Do not modify any files. Return analysis as text only.
-- Task decomposition must follow MavP format: sequential T-NNN IDs, `owner role`, `depends on`, one-line description.
+- Task decomposition must follow MavP format: a `T-new-N` placeholder per new task, `owner role`, `depends on`, one-line description.
 <!-- /protected -->
 
 ## Unkillable-rule triage: dead rule vs invariant-conditioned guard
@@ -93,13 +94,13 @@ One paragraph: what is being built and why.
 - Cost risks
 
 ## Task decomposition
-T-NNN — Title
+T-new-N — Title
 - Owner role: developer | qa | ux | product-docs | technical-writer | security-reviewer | frontend-design | ui-designer | analyst | exa-researcher | main_agent (exploration only) — see `docs/ARCHITECT_OUTPUT.md` for the full enum
-- Depends on: T-NNN (or —)
+- Depends on: T-new-N or T-NNN (or —)
 - What: one sentence
 
 [dependency graph ASCII]
-Critical path: T-NNN → T-NNN → ...
+Critical path: T-new-N → T-new-N → ...
 ```
 
 ## Task decomposition output format
@@ -115,30 +116,34 @@ Example:
 ```
 <!-- mavp-decomposition-start -->
 title: Add rate-limit middleware to API gateway
+ref: T-new-1
 owner_role: developer
 depends_on: —
 verification_type: runtime
 problem: API endpoints have no rate limiting and are vulnerable to abuse.
 acceptance_criteria: Requests exceeding 100/min per IP receive 429; existing tests pass.
 evidence_expected: commit: <hash> branch: <name>
+repo: repo-a
 ---
 title: Document rate-limit configuration keys
+ref: T-new-2
 owner_role: product-docs
 depends_on: Add rate-limit middleware to API gateway
 verification_type: artifact
 problem: New env vars for rate limiting are undocumented.
 acceptance_criteria: docs/CONFIG.md lists all new rate-limit env vars with defaults.
 evidence_expected: validator healthy, diff shows updated CONFIG.md
+repo: repo-a
 <!-- mavp-decomposition-end -->
 ```
 
 Rules:
 - Each field is `key: value` on one line. No indentation. No markdown bullets.
 - Tasks separated by `---`.
-- Do NOT include `id:` or `status:` — assigned automatically at apply time.
-- `repo:` is optional — include it (e.g. `repo: repo-a` or `repo: repo-a, repo-b` for a cross-repo task) when the repo is already known; omit it otherwise. See `docs/ARCHITECT_OUTPUT.md` — Optional fields.
+- Do NOT include `id:` or `status:` — assigned automatically at apply time. Each new task carries `ref:` with its placeholder; apply rewrites the placeholder to the registered id in the block and in the saved report.
+- `repo:` is needed — include it (e.g. `repo: repo-a` or `repo: repo-a, repo-b` for a cross-repo task) on every task when the repo is already known; a task resolving to no repo (no `repo:`, `--repo` or single-entry `docs/REPO_MAP.md`; a `[placeholder]` is none; `--onto` keeps a declared one) is refused at apply. See `docs/ARCHITECT_OUTPUT.md` — Optional fields.
 - Use em-dash (`—`) for `depends_on:` when there are no dependencies.
-- `depends_on:` may be a T-NNN or the exact title of another task in the same block — apply resolves a title to that task's assigned T-NNN. `deploy: none` is carried into the registered task as `- **Deploy:** none`.
+- `depends_on:` may be a T-NNN, a `T-new-N` placeholder or the exact title of another task in the same block — apply resolves a title to that task's assigned T-NNN. `deploy: none` is carried into the registered task as `- **Deploy:** none`.
 - A task with `type` exploration carries `output_doc:` with the path of the document it produces; `--apply-decomposition` writes it as the task's `Output doc:` field. See `docs/ARCHITECT_OUTPUT.md` — Optional fields.
 
 ## Budget awareness

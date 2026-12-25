@@ -2507,3 +2507,103 @@ console.log('\nAll T-1012 follow-up (promoter) assertions passed.');
 
   console.log('Test 32 passed (T-1039): the five edge-tip CHANGELOG refusals (six fixtures) each name the route through a new working build and move nothing on the mirror');
 }
+
+// ---------------------------------------------------------------------------
+// Test 33 (T-1064) — the promoter says, per branch, whether its comparison of
+// the local remote-tracking tip with the mirror's own tip ran and matched or
+// was skipped because the mirror could not be asked; and --body-out may point
+// into a directory that does not exist yet. Fixture mirrors only (temp dirs),
+// no real mirror, no push outside them. Expected values are written from the
+// T-1064 contract, not read back from a run.
+// ---------------------------------------------------------------------------
+{
+  function buildPromotableFixture(prefix) {
+    const bareDir = initBareMirror();
+    const cloneDir = initWorkingClone();
+    writeFile(path.join(cloneDir, 'README.md'), 'fixture\n');
+    writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.38.2'));
+    writeFile(path.join(cloneDir, 'CHANGELOG.md'), changelogContent([{ version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base\n' }]));
+    commitAll(cloneDir, `fixture ${prefix}: base at 0.38.2`);
+    git(cloneDir, ['remote', 'add', 'origin', bareDir]);
+    git(cloneDir, ['push', '-q', 'origin', 'HEAD:main']);
+    git(cloneDir, ['tag', 'v0.38.2']);
+    git(cloneDir, ['push', '-q', 'origin', 'v0.38.2']);
+    git(cloneDir, ['checkout', '-q', '-b', 'edge']);
+    writeFile(path.join(cloneDir, 'scripts', 'mavp-version.js'), versionFileContent('0.39.0'));
+    writeFile(
+      path.join(cloneDir, 'CHANGELOG.md'),
+      changelogContent([
+        { version: '0.39.0', date: '2026-07-25', body: '### Added\n\n- new stuff\n' },
+        { version: '0.38.2', date: '2026-07-20', body: '### Added\n\n- base\n' },
+      ])
+    );
+    commitAll(cloneDir, `fixture ${prefix}: edge at 0.39.0`);
+    git(cloneDir, ['push', '-q', '-u', 'origin', 'edge']);
+    git(cloneDir, ['checkout', '-q', 'main']);
+    return { bareDir, cloneDir };
+  }
+
+  // 33a — the mirror answers: one matched line per branch, naming the hash.
+  // --body-out points into a directory that does not exist yet (criterion 6).
+  {
+    const { bareDir, cloneDir } = buildPromotableFixture('33a');
+    const edgeSha = git(bareDir, ['rev-parse', 'edge']).trim();
+    const mainSha = git(bareDir, ['rev-parse', 'main']).trim();
+    const notesDir = path.join(mkTempDir('mavp-release-body33a-'), 'not-yet', 'release-notes');
+    assert.strictEqual(fs.existsSync(notesDir), false, 'Test 33a setup FAIL: the notes directory must not exist yet');
+    const bodyPath = path.join(notesDir, 'v0.39.0.md');
+    const result = spawnSync('node', [RELEASE_SCRIPT, bareDir, cloneDir, '--body-out', bodyPath], { encoding: 'utf8' });
+    assert.strictEqual(result.status, 0, `Test 33a FAIL: expected exit 0, got ${result.status}: ${result.stderr}`);
+    const lines = result.stdout.split('\n');
+    for (const [branch, sha] of [['edge', edgeSha], ['main', mainSha]]) {
+      const hits = lines.filter((l) => l.includes(`origin/${branch} `) && /compared with the mirror's own tip/.test(l) && /matched/.test(l));
+      assert.strictEqual(hits.length, 1, `Test 33a FAIL: expected exactly one matched line for ${branch}, got ${hits.length}:\n${result.stdout}`);
+      assert.ok(hits[0].includes(sha), `Test 33a FAIL: the ${branch} matched line must name the hash ${sha}, got: ${hits[0]}`);
+      assert.ok(!/skipped/i.test(hits[0]), `Test 33a FAIL: the ${branch} matched line must not say skipped`);
+    }
+    assert.ok(!/comparison with the mirror's own tip SKIPPED/.test(result.stdout), 'Test 33a FAIL: no skipped line when the mirror answers');
+    assert.ok(fs.existsSync(bodyPath), 'Test 33a FAIL: --body-out into a directory that did not exist yet must write the file (criterion 6)');
+    assert.ok(fs.readFileSync(bodyPath, 'utf8').includes('## [0.39.0]'), 'Test 33a FAIL: the written file must hold the release body');
+    console.log('Test 33a output lines: ' + lines.filter((l) => /compared with the mirror's own tip/.test(l)).join(' | '));
+  }
+
+  // 33b — the tip query fails AFTER the fetch succeeded. Mechanism: a git shim
+  // first on PATH that exits non-zero for `ls-remote` only and delegates every
+  // other subcommand (fetch included) to the real git. The run continues with
+  // the same later lines and exit status as the matched run.
+  {
+    const { bareDir, cloneDir } = buildPromotableFixture('33b');
+    const edgeSha = git(bareDir, ['rev-parse', 'edge']).trim();
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const shimDir = mkTempDir('mavp-release-t33-bin-');
+    fs.writeFileSync(
+      path.join(shimDir, 'git'),
+      `#!${process.execPath}\n` +
+        "'use strict';\n" +
+        "const { spawnSync } = require('node:child_process');\n" +
+        'const args = process.argv.slice(2);\n' +
+        "if (args[0] === 'ls-remote') { process.stderr.write('fixture shim: ls-remote refused\\n'); process.exit(128); }\n" +
+        `const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });\n` +
+        'process.exit(result.status === null ? 1 : result.status);\n',
+      { mode: 0o755 }
+    );
+    const bodyPath = path.join(mkTempDir('mavp-release-body33b-'), 'release-body.md');
+    const result = spawnSync('node', [RELEASE_SCRIPT, bareDir, cloneDir, '--body-out', bodyPath], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${shimDir}${path.delimiter}${process.env.PATH}` },
+    });
+    assert.strictEqual(result.status, 0, `Test 33b FAIL: a skipped comparison must not change the exit status (0), got ${result.status}: ${result.stderr}`);
+    const lines = result.stdout.split('\n');
+    for (const branch of ['edge', 'main']) {
+      const hits = lines.filter((l) => l.includes(`origin/${branch}:`) && /comparison with the mirror's own tip SKIPPED/.test(l) && /the mirror could not be asked/.test(l));
+      assert.strictEqual(hits.length, 1, `Test 33b FAIL: expected exactly one skipped line for ${branch}, got ${hits.length}:\n${result.stdout}`);
+    }
+    assert.ok(!lines.some((l) => /compared with the mirror's own tip.*matched/.test(l)), 'Test 33b FAIL: no matched line when the mirror could not be asked');
+    assert.ok(result.stdout.includes('Fast-forward is possible (main is an ancestor of edge). Proceeding.'), 'Test 33b FAIL: the later fast-forward line must still print');
+    assert.ok(result.stdout.includes("gh release create 'v0.39.0'"), 'Test 33b FAIL: the later gh release line must still print');
+    assert.strictEqual(git(bareDir, ['rev-parse', 'main']).trim(), edgeSha, 'Test 33b FAIL: mirror main must have been promoted to the edge tip as before');
+    console.log('Test 33b output lines: ' + lines.filter((l) => /comparison with the mirror's own tip/.test(l)).join(' | '));
+  }
+
+  console.log("Test 33 passed (T-1064): a matched comparison and a skipped one are each printed per branch, exit status and later lines are unchanged, and --body-out writes into a directory that does not exist yet");
+}

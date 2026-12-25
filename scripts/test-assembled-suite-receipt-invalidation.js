@@ -95,6 +95,8 @@ function makeFixture() {
   tempDirs.push(root);
   fs.mkdirSync(path.join(root, 'scripts'));
   fs.copyFileSync(SCRIPT_UNDER_TEST, path.join(root, 'scripts', 'check-assembled-suite.js'));
+  // T-1063: the script requires the shared command-line helpers from this module.
+  fs.copyFileSync(path.join(__dirname, 'mavp-publish-scan.js'), path.join(root, 'scripts', 'mavp-publish-scan.js'));
   fs.writeFileSync(path.join(root, 'scripts', 'mavp-publish-assemble.js'), ASSEMBLE_STUB);
   fs.writeFileSync(path.join(root, '.gitignore'), '.mavp/assembled-suite-receipt.json\n');
   git(root, ['init', '-q', '-b', 'main']);

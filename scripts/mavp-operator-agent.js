@@ -554,6 +554,7 @@ function runValidatorCheck() {
     return {
       warning: `Validator did not run (the lib loaded from ${MAVERICKS_SCRIPTS_DIR} has no runValidatorCommand()) — nothing was checked. Run --validate for the full report.`,
       warningDetail: null,
+      notRun: true,
     };
   }
   const run = runValidatorCommand({ root: ROOT, validatorPath: VALIDATOR });
@@ -564,6 +565,7 @@ function runValidatorCheck() {
     return {
       warning: `Validator did not run (${run.reason}) — nothing was checked. Run --validate for the full report.`,
       warningDetail: null,
+      notRun: true,
     };
   }
   // Here the verdict is drifting (exit 1) or repair required (exit 2).
@@ -834,7 +836,7 @@ function main() {
 
   // Run the validator once, up-front, so its live result (not a stale string
   // baked into PROCESS_STATE.json) can drive blocker resolution below.
-  const { warning: validatorWarning, warningDetail: validatorWarningDetail } = runValidatorCheck();
+  const { warning: validatorWarning, warningDetail: validatorWarningDetail, notRun: validatorNotRun } = runValidatorCheck();
 
   // Resolve blocker from PROCESS_STATE.json (preferred) or PROCESS_STATE.md blockers list.
   // Rule: surface PROCESS_STATE_WARNING iff the validator we just ran above returned the
@@ -846,7 +848,9 @@ function main() {
   // normalise to the canonical sentinel value.
   let blocker;
   const isValidatorRepairRequired = typeof validatorWarning === 'string' && validatorWarning.includes('REPAIR REQUIRED');
-  if (isValidatorRepairRequired) {
+  // T-1066: a validator that gave no verdict is treated like repair required (T-1046) —
+  // the same sentinel is reused: its only readers print it and stop, none branches on the value.
+  if (isValidatorRepairRequired || validatorNotRun === true) {
     blocker = 'PROCESS_STATE_WARNING';
   } else {
     blocker = (json && json.blocker) || null;
@@ -1000,7 +1004,7 @@ function main() {
     computeMustRead(ROOT, activeSlices),
     { protect: declaredContextDocs }
   );
-  const { mustRead, oversized: mustReadOversized } = splitMustReadOversized(
+  const { mustRead, oversized: mustReadOversized, notText: mustReadNotText } = splitMustReadOversized(
     ROOT,
     mustReadCandidates,
     mustReadBudgets && typeof mustReadBudgets === 'object' ? mustReadBudgets.must_read_max_chars : undefined
@@ -1112,6 +1116,8 @@ function main() {
     ...(mustRead.length > 0 ? { must_read: mustRead } : {}),
     ...(mustReadOversized.length > 0 ? { must_read_oversized: mustReadOversized } : {}),
     ...(mustReadFramework.length > 0 ? { must_read_framework: mustReadFramework } : {}),
+    // T-1066: additive; changed files whose first 8192 bytes hold a NUL byte (not read as text).
+    ...(mustReadNotText.length > 0 ? { must_read_not_text: mustReadNotText } : {}),
     ...(intakeUntriaged > 0 ? { intake_untriaged: intakeUntriaged } : {}),
     ...(feedbackAnswersUnacked > 0 ? { feedback_answers_unacked: feedbackAnswersUnacked } : {}),
     ...(skillProposalsUnreviewed > 0 ? { skill_proposals_unreviewed: skillProposalsUnreviewed } : {}),
